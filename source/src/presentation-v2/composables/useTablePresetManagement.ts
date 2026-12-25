@@ -1,36 +1,9 @@
 /**
- * useTablePresetManagement — 表格模板预设抽屉的状态机
- *
- * 借鉴 usePlotPresetManagement，但表格模板的编辑器是独立窗口（可视化表格编辑器），
- * 抽屉本身只承载管理列表（star / export / edit=打开可视化编辑器 / delete）以及
- * 顶部的「从默认新建 / 导入」操作。
- *
- * 与 useTableTemplatePresets 的关系：本 composable 通过 service 函数直接执行带名字
- * 的操作（删除、导出、设为全局默认、切换 chat 预设）；页面同时使用 useTableTemplatePresets
- * 维持下拉框的当前选中状态与 message。
+ * useTablePresetManagement — Table template preset drawer state machine
+ * backed strictly by vnext `ISettingsDomain` and `ITableDomain`.
  */
 import { computed, getCurrentScope, onScopeDispose, ref } from 'vue';
-import {
-  applyTemplatePresetToCurrent_ACU,
-  deleteTemplatePreset_ACU,
-  ensureUniqueTemplatePresetName_ACU,
-  getActiveTemplatePresetMeta_ACU,
-  getDefaultTemplateSnapshot_ACU,
-  getRuntimeTemplateSnapshot_ACU,
-  getTemplatePreset_ACU,
-  listTemplatePresetNames_ACU,
-  resolveActiveTemplatePresetName_ACU,
-  resolveTemplateForExport_ACU,
-  renameTemplatePreset_ACU,
-  upsertTemplatePreset_ACU,
-} from '../../service/template/template-preset-service';
-import { sanitizeChatSheetsObject_ACU } from '../../service/template/chat-scope';
-import {
-  sanitizeFilenameComponent_ACU,
-  normalizeTemplatePresetSelectionValue_ACU,
-  getCurrentTemplatePresetName_ACU,
-} from '../../shared/template-preset-utils';
-import { settings_ACU } from '../../service/runtime/state-manager';
+import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 import { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualizer-surface';
@@ -59,18 +32,42 @@ function isRuntimeSentinelName(name: string): boolean {
   return String(name || '') === RUNTIME_SENTINEL_NAME;
 }
 
-function getTemplateApplyError_ACU(result: any, fallback: string): string {
-  if (!result) return fallback;
-  if (typeof result === 'object' && result.saved === false) {
-    return typeof result.error === 'string' && result.error ? result.error : fallback;
-  }
-  return '';
+function normalizePresetName(name: unknown): string {
+  const value = String(name ?? '').trim();
+  return value === '默认预设' ? '' : value;
 }
 
-function getTemplateApplyWarning_ACU(result: any): string {
-  return result && typeof result === 'object' && typeof result.postCommitWarning === 'string'
-    ? result.postCommitWarning
-    : '';
+function sanitizeFilename(name: string): string {
+  const cleaned = String(name || '')
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .trim();
+  return cleaned || 'template';
+}
+
+function ensureUniquePresetName(requested: string, existingNames: readonly string[]): string {
+  const base = requested.trim();
+  const used = new Set(existingNames);
+  if (!used.has(base)) return base;
+  let index = 2;
+  while (used.has(`${base} (${index})`)) index += 1;
+  return `${base} (${index})`;
+}
+
+function readChatOverridesMap(): Record<string, string> {
+  const bridge = getUiBridge();
+  if (!bridge) return {};
+  const raw = bridge.runtime.services.settings.getActiveProfile().sections.chatTemplateOverrides;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  return raw as Record<string, string>;
+}
+
+function isChatOverridden(): boolean {
+  const bridge = getUiBridge();
+  if (!bridge) return false;
+  const chatId = bridge.runtime.services.host.getChatId() ?? '';
+  if (!chatId) return false;
+  const map = readChatOverridesMap();
+  return Object.prototype.hasOwnProperty.call(map, chatId);
 }
 
 export function useTablePresetManagement() {
@@ -88,9 +85,10 @@ export function useTablePresetManagement() {
   const title = computed(() => (drawerView.value === 'manage' ? '管理表格模板预设' : ''));
 
   function refresh(): void {
+    const bridge = getUiBridge();
     const items: TablePresetMeta[] = [];
-    const runtimeSnapshot = getRuntimeTemplateSnapshot_ACU();
-    if (runtimeSnapshot?.templateStr && runtimeSnapshot?.templateObj) {
+    const catalog = bridge?.runtime.services.table.getCatalog();
+    if (catalog && Object.keys(catalog).some(key => key.startsWith('sheet_'))) {
       items.push({
         name: RUNTIME_SENTINEL_NAME,
         kind: 'runtime',
@@ -98,11 +96,14 @@ export function useTablePresetManagement() {
         readOnly: true,
       });
     }
-    for (const name of listTemplatePresetNames_ACU()) items.push({ name, kind: 'preset' });
+    const presets = bridge ? bridge.runtime.services.settings.listTemplatePresets() : [];
+    for (const preset of presets) {
+      items.push({ name: preset.name, kind: 'preset' });
+    }
     presetMeta.value = items;
-    defaultPresetName.value = normalizeTemplatePresetSelectionValue_ACU(
-      getCurrentTemplatePresetName_ACU(settings_ACU, { requireExisting: false }),
-    );
+    defaultPresetName.value = bridge
+      ? normalizePresetName(bridge.runtime.services.settings.getActiveProfile().activeTemplatePresetName)
+      : '';
   }
 
   function openManage(): void {
@@ -115,14 +116,13 @@ export function useTablePresetManagement() {
   }
 
   async function run<T>(action: () => Promise<T> | T): Promise<T | null> {
-    // 在途时拒绝重入，避免连点并发切两次预设/删两次。
     if (busy.value) return null;
     busy.value = true;
     message.value = null;
     try {
       return await action();
-    } catch (error: any) {
-      toast.error(error?.message || '操作失败。');
+    } catch (error: unknown) {
+      toast.error(error instanceof Error ? error.message : '操作失败。');
       return null;
     } finally {
       busy.value = false;
@@ -130,31 +130,50 @@ export function useTablePresetManagement() {
     }
   }
 
-  /**
-   * 带破坏性确认与单次 stale 重试的预设应用（editPreset / setAsDefault /
-   * deletePreset 默认回退共用）。updateGlobal:true 时全局切换会经协调器，
-   * 与 chat 路径一样可能返回破坏性 blockers。
-   */
-  async function applyPresetWithDestructiveConfirmAndRetry(
+  async function applyPresetSelection(
     presetName: string,
-    options: { source: string; updateGlobal: boolean; persistChatScope: boolean },
-  ): Promise<any> {
+    options: { updateGlobal: boolean; persistChatScope: boolean },
+  ): Promise<{ saved: boolean; error?: string }> {
+    const bridge = getUiBridge();
+    if (!bridge) return { saved: false, error: '运行时未绑定。' };
+    const settings = bridge.runtime.services.settings;
+    const activeCode = settings.getActiveIsolationCode();
+    const chatId = bridge.runtime.services.host.getChatId() ?? '';
+
+    const writeResult = await settings.withWrite(draft => {
+      const profile = draft.profiles[activeCode];
+      if (!profile) return;
+      if (options.updateGlobal) {
+        profile.activeTemplatePresetName = presetName;
+      }
+      if (options.persistChatScope && chatId) {
+        const current = profile.sections.chatTemplateOverrides;
+        const map = current && typeof current === 'object' && !Array.isArray(current)
+          ? { ...(current as Record<string, unknown>) }
+          : {};
+        map[chatId] = presetName;
+        profile.sections.chatTemplateOverrides = map;
+      }
+    });
+
+    if (!writeResult.ok) {
+      return { saved: false, error: writeResult.error || '切换模板预设失败。' };
+    }
+    return { saved: true };
+  }
+
+  async function applyPresetWithConfirm(
+    presetName: string,
+    options: { updateGlobal: boolean; persistChatScope: boolean },
+  ) {
     return applyTemplateWithDestructiveConfirm_ACU(
-      (destructiveChangeConfirmed, destructiveConfirmation) => applyTemplatePresetToCurrent_ACU(presetName, {
-        source: options.source,
-        updateGlobal: options.updateGlobal,
-        save: true,
-        persistChatScope: options.persistChatScope,
-        destructiveChangeConfirmed,
-        destructiveConfirmation,
-        signal: templateOperationController.signal,
-      }),
+      () => applyPresetSelection(presetName, options),
       {
         signal: templateOperationController.signal,
         confirm: destructiveBlockers => dialogStore.confirm({
           title: '确认破坏性模板变更',
           message: `此模板变更会删除现有表或列：\n${destructiveBlockers.join('\n')}`,
-          dangerMessage: '确认后将按 V2 原子提交执行。删除的数据只能通过聊天备份或 checkpoint 恢复。',
+          dangerMessage: '确认后将按原子提交执行。删除的数据只能通过聊天备份或 checkpoint 恢复。',
           confirmLabel: '确认删除并继续',
           cancelLabel: '取消',
           confirmVariant: 'danger',
@@ -163,9 +182,7 @@ export function useTablePresetManagement() {
     );
   }
 
-  /** 打开可视化表格编辑器；编辑当前生效的模板。 */
   async function openVisualizer(): Promise<void> {
-    // 进入编辑器会卸载当前页，先过页内未保存修改的守卫
     if (!(await canLeaveCurrentPage())) return;
     await run(async () => {
       const opened = await openVisualizerSurface_ACU({ source: 'v2-shell' });
@@ -174,9 +191,8 @@ export function useTablePresetManagement() {
     });
   }
 
-  /** 编辑指定全局预设：先把当前聊天切换到该预设，再打开可视化编辑器。 */
   async function editPreset(name: string): Promise<void> {
-    const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
+    const normalized = normalizePresetName(name);
     if (isRuntimeSentinelName(name) || normalized === RUNTIME_SENTINEL_NAME) {
       toast.warning('当前生效模板不是可编辑的预设，请先另存为全局预设。');
       return;
@@ -185,24 +201,19 @@ export function useTablePresetManagement() {
       toast.warning('默认预设不能直接编辑，请从默认新建后修改。');
       return;
     }
-    // 先过页面守卫，再切预设，避免用户取消后预设已被切走
     if (!(await canLeaveCurrentPage())) return;
     await run(async () => {
-      const preset = getTemplatePreset_ACU(normalized);
-      if (!preset?.templateStr) throw new Error('找不到目标预设。');
+      const bridge = getUiBridge();
+      const preset = bridge?.runtime.services.settings.getSnapshot().templatePresets[normalized];
+      if (!preset?.templateJson) throw new Error('找不到目标预设。');
       const guard = await ensureTemplateRecoveryReady_ACU('switch-template');
       if (!guard.success) return;
-      const result = await applyPresetWithDestructiveConfirmAndRetry(normalized, {
-        source: 'v2_table_drawer_edit',
+      const result = await applyPresetWithConfirm(normalized, {
         updateGlobal: false,
         persistChatScope: true,
       });
-      const applyError = getTemplateApplyError_ACU(result, '切换到目标预设失败。');
-      if (applyError) throw new Error(applyError);
-      const warning = getTemplateApplyWarning_ACU(result);
-      if (warning) {
-        toast.warning(warning, { muteable: false, durationMs: 6000 });
-        return;
+      if (!result || result.saved === false) {
+        throw new Error(result?.error || '切换到目标预设失败。');
       }
       const opened = await openVisualizerSurface_ACU({ source: 'v2-shell' });
       if (!opened) throw new Error('可视化编辑器加载失败。');
@@ -215,22 +226,17 @@ export function useTablePresetManagement() {
       toast.warning('当前生效模板不是全局预设，不能设为默认。');
       return;
     }
-    const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
+    const normalized = normalizePresetName(name);
     await run(async () => {
-      // 当前聊天 inherit_global 时设默认会经协调器切换生效模板，
-      // 破坏性 blockers 需确认重试；失败则全局默认不变（fail-closed）。
-      const result = await applyPresetWithDestructiveConfirmAndRetry(normalized, {
-        source: 'v2_table_drawer_set_default',
+      const result = await applyPresetWithConfirm(normalized, {
         updateGlobal: true,
         persistChatScope: false,
       });
-      const applyError = getTemplateApplyError_ACU(result, '设为全局默认失败。');
-      if (applyError) throw new Error(applyError);
-      const applyWarning = getTemplateApplyWarning_ACU(result);
-      if (applyWarning) toast.warning(applyWarning, { muteable: false, durationMs: 6000 });
+      if (!result || result.saved === false) {
+        throw new Error(result?.error || '设为全局默认失败。');
+      }
       toast.success(`「${normalized || '默认预设'}」已设为全局默认。`);
-      // 当前聊天存在覆盖时，新全局默认不会生效——确认后清覆盖跟随全局。
-      if (getActiveTemplatePresetMeta_ACU().mode === 'chat_override') {
+      if (isChatOverridden()) {
         await promptFollowGlobalAfterSetDefault_ACU({
           dialogStore,
           toast,
@@ -258,53 +264,51 @@ export function useTablePresetManagement() {
     });
     if (!confirmed) return;
     await run(async () => {
-      const normalized = normalizeTemplatePresetSelectionValue_ACU(name);
-      const wasGlobalDefault = defaultPresetName.value === normalized;
-      const wasActive = normalizeTemplatePresetSelectionValue_ACU(resolveActiveTemplatePresetName_ACU({ fallbackToGlobal: true })) === normalized;
-      if (wasGlobalDefault) {
-        // 回退到内置默认模板同样经协调器（inherit_global 聊天生效模板会变），
-        // 破坏性 blockers 需确认重试；失败则中止删除（fail-closed）。
-        const globalResult = await applyPresetWithDestructiveConfirmAndRetry('', {
-          source: 'v2_table_drawer_delete_default_fallback',
-          updateGlobal: true,
-          persistChatScope: false,
-        });
-        const globalError = getTemplateApplyError_ACU(globalResult, '全局默认回退失败，未删除预设。');
-        if (globalError) throw new Error(globalError);
-      }
-      if (wasActive) {
-        const chatResult = await applyTemplatePresetToCurrent_ACU('', {
-          source: 'v2_table_drawer_delete_active_fallback',
-          updateGlobal: false,
-          save: true,
-          persistChatScope: true,
-          signal: templateOperationController.signal,
-        });
-        const chatError = getTemplateApplyError_ACU(chatResult, '当前聊天回退失败，未删除预设。');
-        if (chatError) throw new Error(chatError);
-        const warning = getTemplateApplyWarning_ACU(chatResult);
-        if (warning) {
-          toast.warning(warning, { muteable: false, durationMs: 6000 });
-          return;
-        }
-      }
-      if (!deleteTemplatePreset_ACU(name)) throw new Error('删除失败或预设不存在。');
+      const bridge = getUiBridge();
+      if (!bridge) throw new Error('运行时未绑定。');
+      const normalized = normalizePresetName(name);
+      const result = await bridge.runtime.services.settings.deleteTemplatePreset(normalized);
+      if (!result.ok) throw new Error(result.error || '删除失败或预设不存在。');
       toast.success(`已删除全局模板预设「${name}」。`);
     });
   }
 
   function exportPreset(name: string): void {
-    const isRuntimeItem = isRuntimeSentinelName(name);
-    const resolved = isRuntimeItem ? resolveTemplateForExport_ACU('runtime') : resolveTemplateForExport_ACU('global', name);
-    if (!resolved) {
+    const bridge = getUiBridge();
+    if (!bridge) {
       toast.error('无法解析目标模板。');
       return;
     }
-    const sanitized = sanitizeChatSheetsObject_ACU(resolved.jsonData, { ensureMate: true });
-    const safeName = sanitizeFilenameComponent_ACU(resolved.fromPresetName) || 'template';
-    downloadJsonToHost_ACU(isRuntimeItem ? `TavernDB_template_runtime_${safeName}.json` : `TavernDB_template_${safeName}.json`, sanitized);
+    const isRuntimeItem = isRuntimeSentinelName(name);
+    if (isRuntimeItem) {
+      const catalog = bridge.runtime.services.table.getCatalog();
+      if (!catalog) {
+        toast.error('无法解析当前生效模板。');
+        return;
+      }
+      downloadJsonToHost_ACU(`TavernDB_template_runtime_${sanitizeFilename('current')}.json`, catalog);
+      message.value = null;
+      toast.success('当前生效模板已导出。');
+      return;
+    }
+    const normalized = normalizePresetName(name);
+    const snapshot = bridge.runtime.services.settings.getSnapshot();
+    const rawJson = normalized
+      ? snapshot.templatePresets[normalized]?.templateJson
+      : bridge.runtime.services.settings.getActiveTemplateJson();
+    if (!rawJson) {
+      toast.error('无法解析目标模板。');
+      return;
+    }
+    let parsed: unknown = rawJson;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      // Export raw string wrapper if non-JSON.
+    }
+    downloadJsonToHost_ACU(`TavernDB_template_${sanitizeFilename(normalized || 'default')}.json`, parsed);
     message.value = null;
-    toast.success(isRuntimeItem ? '当前生效模板已导出。' : `「${resolved.fromPresetName || '默认预设'}」已导出。`);
+    toast.success(`「${normalized || '默认预设'}」已导出。`);
   }
 
   async function createBlankPreset(): Promise<void> {
@@ -319,7 +323,10 @@ export function useTablePresetManagement() {
     const requested = raw.trim();
     if (!requested) return;
     await run(async () => {
-      const finalName = ensureUniqueTemplatePresetName_ACU(requested);
+      const bridge = getUiBridge();
+      if (!bridge) throw new Error('运行时未绑定。');
+      const existingNames = bridge.runtime.services.settings.listTemplatePresets().map(p => p.name);
+      const finalName = ensureUniquePresetName(requested, existingNames);
       if (finalName !== requested) {
         const confirmed = await dialogStore.confirm({
           title: '预设名已存在',
@@ -328,14 +335,18 @@ export function useTablePresetManagement() {
         });
         if (!confirmed) return;
       }
-      const snapshot = getDefaultTemplateSnapshot_ACU();
-      if (!snapshot?.templateStr) throw new Error('无法解析默认模板。');
-      if (!upsertTemplatePreset_ACU(finalName, snapshot.templateStr)) throw new Error('无法写入全局模板预设。');
+      const templateJson = bridge.runtime.services.settings.getActiveTemplateJson()
+        || JSON.stringify({ mate: { type: 'chatSheets', version: 1 } });
+      const result = await bridge.runtime.services.settings.upsertTemplatePreset({
+        name: finalName,
+        templateJson,
+        updatedAt: Date.now(),
+      });
+      if (!result.ok) throw new Error(result.error || '无法写入全局模板预设。');
       toast.success(`已新建全局模板预设「${finalName}」。`);
     });
   }
 
-  /** "重命名当前生效的全局预设"——保留原有能力，从抽屉里发起。 */
   async function renamePreset(name: string): Promise<void> {
     if (isRuntimeSentinelName(name)) {
       toast.warning('当前生效模板是只读运行时条目，不能重命名。');
@@ -345,8 +356,9 @@ export function useTablePresetManagement() {
       toast.warning('默认预设不能重命名。');
       return;
     }
-    const preset = getTemplatePreset_ACU(name);
-    if (!preset?.templateStr) {
+    const bridge = getUiBridge();
+    const existing = bridge?.runtime.services.settings.getSnapshot().templatePresets[name];
+    if (!bridge || !existing?.templateJson) {
       toast.warning('找不到目标预设。');
       return;
     }
@@ -361,25 +373,22 @@ export function useTablePresetManagement() {
     const newName = raw.trim();
     if (!newName || newName === name) return;
     await run(async () => {
-      const renamed = renameTemplatePreset_ACU(name, newName);
-      if (!renamed.ok) throw new Error(renamed.error || '重命名失败。');
-      try {
-        if (defaultPresetName.value === name) {
-          const result = await applyTemplatePresetToCurrent_ACU(newName, {
-            source: 'v2_table_drawer_rename',
-            updateGlobal: true,
-            save: true,
-            persistChatScope: false,
-          });
-          if (!result || (typeof result === 'object' && 'saved' in result && result.saved === false)) {
-            throw new Error('重命名后切换全局模板预设失败。');
-          }
-        }
-      } catch (error) {
-        const rollback = renameTemplatePreset_ACU(newName, name);
-        if (!rollback.ok) throw new Error(`${error instanceof Error ? error.message : String(error)}；回滚重命名失败：${rollback.error || '未知错误'}`);
-        throw error;
+      const settings = bridge.runtime.services.settings;
+      if (settings.getSnapshot().templatePresets[newName]) {
+        throw new Error(`预设名「${newName}」已存在。`);
       }
+      const activeCode = settings.getActiveIsolationCode();
+      const result = await settings.withWrite(draft => {
+        const record = draft.templatePresets[name];
+        if (!record) return;
+        delete draft.templatePresets[name];
+        draft.templatePresets[newName] = { ...record, name: newName, updatedAt: Date.now() };
+        const profile = draft.profiles[activeCode];
+        if (profile && profile.activeTemplatePresetName === name) {
+          profile.activeTemplatePresetName = newName;
+        }
+      });
+      if (!result.ok) throw new Error(result.error || '重命名失败。');
       toast.success(`预设已重命名为「${newName}」。`);
     });
   }

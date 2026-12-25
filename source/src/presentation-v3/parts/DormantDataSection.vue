@@ -66,7 +66,7 @@
 import { onMounted } from 'vue';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import { useDormantData } from '../../presentation-v2/composables/useDormantData';
-import type { DormantTableEntry_ACU } from '../../service/template/dormant-data-service';
+import type { DormantTableEntry as DormantTableEntry_ACU } from '../../ui-bridge';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
 import UbRow from '../ui/UbRow.vue';

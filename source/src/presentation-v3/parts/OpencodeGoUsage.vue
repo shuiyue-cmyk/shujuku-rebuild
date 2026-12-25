@@ -42,11 +42,11 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
-  fetchOpencodeGoUsage_ACU,
-  opencodeGoUsageUrl_ACU,
-  type OpencodeGoUsage_ACU,
-} from '../../service/ai/opencode-go-usage';
-import { onTableFillRunEnded_ACU } from '../../service/runtime/state-manager';
+  fetchOpencodeGoUsage as fetchOpencodeGoUsage_ACU,
+  opencodeGoUsageUrl as opencodeGoUsageUrl_ACU,
+  onTableFillRunEnded as onTableFillRunEnded_ACU,
+  type OpencodeGoUsage as OpencodeGoUsage_ACU,
+} from '../../ui-bridge';
 import UbRow from '../ui/UbRow.vue';
 
 const props = defineProps<{ url: string; apiKey: string }>();

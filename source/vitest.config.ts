@@ -37,10 +37,11 @@ export default defineConfig({
   ],
   resolve: {
     alias: {
-      '@shared': path.resolve(__dirname, 'src/shared'),
-      '@data': path.resolve(__dirname, 'src/data'),
-      '@service': path.resolve(__dirname, 'src/service'),
-      '@presentation': path.resolve(__dirname, 'src/presentation'),
+      '@core': path.resolve(__dirname, 'src/core'),
+      '@infra': path.resolve(__dirname, 'src/infra'),
+      '@domain': path.resolve(__dirname, 'src/domain'),
+      '@app': path.resolve(__dirname, 'src/app'),
+      '@ui-bridge': path.resolve(__dirname, 'src/ui-bridge'),
       '@presentation-v2': path.resolve(__dirname, 'src/presentation-v2'),
       // 构建期由 rollup replace 注入；vitest 直接解析到 wasm 引擎（测试通过 mock 替换）
       '__ACU_SQLITE_ENGINE_IMPORT__': 'sql.js/dist/sql-wasm.js',

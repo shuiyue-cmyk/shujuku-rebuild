@@ -174,7 +174,7 @@ import { useLogViewer, type LogLevelFilter } from '../../presentation-v2/composa
 import { useSqlConsole } from '../../presentation-v2/composables/useSqlConsole';
 import { advancedToolsCopy as copy } from '../../presentation-v2/copy/advanced-tools-copy';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
-import type { LogEntry, LogLevel } from '../../shared/log-buffer';
+import type { UiLogEntry as LogEntry, UiLogLevel as LogLevel } from '../../ui-bridge';
 import UbBadge, { type UbBadgeVariant } from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';

@@ -195,9 +195,9 @@
 import { nextTick, ref, watch } from 'vue';
 import { useVisualizerAssistant } from '../../../presentation-v2/composables/visualizer/useVisualizerAssistant';
 import {
-  TEMPLATE_ASSISTANT_PLACEHOLDER_DOCS_ACU,
-  TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU,
-} from '../../../service/template-assistant/service';
+  TEMPLATE_ASSISTANT_PLACEHOLDER_DOCS as TEMPLATE_ASSISTANT_PLACEHOLDER_DOCS_ACU,
+  TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST as TEMPLATE_ASSISTANT_PLACEHOLDER_USER_REQUEST_ACU,
+} from '../../../ui-bridge';
 import PromptSegmentsSheet from '../../parts/PromptSegmentsSheet.vue';
 import UbBadge from '../../ui/UbBadge.vue';
 import UbButton from '../../ui/UbButton.vue';

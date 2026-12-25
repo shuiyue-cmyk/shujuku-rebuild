@@ -1,9 +1,8 @@
 /**
- * 危险操作的「所属聊天」快照。
- * 页面在弹确认框之前拍下快照，确认后执行前核对：聊天已经切换就不执行。
- * 确认框里写的范围、目标都是针对弹出时那个聊天的，不能落到用户没确认过的聊天上。
+ * Snapshot of the active chat/isolation scope captured before opening a
+ * destructive confirmation dialog, verified again before executing the action.
  */
-import { currentChatFileIdentifier_ACU, getCurrentIsolationKey_ACU } from '../../service/runtime/state-manager';
+import { getUiBridge } from '../../ui-bridge/runtime-context';
 
 export interface ChatActionScope_ACU {
   chatIdentity: string;
@@ -12,15 +11,24 @@ export interface ChatActionScope_ACU {
 
 export const CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU = '确认期间当前聊天或隔离标识已切换，本次操作未执行；请在当前聊天重新操作。';
 
-export function captureChatActionScope_ACU(): ChatActionScope_ACU {
+function readScope(): ChatActionScope_ACU {
+  const bridge = getUiBridge();
+  if (!bridge) {
+    return { chatIdentity: '', isolationKey: '' };
+  }
   return {
-    chatIdentity: String(currentChatFileIdentifier_ACU || ''),
-    isolationKey: String(getCurrentIsolationKey_ACU() || ''),
+    chatIdentity: String(bridge.runtime.services.host.getChatId() ?? ''),
+    isolationKey: String(bridge.runtime.services.settings.getActiveIsolationCode() ?? ''),
   };
+}
+
+export function captureChatActionScope_ACU(): ChatActionScope_ACU {
+  return readScope();
 }
 
 export function isChatActionScopeCurrent_ACU(scope: ChatActionScope_ACU | null | undefined): boolean {
   if (!scope) return true;
-  return String(currentChatFileIdentifier_ACU || '') === scope.chatIdentity
-    && String(getCurrentIsolationKey_ACU() || '') === scope.isolationKey;
+  const current = readScope();
+  return current.chatIdentity === scope.chatIdentity
+    && current.isolationKey === scope.isolationKey;
 }

@@ -140,7 +140,7 @@
  * 行/列/单元格锁存在 visualizer store 的锁草稿里；30 行一页。
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
-import { getSheetColumnProjection_ACU } from '../../../shared/ddl-utils';
+import { getSheetColumnProjection as getSheetColumnProjection_ACU } from '../../../ui-bridge';
 import { useVisualizerConfigEditing } from '../../../presentation-v2/composables/visualizer/useVisualizerConfigEditing';
 import { useDialogStore } from '../../../presentation-v2/stores/dialog-store';
 import { useVisualizerStore } from '../../../presentation-v2/stores/visualizer-store';

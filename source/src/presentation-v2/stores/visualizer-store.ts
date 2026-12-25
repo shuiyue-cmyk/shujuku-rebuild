@@ -1,14 +1,8 @@
 import { defineStore } from 'pinia';
 import { markRaw } from 'vue';
-import { TABLE_ORDER_FIELD_ACU } from '../../shared/constants';
-import {
-  assertVisualizerDataOpsEditable_ACU,
-  createVisualizerTempRowId_ACU,
-  recordVisualizerCellUpdate_ACU,
-  recordVisualizerRowDelete_ACU,
-  recordVisualizerRowInsert_ACU,
-  resetVisualizerPendingDataOps_ACU,
-} from '../../service/visualizer/visualizer-data-ops';
+import { getUiBridge, readVisualizerSourceRevision } from '../../ui-bridge';
+
+const TABLE_ORDER_FIELD = 'orderNo';
 
 export type VisualizerMode = 'data' | 'config' | 'assistant' | 'global' | 'table-management';
 export type VisualizerOpenSource = 'external-api' | 'v2-shell';
@@ -28,6 +22,13 @@ export interface VisualizerLockDraft {
   specialIndexLocked: boolean;
 }
 
+export interface VisualizerPendingDataOps {
+  committed: boolean | Record<string, unknown> | null;
+  insertedRows: Array<{ sheetKey: string; rowId: string }>;
+  deletedRows: Array<{ sheetKey: string; rowId: string }>;
+  updatedCells: Array<{ sheetKey: string; rowId: string; columnName: string; value: string }>;
+}
+
 export type VisualizerAssistantTurnState =
   | {
       id: string;
@@ -42,7 +43,7 @@ export type VisualizerAssistantTurnState =
       type: 'round';
       round: number;
       maxRounds: number;
-      roundData: any;
+      roundData: unknown;
       anchorSheetKey: string;
       createdAt: number;
       baselineFingerprint?: string;
@@ -51,7 +52,7 @@ export type VisualizerAssistantTurnState =
       id: string;
       type: 'final';
       userRequest: string;
-      result: any;
+      result: unknown;
       anchorSheetKey: string;
       createdAt: number;
       baselineFingerprint?: string;
@@ -88,7 +89,7 @@ interface VisualizerState {
   templateBaseData: Record<string, any> | null;
   templateBaseSheetOrder: string[];
   deletedSheetKeys: string[];
-  pendingDataOps: any;
+  pendingDataOps: VisualizerPendingDataOps | null;
   lockDirty: boolean;
   pendingLockChanges: any[];
   tableLockDrafts: Record<string, VisualizerLockDraft>;
@@ -114,6 +115,70 @@ interface VisualizerState {
   draftContextInvalid: boolean;
   /** 最近一次载入实际读到的外部数据源 revision（空串＝尚未载入过）。 */
   loadedSourceRevision: string;
+}
+
+let tempRowCounter = 0;
+
+function createTempRowId(): string {
+  tempRowCounter += 1;
+  return `temp_${Date.now()}_${tempRowCounter}`;
+}
+
+function createEmptyPendingDataOps(): VisualizerPendingDataOps {
+  return {
+    committed: false,
+    insertedRows: [],
+    deletedRows: [],
+    updatedCells: [],
+  };
+}
+
+function ensurePendingDataOps(state: VisualizerState): VisualizerPendingDataOps {
+  if (!state.pendingDataOps) {
+    state.pendingDataOps = createEmptyPendingDataOps();
+  }
+  return state.pendingDataOps;
+}
+
+function resetPendingDataOps(state: VisualizerState): void {
+  state.pendingDataOps = createEmptyPendingDataOps();
+}
+
+function assertDataOpsEditable(state: VisualizerState): void {
+  if (state.isSaving) {
+    throw new Error('保存正在进行中，期间不能继续编辑。');
+  }
+  if (ensurePendingDataOps(state).committed) {
+    throw new Error('数据已持久化但本地刷新尚未完成。请先重试保存完成恢复，期间不能继续编辑。');
+  }
+}
+
+function recordRowInsert(state: VisualizerState, sheetKey: string, rowId: string): void {
+  const ops = ensurePendingDataOps(state);
+  ops.insertedRows.push({ sheetKey, rowId });
+}
+
+function recordRowDelete(state: VisualizerState, sheetKey: string, rowId: unknown): void {
+  const ops = ensurePendingDataOps(state);
+  const id = String(rowId ?? '');
+  if (!id) return;
+  ops.deletedRows.push({ sheetKey, rowId: id });
+}
+
+function recordCellUpdate(
+  state: VisualizerState,
+  sheetKey: string,
+  rowId: unknown,
+  columnName: unknown,
+  value: string,
+): void {
+  const ops = ensurePendingDataOps(state);
+  ops.updatedCells.push({
+    sheetKey,
+    rowId: String(rowId ?? ''),
+    columnName: String(columnName ?? ''),
+    value,
+  });
 }
 
 function cloneData<T>(value: T): T {
@@ -142,11 +207,11 @@ function buildSheetOrder(data: Record<string, any>, preferredOrder: string[] = [
   const missing = existing
     .filter(key => !ordered.includes(key))
     .sort((a, b) => {
-      const ao = Number.isFinite(data?.[a]?.[TABLE_ORDER_FIELD_ACU])
-        ? Math.trunc(data[a][TABLE_ORDER_FIELD_ACU])
+      const ao = Number.isFinite(data?.[a]?.[TABLE_ORDER_FIELD])
+        ? Math.trunc(data[a][TABLE_ORDER_FIELD])
         : Infinity;
-      const bo = Number.isFinite(data?.[b]?.[TABLE_ORDER_FIELD_ACU])
-        ? Math.trunc(data[b][TABLE_ORDER_FIELD_ACU])
+      const bo = Number.isFinite(data?.[b]?.[TABLE_ORDER_FIELD])
+        ? Math.trunc(data[b][TABLE_ORDER_FIELD])
         : Infinity;
       if (ao !== bo) return ao - bo;
       return normalizeSheetName(data[a], a).localeCompare(normalizeSheetName(data[b], b));
@@ -155,30 +220,38 @@ function buildSheetOrder(data: Record<string, any>, preferredOrder: string[] = [
   return [...ordered, ...missing];
 }
 
+function readFallbackCatalogFromWindow(): Record<string, any> | null {
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as Record<string, unknown>;
+  const api = win['AutoCardUpdaterAPI'];
+  if (api && typeof api === 'object') {
+    const exporter = (api as Record<string, unknown>)['exportTableAsJson'];
+    if (typeof exporter === 'function') {
+      try {
+        const result = (exporter as () => unknown)();
+        if (result && typeof result === 'object' && !Array.isArray(result)) {
+          return cloneData(result as Record<string, any>);
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * 外部刷新合并窗口（毫秒）。
- *
- * 同一轮提交/切聊会从两条独立路径各发一次「刷新可视化器」请求：
- *   ① presentation/components/pipeline-ui-helpers：数据合并后 200ms 再刷一次；
- *   ② presentation-v2 的模板运行时提交通知（useTemplateRuntimeChangeListener）。
- * 两条最终都只 ++externalRefreshTick，编辑器据此整表重载，因此编辑器开着时每轮都会被
- * 全量重载两次。这里把窗口内的请求合并为一次 tick。
- *
- * 窗口取 500ms：覆盖 ① 自身 200ms 定时器与其调度抖动。
- * 窗口只推迟重载、不会丢重载——任何数据发布都发生在触发它的刷新通知之前，
- * 而窗口末尾的结算一定晚于窗口内最后一条通知，因此结算时读到的必然是窗口内
- * 全部发布之后的状态（与可视化器载入路径的 contextKey 校验同源思路）。
- * 结算时刻会重判脏保护与 revision：期间变脏只记冲突不重载。
  */
-const EXTERNAL_REFRESH_COALESCE_MS_ACU = 500;
-let externalRefreshFlushTimer_ACU: ReturnType<typeof setTimeout> | undefined;
-let externalRefreshPendingRevision_ACU = '';
+const EXTERNAL_REFRESH_COALESCE_MS = 500;
+let externalRefreshFlushTimer: ReturnType<typeof setTimeout> | undefined;
+let externalRefreshPendingRevision = '';
 
 function applyOrderNumbers(data: Record<string, any> | null, orderedKeys: string[]): void {
   if (!data) return;
   orderedKeys.forEach((key, index) => {
     if (data[key] && typeof data[key] === 'object') {
-      data[key][TABLE_ORDER_FIELD_ACU] = index;
+      data[key][TABLE_ORDER_FIELD] = index;
     }
   });
 }
@@ -278,6 +351,17 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
     setSaving(saving: boolean): void {
       this.isSaving = saving;
     },
+    /** 从 vnext services.visualizer / services.table（或回退到 AutoCardUpdaterAPI）载入当前快照。 */
+    loadFromRuntime(): boolean {
+      const bridge = getUiBridge();
+      const catalog = bridge
+        ? (bridge.runtime.services.visualizer.getCatalog() ?? bridge.runtime.services.table.getCatalog())
+        : readFallbackCatalogFromWindow();
+      if (!catalog) return false;
+      const revision = bridge ? readVisualizerSourceRevision() : '';
+      this.loadSnapshot(catalog as unknown as Record<string, any>, [], '', revision);
+      return true;
+    },
     loadSnapshot(data: Record<string, any>, orderedKeys: string[] = [], contextKey = '', sourceRevision = ''): void {
       const nextData = cloneData(data || { mate: { type: 'chatSheets', version: 1 } });
       if (!nextData.mate || typeof nextData.mate !== 'object') {
@@ -292,10 +376,9 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.templateBaseSheetOrder = [...nextOrder];
       this.draftContextKey = String(contextKey || '');
       this.draftContextInvalid = false;
-      // 记录本次载入读到的数据源版本：后续外部刷新据此判定「有没有真的变」。
       this.loadedSourceRevision = String(sourceRevision || '');
       this.deletedSheetKeys = [];
-      resetVisualizerPendingDataOps_ACU(this);
+      resetPendingDataOps(this);
       this.lockDirty = false;
       this.pendingLockChanges = [];
       this.tableLockDrafts = {};
@@ -374,7 +457,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.mode = 'table-management';
     },
     addSheet(key: string, sheet: Record<string, any>): void {
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       if (!this.tempData) this.tempData = { mate: { type: 'chatSheets', version: 1 } };
       const normalizedKey = String(key || '').trim();
       if (!normalizedKey || this.tempData[normalizedKey]) return;
@@ -386,19 +469,17 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.setDirty(true);
     },
     deleteSheet(key: string): void {
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       if (!this.tempData?.[key]) return;
       delete this.tempData[key];
       if (!this.deletedSheetKeys.includes(key)) this.deletedSheetKeys.push(key);
       this.sheetOrder = this.sheetOrder.filter(item => item !== key);
-      // Allow sparse orderNo after delete so pure sheet removal does not rewrite
-      // surviving sheets' metadata and force mixed template commits.
       if (this.currentSheetKey === key) this.currentSheetKey = this.sheetOrder[0] || null;
       if (!this.currentSheetKey && this.mode !== 'table-management') this.mode = 'global';
       this.setDirty(true);
     },
     moveSheet(key: string, direction: 'up' | 'down'): void {
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       const index = this.sheetOrder.indexOf(key);
       if (index === -1) return;
       const nextIndex = direction === 'up' ? index - 1 : index + 1;
@@ -412,24 +493,24 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
     addRow(): void {
       const sheet = this.currentSheet;
       if (!sheet) return;
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       if (!Array.isArray(sheet.content)) sheet.content = [[null, '列1']];
       const headers = Array.isArray(sheet.content[0]) ? sheet.content[0] : [null, '列1'];
       sheet.content[0] = headers;
       const row = new Array(headers.length).fill('');
-      row[0] = createVisualizerTempRowId_ACU();
+      row[0] = createTempRowId();
       sheet.content.push(row);
-      if (this.currentSheetKey) recordVisualizerRowInsert_ACU(this, this.currentSheetKey, String(row[0]));
+      if (this.currentSheetKey) recordRowInsert(this, this.currentSheetKey, String(row[0]));
       this.setDirty(true);
     },
     deleteRow(rowIndex: number): void {
       const sheet = this.currentSheet;
       if (!sheet || !Array.isArray(sheet.content)) return;
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       const target = Math.trunc(Number(rowIndex));
       if (target < 0 || target >= sheet.content.length - 1) return;
       const rowId = sheet.content[target + 1]?.[0];
-      if (this.currentSheetKey) recordVisualizerRowDelete_ACU(this, this.currentSheetKey, rowId);
+      if (this.currentSheetKey) recordRowDelete(this, this.currentSheetKey, rowId);
       sheet.content.splice(target + 1, 1);
       this.shiftLockDraftAfterDelete(this.currentSheetKey, 'row', target);
       this.setDirty(true);
@@ -465,7 +546,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       const sheetKey = targetSheetKey ?? this.currentSheetKey;
       const sheet = sheetKey && this.tempData ? this.tempData[sheetKey] : null;
       if (!sheet || !Array.isArray(sheet.content)) return;
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       const row = Math.trunc(Number(rowIndex));
       const col = Math.trunc(Number(columnIndex));
       if (row < 0 || col < 0) return;
@@ -475,18 +556,20 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       const rowId = contentRow[0];
       const columnName = Array.isArray(sheet.content[0]) ? sheet.content[0][col + 1] : '';
       contentRow[col + 1] = nextValue;
-      if (sheetKey) recordVisualizerCellUpdate_ACU(this, sheetKey, rowId, columnName, nextValue);
+      if (sheetKey) recordCellUpdate(this, sheetKey, rowId, columnName, nextValue);
       this.setDirty(true);
     },
     markSaved(target: VisualizerSaveTarget): void {
       this.templateBaseData = markRaw(cloneData(this.tempData));
       this.templateBaseSheetOrder = [...this.sheetOrder];
       this.deletedSheetKeys = [];
-      resetVisualizerPendingDataOps_ACU(this);
+      resetPendingDataOps(this);
       this.lockDirty = false;
       this.pendingLockChanges = [];
       this.lastSavedTarget = target;
       this.lastSavedAt = Date.now();
+      getUiBridge()?.runtime.services.visualizer.bumpRevision();
+      this.loadedSourceRevision = readVisualizerSourceRevision();
       this.setDirty(false);
     },
     /**
@@ -499,25 +582,25 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
         const draftSheet = this.tempData?.[sheetKey];
         if (baseSheet && draftSheet) baseSheet.content = cloneData(draftSheet.content);
       }
-      resetVisualizerPendingDataOps_ACU(this);
+      resetPendingDataOps(this);
       this.lastSavedTarget = 'data';
       this.lastSavedAt = Date.now();
+      getUiBridge()?.runtime.services.visualizer.bumpRevision();
       this.setDirty(true);
     },
     recordGlobalTemplateSaved(): void {
       this.lastSavedTarget = 'template-global';
       this.lastSavedAt = Date.now();
-      // A global preset write is not a current-chat schema commit. Keep the
-      // chat baseline and dirty state so that an explicit chat save remains required.
     },
     markTemplateSavedWithPendingLocks(): void {
       this.templateBaseData = markRaw(cloneData(this.tempData));
       this.templateBaseSheetOrder = [...this.sheetOrder];
       this.deletedSheetKeys = [];
-      resetVisualizerPendingDataOps_ACU(this);
+      resetPendingDataOps(this);
       this.lastSavedTarget = 'template-chat';
       this.lastSavedAt = Date.now();
       this.lockDirty = true;
+      getUiBridge()?.runtime.services.visualizer.bumpRevision();
       this.setDirty(true);
     },
     getLockDraft(sheetKey: string | null | undefined): VisualizerLockDraft {
@@ -541,7 +624,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       return this.getLockDraft(sheetKey).specialIndexLocked !== false;
     },
     toggleRowLock(sheetKey: string | null | undefined, rowIndex: number): void {
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       const lock = this.getLockDraft(sheetKey);
       const value = Math.trunc(Number(rowIndex));
       if (!Number.isFinite(value)) return;
@@ -552,7 +635,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.setDirty(true);
     },
     toggleColumnLock(sheetKey: string | null | undefined, columnIndex: number): void {
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       const lock = this.getLockDraft(sheetKey);
       const value = Math.trunc(Number(columnIndex));
       if (!Number.isFinite(value)) return;
@@ -563,7 +646,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.setDirty(true);
     },
     toggleCellLock(sheetKey: string | null | undefined, rowIndex: number, columnIndex: number): void {
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       const lock = this.getLockDraft(sheetKey);
       const key = `${Math.trunc(Number(rowIndex))}:${Math.trunc(Number(columnIndex))}`;
       lock.cells = lock.cells.includes(key)
@@ -574,7 +657,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
     },
     applyLockChangesToDraft(changes: any[]): void {
       if (!Array.isArray(changes)) return;
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       changes.forEach(change => {
         const sheetKey = String(change?.sheetKey || '').trim();
         if (!sheetKey) return;
@@ -614,7 +697,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
     },
     queueLockChanges(changes: any[]): void {
       if (!Array.isArray(changes) || changes.length === 0) return;
-      assertVisualizerDataOpsEditable_ACU(this);
+      assertDataOpsEditable(this);
       this.applyLockChangesToDraft(changes);
       this.pendingLockChanges = [
         ...this.pendingLockChanges,
@@ -626,12 +709,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       if (this.draftContextKey) this.draftContextInvalid = true;
     },
     /**
-     * 请求外部刷新。`sourceRevision` 由调用方从数据源现读（见 visualizer-source-revision）：
-     *   - 'ignored'   未激活；
-     *   - 'conflicted' 草稿未保存：只记冲突，绝不覆盖用户改动（脏保护语义不变）；
-     *   - 'unchanged' revision 与上次载入相同：重载只会得到同一份草稿，直接跳过；
-     *   - 'refreshed' 已排入合并窗口，由 flushPendingExternalRefresh 结算成一次 tick。
-     * 省略 revision（空串）＝不做变化判定，等价于旧行为（永远排一次刷新）。
+     * 请求外部刷新。`sourceRevision` 由调用方从数据源现读（或使用 ui-bridge 的 readVisualizerSourceRevision）。
      */
     requestExternalRefresh(sourceRevision = ''): 'ignored' | 'refreshed' | 'conflicted' | 'unchanged' {
       if (!this.isActive) return 'ignored';
@@ -641,36 +719,35 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       }
       const revision = String(sourceRevision || '');
       if (revision && revision === this.loadedSourceRevision) return 'unchanged';
-      externalRefreshPendingRevision_ACU = revision;
-      if (externalRefreshFlushTimer_ACU === undefined) {
-        externalRefreshFlushTimer_ACU = setTimeout(() => {
-          externalRefreshFlushTimer_ACU = undefined;
+      externalRefreshPendingRevision = revision;
+      if (externalRefreshFlushTimer === undefined) {
+        externalRefreshFlushTimer = setTimeout(() => {
+          externalRefreshFlushTimer = undefined;
           this.flushPendingExternalRefresh();
-        }, EXTERNAL_REFRESH_COALESCE_MS_ACU);
+        }, EXTERNAL_REFRESH_COALESCE_MS);
       }
       return 'refreshed';
     },
     /** 合并窗口末尾的统一结算：脏保护与 revision 复检都在这里做一次。 */
     flushPendingExternalRefresh(): void {
-      const pendingRevision = externalRefreshPendingRevision_ACU;
-      externalRefreshPendingRevision_ACU = '';
+      const pendingRevision = externalRefreshPendingRevision;
+      externalRefreshPendingRevision = '';
       if (!this.isActive) return;
       if (this.dirty) {
         this.externalRevisionChanged = true;
         return;
       }
-      // 期间若有别的路径已经把这一版数据载进草稿，就不必再重载一次。
       if (pendingRevision && pendingRevision === this.loadedSourceRevision) return;
       this.externalRevisionChanged = false;
       this.externalRefreshTick += 1;
     },
     /** 丢弃待结算的刷新请求（surface 关闭时调用，避免关闭后再跳一次重载）。 */
     clearPendingExternalRefresh(): void {
-      if (externalRefreshFlushTimer_ACU !== undefined) {
-        clearTimeout(externalRefreshFlushTimer_ACU);
-        externalRefreshFlushTimer_ACU = undefined;
+      if (externalRefreshFlushTimer !== undefined) {
+        clearTimeout(externalRefreshFlushTimer);
+        externalRefreshFlushTimer = undefined;
       }
-      externalRefreshPendingRevision_ACU = '';
+      externalRefreshPendingRevision = '';
     },
     closeSurface(): VisualizerCloseResult {
       this.clearPendingExternalRefresh();
@@ -685,7 +762,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.templateBaseData = null;
       this.templateBaseSheetOrder = [];
       this.deletedSheetKeys = [];
-      resetVisualizerPendingDataOps_ACU(this);
+      resetPendingDataOps(this);
       this.lockDirty = false;
       this.pendingLockChanges = [];
       this.tableLockDrafts = {};

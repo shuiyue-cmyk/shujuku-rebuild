@@ -302,7 +302,7 @@ import {
   type ApiCallStatusFilter_ACU,
 } from '../../presentation-v2/composables/useApiCallLogViewer';
 import { advancedToolsCopy as copy } from '../../presentation-v2/copy/advanced-tools-copy';
-import type { ApiCallLogEntry_ACU, ApiCallStatus_ACU } from '../../shared/api-call-log';
+import type { ApiCallLogEntry as ApiCallLogEntry_ACU, ApiCallStatus as ApiCallStatus_ACU } from '../../ui-bridge';
 import UbBadge, { type UbBadgeVariant } from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';

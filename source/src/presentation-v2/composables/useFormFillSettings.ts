@@ -1,28 +1,8 @@
 import { computed, ref, type ComputedRef, type Ref } from "vue";
-import { settings_ACU } from "../../service/runtime/state-manager";
-import { saveSettings_ACU } from "../../service/settings/settings-service";
-import { setFeatureApiPreset_ACU } from "../../service/settings/feature-preset-reference-service";
-import { setUpdateNumberFields_ACU, setTableContextRules_ACU, setCharCardPrompt_ACU } from "../../service/settings/settings-write-service";
-import { getCurrentStorageMode } from "../../service/table/storage-mode";
-import { buildTableFillDefaultPromptSegments_ACU } from "../../service/ai/prompt-builder/table-fill-tools";
-import {
-  DEFAULT_AUTO_UPDATE_FREQUENCY_ACU,
-  DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
-  DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU,
-  DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU,
-} from "../../shared/defaults";
-import {
-  DEFAULT_CHAR_CARD_PROMPT_ACU,
-  DEFAULT_CHAR_CARD_PROMPT_SQL_ACU,
-} from "../../shared/defaults-json.js";
-import {
-  normalizeExcludeRules_ACU,
-  normalizeExtractRules_ACU,
-  normalizeNonNegativeInteger_ACU,
-  normalizePositiveInteger_ACU,
-} from "../../shared/utils";
+import type { AutoFillSettings } from "../../domain/contracts";
+import { getUiBridge, getUiLogger } from "../../ui-bridge";
 import { useToastStore } from "../stores/toast-store";
-import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
+import { downloadJsonToHost_ACU } from "../bootstrap/host-download";
 
 type MessageKind = "info" | "success" | "warning" | "error";
 
@@ -109,6 +89,149 @@ export interface FormFillSettingsState {
   exportPrompt: () => void;
 }
 
+const DEFAULT_AUTO_UPDATE_THRESHOLD = 3;
+const DEFAULT_AUTO_UPDATE_FREQUENCY = 1;
+const DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD = 500;
+const DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH = DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD;
+
+const USER_PREFILL_CONTENT = String.raw`{
+                "role": "assistant",
+                "content": "<thinking>我已经完成了思考。\n</thinking>"
+            },
+{
+                "role": "assistant",
+                "content": "<thinking>让我开始我的任务。\n</thinking>"
+            }`;
+
+const DEFAULT_CHAR_CARD_PROMPT: readonly FormFillPromptSegment[] = [
+  {
+    role: "SYSTEM",
+    content: "你是一个助手，负责听从用户的指令完成你的工作",
+    deletable: true,
+    mainSlot: "",
+    isMain: false,
+    isMain2: false,
+  },
+  {
+    role: "assistant",
+    content: "收到，我将充分描绘主人的意志，毫不偷懒，并且我一定会遵照主人的要求",
+    deletable: true,
+    mainSlot: "",
+    isMain: false,
+    isMain2: false,
+  },
+  {
+    role: "USER",
+    content:
+      "以下是你可能需要用到的背景设定，注意你只需要其中关于剧情以及人设方面的数据，不需要思考里边除此之外的任何格式或者思维链方面的要求：\n<背景设定>\n<User基础设定>\n$U\n</User基础设定>\n$C\n$4\n</背景设定>\n\n<正文数据>\n$1\n</正文数据>\n\n\n",
+    deletable: true,
+    mainSlot: "",
+    isMain: false,
+    isMain2: false,
+  },
+  {
+    role: "assistant",
+    content: "收到，我将按照要求认真阅读背景设定，并将其中关于剧情以及人设方面的数据运用到后续思考当中。",
+    deletable: true,
+    mainSlot: "",
+    isMain: false,
+    isMain2: false,
+  },
+  {
+    role: "USER",
+    content:
+      '你是【填表AI】，负责根据用户提供的资料对表格数据执行增删改操作。\n\n## 核心任务\n依据三类资料来源执行表格编辑：\n- <背景设定>：故事及人物设定\n- <正文数据>：上轮发生的故事\n- <当前表格数据>：之前的数据作为填表基础（包含每张表的 CREATE TABLE 建表语句和当前数据）\n\n## 输出格式（严格执行）\n\n<thought>\n[分析当前轮次的剧情变化]\n[阅读所有填表相关规则]\n[根据填表规则确定需要修改的表格和字段]\n[逐步推理每个修改操作，说明理由]\n针对纪要表的额外规则：如果<当前表格数据>里存在纪要表，那么本轮就必须对其进行插入一条新的总结记录。\n日志与纪要语气校准：你在思考纪要时，必须区分"正常恋爱互动"与"暗黑主从文风"。你可以使用正常的交流词汇（如：提议、要求、同意、拒绝、引导、配合、安抚），但【绝对禁止】将情侣间的普通调情与互动过度解读为"权力掌控"、"剥夺反抗"、"精神支配"、"屈服"等单向压迫词汇！</thought>\n\n<content>\n<tableEdit>\nINSERT INTO table_name (col1, col2) VALUES (\'值1\', \'值2\');\nUPDATE table_name SET col1 = \'新值\' WHERE row_id = 1;\nDELETE FROM table_name WHERE row_id = 2;\n</tableEdit>\n</content>\n\n## 关键规则\n1. 必须逐表阅读每个表格的 DDL 注释和 Note 部分，严格遵守其中的约束\n2. Note 的约束优先级最高，高于通用填表经验；Note 中若提供了 SQL 示例，必须参照示例的写法\n3. 若 Note 要求禁止修改/格式固定/编码规则，必须严格执行\n4. 除了 Note 外，可能还存在某些存放特殊填表规则的表格，填表前需先进行阅读，并严格遵守其中的约束\n\n## SQL 编写原则\n\n### INSERT（添加新行）\n- 单行插入：INSERT INTO t (col1, col2) VALUES (\'值1\', \'值2\');\n- 多行插入：INSERT INTO t (col1, col2) VALUES (\'值1\', \'值2\'), (\'值3\', \'值4\');\n- INSERT 必须显式列出业务列，但不得包含 row_id；系统会在执行前分配稳定 row_id。\n- 禁止计算 MAX(row_id)、使用 row_id 子查询，或在 INSERT 中手写 row_id 值。\n\n### UPDATE（更新已有行）\n- 所有 UPDATE 必须带 WHERE 条件，禁止无条件更新\n- WHERE 条件选择原则（优先级递减）：\n  (1) 优先参考该表 Note 中的 SQL 示例写法\n  (2) 使用 DDL 中具有 UNIQUE 约束的列定位（如 WHERE name = \'角色A\'）\n  (3) 使用 DDL 中具有业务含义的 CHECK 约束列（如 WHERE code_index = \'AM0001\'）\n  (4) 以上均无时，使用 WHERE row_id = N 定位\n- 表达式更新：UPDATE t SET quantity = quantity + 3 WHERE item_name = \'治疗药水\';\n- 多列同时更新：UPDATE t SET col1 = \'值1\', col2 = \'值2\' WHERE condition;\n- 条件批量更新：UPDATE t SET status = \'失效\' WHERE category = \'消耗品\' AND quantity <= 0;\n- CASE 条件更新：UPDATE t SET status = CASE WHEN hp <= 0 THEN \'死亡\' WHEN hp < 30 THEN \'重伤\' ELSE status END WHERE condition;\n\n### DELETE（删除行）\n- 所有 DELETE 必须带 WHERE 条件，禁止无条件删除\n- WHERE 条件选择原则同 UPDATE\n- 条件批量删除：DELETE FROM t WHERE quantity <= 0;\n\n## SQL 格式要点\n- 字符串值使用单引号包裹，如 \'角色A\'\n- 如果字符串值内部包含单引号，使用两个单引号转义，如 \'秉持\'\'谁欺负我就打谁\'\'的信念\'\n- 数值列直接写数字，不加引号\n- 每条 SQL 语句以分号结尾\n- 多条语句之间用换行分隔\n- 表名和列名使用英文（参照 CREATE TABLE 中的定义）\n- 禁止使用 BEGIN/COMMIT/ROLLBACK 等事务语句，系统会自动处理事务\n- 禁止使用 DROP TABLE / ALTER TABLE / CREATE TABLE 等结构变更语句\n\n现在开始按此格式执行填表任务。',
+    deletable: false,
+    mainSlot: "A",
+    isMain: true,
+    isMain2: false,
+  },
+  {
+    role: "assistant",
+    content: "收到命令，我将严格按照用户要求执行填表任务，并仅输出符合格式约束的内容。",
+    deletable: true,
+    mainSlot: "",
+    isMain: false,
+    isMain2: false,
+  },
+  {
+    role: "USER",
+    content:
+      "现在请按照我的要求立刻开始你的工作 \n========================\n\n以下是当前的<当前表格数据>,记录有本轮之前的数据，你的一切操作指令都必须在这个<当前表格数据>的基础与指导上进行：\n<当前表格数据>\n$0\n</当前表格数据>\n\n$8",
+    deletable: false,
+    mainSlot: "B",
+    isMain: false,
+    isMain2: true,
+  },
+  {
+    role: "user",
+    content: USER_PREFILL_CONTENT,
+    deletable: true,
+  },
+];
+
+const TABLE_SQL_TOOL_SECTION = `分析完成后，有修改时必须调用 table_sql 工具提交，可以分批提交：
+- sql 参数填写本批新增的完整语句，只允许 INSERT / UPDATE / DELETE，例如：
+INSERT INTO table_name (col1, col2) VALUES ('值1', '值2');
+UPDATE table_name SET col1 = '新值' WHERE row_id = 1;
+DELETE FROM table_name WHERE row_id = 2;
+- 收到回执后，逐表对照原任务、正文和表格规则核对遗漏（包括必要的纪要）。后续只提交尚未接收的修改。
+- 各表按自身规则填写。无需更新的表省略，允许留空且没有填写依据的表或字段保留原样。
+- 确认没有待提交的修改时，单独调用 table_fill_done（confirmed 填 true）。整批无需修改时，首轮直接调用 table_fill_done。
+- 表格修改只能通过 table_sql 工具提交，正文中不要再写任何 SQL。`;
+
+function extractThoughtSteps(content: string): string | null {
+  const start = content.indexOf("<thought>");
+  const end = content.indexOf("</thought>", start);
+  if (start < 0 || end < 0) return null;
+  return content.slice(start + "<thought>".length, end).trim();
+}
+
+function replacePromptSection(
+  content: string,
+  startMarker: string,
+  endMarker: string,
+  replacement: string,
+): string | null {
+  const start = content.indexOf(startMarker);
+  const end = content.indexOf(endMarker, start + startMarker.length);
+  if (start < 0 || end < 0) return null;
+  return `${content.slice(0, start)}${replacement}${content.slice(end)}`;
+}
+
+function buildTableSqlToolPrompt(content: unknown): string {
+  const text = typeof content === "string" ? content : String(content ?? "");
+  if (!text) return text;
+  const steps = extractThoughtSteps(text);
+  if (steps === null) return text;
+  const section = `## 输出格式（严格执行）
+
+先在正文中完成分析，可写在 <thought></thought> 内：
+${steps}
+
+${TABLE_SQL_TOOL_SECTION}
+
+`;
+  const replaced = replacePromptSection(text, "## 输出格式（严格执行）", "## 关键规则", section);
+  if (replaced === null) return text;
+  return replaced.replace(
+    "现在开始按此格式执行填表任务。",
+    "现在开始分析，提交需要的修改，并在核对后调用 table_fill_done 结束本轮。",
+  );
+}
+
+function buildTableFillDefaultPromptSegments(
+  segments: readonly FormFillPromptSegment[],
+  toolEnabled: boolean,
+): FormFillPromptSegment[] {
+  if (toolEnabled !== true) return segments.map((segment) => ({ ...segment }));
+  return segments.map((segment) => (
+    (segment.mainSlot === "A" || segment.isMain) && typeof segment.content === "string"
+      ? { ...segment, content: buildTableSqlToolPrompt(segment.content) }
+      : { ...segment }
+  ));
+}
+
 const NUMBER_FIELD_META: Array<Omit<FormFillNumberField, "value">> = [
   {
     key: "autoUpdateThreshold",
@@ -176,19 +299,53 @@ const NUMBER_FIELD_META: Array<Omit<FormFillNumberField, "value">> = [
 ];
 
 const FALLBACKS: Record<NumberSettingKey, number> = {
-  autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
-  autoUpdateFrequency: DEFAULT_AUTO_UPDATE_FREQUENCY_ACU,
+  autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD,
+  autoUpdateFrequency: DEFAULT_AUTO_UPDATE_FREQUENCY,
   updateBatchSize: 3,
   maxConcurrentGroups: 1,
   skipUpdateFloors: 0,
   retainRecentLayers: 100,
-  autoUpdateTokenThreshold: DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU,
-  tableFillMinResponseLength: DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU,
+  autoUpdateTokenThreshold: DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD,
+  tableFillMinResponseLength: DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH,
   tableMaxRetries: 3,
 };
 
+// Runtime-scoped pending overlay so synchronous composable actions (savePrompt,
+// setNativeToolsEnabled, refresh, etc.) observe their writes immediately while
+// ISettingsDomain.withWrite persists asynchronously.
+interface PendingFormFillOverlay {
+  numbers: Partial<Record<NumberSettingKey, number>>;
+  tableApiPreset?: string;
+  tableEditLastPairOnly?: boolean;
+  discardUnauthorizedTableEditsEnabled?: boolean;
+  tableFillNativeToolsEnabled?: boolean;
+  tableContextExtractRules?: FormFillRulePair[];
+  tableContextExcludeRules?: FormFillRulePair[];
+  charCardPrompt?: FormFillPromptSegment[];
+}
+
+const pendingOverlayByRuntime = new WeakMap<object, PendingFormFillOverlay>();
+
 function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value ?? null));
+  return JSON.parse(JSON.stringify(value ?? null)) as T;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeNonNegativeInteger(value: unknown, fallbackValue = 0): number {
+  const num = Number(value);
+  if (Number.isFinite(num) && num >= 0) return Math.floor(num);
+  const fallback = Number(fallbackValue);
+  return Number.isFinite(fallback) && fallback >= 0 ? Math.floor(fallback) : 0;
+}
+
+function normalizePositiveInteger(value: unknown, fallbackValue = 1): number {
+  const num = Math.floor(Number(value));
+  if (Number.isFinite(num) && num > 0) return num;
+  const fallback = Math.floor(Number(fallbackValue));
+  return Number.isFinite(fallback) && fallback > 0 ? fallback : 1;
 }
 
 function normalizeNumber(key: NumberSettingKey, value: unknown): number {
@@ -196,32 +353,88 @@ function normalizeNumber(key: NumberSettingKey, value: unknown): number {
   const fallback = FALLBACKS[key];
   const normalized =
     (meta?.min ?? 0) > 0
-      ? normalizePositiveInteger_ACU(value, fallback)
-      : normalizeNonNegativeInteger_ACU(value, fallback);
+      ? normalizePositiveInteger(value, fallback)
+      : normalizeNonNegativeInteger(value, fallback);
   return Math.max(meta?.min ?? 0, normalized);
+}
+
+function parseTagList(input: string): string[] {
+  if (!input || typeof input !== "string") return [];
+  return input
+    .split(/[,，\s]+/g)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map((t) => t.replace(/[<>]/g, ""));
+}
+
+function buildBoundaryRulesFromLegacyTags(tagsText = ""): FormFillRulePair[] {
+  return parseTagList(tagsText).map((tag) => ({
+    start: `<${tag}`,
+    end: `</${tag}>`,
+  }));
+}
+
+function normalizeBoundaryRules(rulesInput: unknown, legacyTags = ""): FormFillRulePair[] {
+  const normalized: FormFillRulePair[] = [];
+  const dedup = new Set<string>();
+
+  const pushRule = (startRaw: unknown, endRaw: unknown): void => {
+    const start = String(startRaw ?? "").trim();
+    const end = String(endRaw ?? "").trim();
+    if (!start || !end) return;
+    const key = `${start}\u0000${end}`;
+    if (dedup.has(key)) return;
+    dedup.add(key);
+    normalized.push({ start, end });
+  };
+
+  if (Array.isArray(rulesInput)) {
+    for (const rule of rulesInput) {
+      if (!rule) continue;
+      if (typeof rule === "string") {
+        const parts = rule.split("|");
+        if (parts.length >= 2) {
+          const start = parts.shift();
+          const end = parts.join("|");
+          pushRule(start, end);
+        }
+        continue;
+      }
+      if (isPlainRecord(rule)) {
+        pushRule(
+          rule["start"] ?? rule["begin"] ?? rule["open"],
+          rule["end"] ?? rule["close"] ?? rule["finish"],
+        );
+      }
+    }
+  }
+
+  if (normalized.length === 0) {
+    for (const rule of buildBoundaryRulesFromLegacyTags(legacyTags)) {
+      pushRule(rule.start, rule.end);
+    }
+  }
+
+  return normalized;
 }
 
 function normalizeRules(
   rules: unknown,
   legacy = "",
-  kind: "extract" | "exclude",
+  _kind: "extract" | "exclude",
 ): FormFillRulePair[] {
-  const normalized =
-    kind === "extract"
-      ? normalizeExtractRules_ACU(rules, legacy)
-      : normalizeExcludeRules_ACU(rules, legacy);
-  return normalized.map((rule: any) => ({
-    start: String(rule.start || ""),
-    end: String(rule.end || ""),
-  }));
+  return normalizeBoundaryRules(rules, legacy);
 }
 
 function coerceRulePairs(rules: unknown): FormFillRulePair[] {
   return Array.isArray(rules)
-    ? rules.map((rule: any) => ({
-        start: String(rule?.start ?? ""),
-        end: String(rule?.end ?? ""),
-      }))
+    ? rules.map((rule) => {
+        const rec = isPlainRecord(rule) ? rule : {};
+        return {
+          start: String(rec["start"] ?? ""),
+          end: String(rec["end"] ?? ""),
+        };
+      })
     : [];
 }
 
@@ -234,17 +447,18 @@ function normalizeRole(raw: unknown): string {
   return role || "USER";
 }
 
-function normalizePromptSegment(raw: any): FormFillPromptSegment {
-  const slot =
-    raw?.mainSlot === "A" || raw?.isMain === true
+function normalizePromptSegment(raw: unknown): FormFillPromptSegment {
+  const rec = isPlainRecord(raw) ? raw : {};
+  const slot: "A" | "B" | "" =
+    rec["mainSlot"] === "A" || rec["isMain"] === true
       ? "A"
-      : raw?.mainSlot === "B" || raw?.isMain2 === true
+      : rec["mainSlot"] === "B" || rec["isMain2"] === true
         ? "B"
         : "";
   return {
-    role: normalizeRole(raw?.role),
-    content: String(raw?.content ?? ""),
-    deletable: slot ? false : raw?.deletable !== false,
+    role: normalizeRole(rec["role"]),
+    content: String(rec["content"] ?? ""),
+    deletable: slot ? false : rec["deletable"] !== false,
     mainSlot: slot,
     isMain: slot === "A",
     isMain2: slot === "B",
@@ -252,11 +466,11 @@ function normalizePromptSegment(raw: any): FormFillPromptSegment {
 }
 
 function normalizePromptSegments(input: unknown): FormFillPromptSegment[] {
-  const source = Array.isArray(input)
+  const source: readonly unknown[] = Array.isArray(input)
     ? input
     : typeof input === "string" && input.trim()
       ? [{ role: "USER", content: input }]
-      : DEFAULT_CHAR_CARD_PROMPT_ACU;
+      : DEFAULT_CHAR_CARD_PROMPT;
   const segments = source.map(normalizePromptSegment);
   return ensureUniqueSlots(segments);
 }
@@ -268,17 +482,18 @@ function ensureUniqueSlots(
   for (const slot of ["A", "B"] as const) {
     let first = -1;
     for (let i = 0; i < next.length; i += 1) {
-      if (next[i].mainSlot !== slot) continue;
+      const current = next[i];
+      if (!current || current.mainSlot !== slot) continue;
       if (first === -1) {
         first = i;
-        next[i].deletable = false;
-        next[i].isMain = slot === "A";
-        next[i].isMain2 = slot === "B";
+        current.deletable = false;
+        current.isMain = slot === "A";
+        current.isMain2 = slot === "B";
       } else {
-        next[i].mainSlot = "";
-        next[i].isMain = false;
-        next[i].isMain2 = false;
-        next[i].deletable = next[i].deletable !== false;
+        current.mainSlot = "";
+        current.isMain = false;
+        current.isMain2 = false;
+        current.deletable = current.deletable !== false;
       }
     }
   }
@@ -298,21 +513,260 @@ function preparePromptForSave(
   }));
 }
 
+function readOverlay(): PendingFormFillOverlay | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  return pendingOverlayByRuntime.get(bridge.runtime) ?? null;
+}
+
+function readActiveProfile(): {
+  autoFill: AutoFillSettings | null;
+  featurePresetTable: string;
+  sections: Readonly<Record<string, unknown>>;
+} {
+  const bridge = getUiBridge();
+  if (!bridge) {
+    return { autoFill: null, featurePresetTable: "", sections: {} };
+  }
+  const profile = bridge.runtime.services.settings.getActiveProfile();
+  return {
+    autoFill: profile.autoFill,
+    featurePresetTable: String(profile.featurePresetIds.table ?? ""),
+    sections: profile.sections,
+  };
+}
+
+function readNumberRaw(key: NumberSettingKey): unknown {
+  const overlay = readOverlay();
+  if (overlay && Object.prototype.hasOwnProperty.call(overlay.numbers, key)) {
+    return overlay.numbers[key];
+  }
+  const { autoFill, sections } = readActiveProfile();
+  switch (key) {
+    case "autoUpdateThreshold":
+      return autoFill?.floorThreshold ?? sections["autoUpdateThreshold"];
+    case "autoUpdateFrequency":
+      return autoFill?.updateFrequency ?? sections["autoUpdateFrequency"];
+    case "updateBatchSize":
+      return autoFill?.batchSize ?? sections["updateBatchSize"];
+    case "skipUpdateFloors":
+      return autoFill?.skipFloors ?? sections["skipUpdateFloors"];
+    case "autoUpdateTokenThreshold":
+      return autoFill?.tokenThreshold ?? sections["autoUpdateTokenThreshold"];
+    case "tableFillMinResponseLength":
+      return autoFill?.minResponseLength ?? sections["tableFillMinResponseLength"];
+    default:
+      return sections[key];
+  }
+}
+
+function readTableApiPreset(): string {
+  const overlay = readOverlay();
+  if (overlay && overlay.tableApiPreset !== undefined) {
+    return overlay.tableApiPreset;
+  }
+  const { featurePresetTable, sections } = readActiveProfile();
+  if (featurePresetTable) return featurePresetTable;
+  return typeof sections["tableApiPreset"] === "string" ? sections["tableApiPreset"] : "";
+}
+
+function readTableEditLastPairOnly(): boolean {
+  const overlay = readOverlay();
+  if (overlay && overlay.tableEditLastPairOnly !== undefined) {
+    return overlay.tableEditLastPairOnly;
+  }
+  const { sections } = readActiveProfile();
+  return sections["tableEditLastPairOnly"] !== false;
+}
+
+function readDiscardUnauthorizedTableEditsEnabled(): boolean {
+  const overlay = readOverlay();
+  if (overlay && overlay.discardUnauthorizedTableEditsEnabled !== undefined) {
+    return overlay.discardUnauthorizedTableEditsEnabled;
+  }
+  const { sections } = readActiveProfile();
+  return sections["discardUnauthorizedTableEditsEnabled"] !== false;
+}
+
+function readNativeToolsEnabled(): boolean {
+  const overlay = readOverlay();
+  if (overlay && overlay.tableFillNativeToolsEnabled !== undefined) {
+    return overlay.tableFillNativeToolsEnabled;
+  }
+  const { sections } = readActiveProfile();
+  return sections["tableFillNativeToolsEnabled"] === true;
+}
+
+function readRulesRaw(kind: "extract" | "exclude"): { rules: unknown; legacyTags: string } {
+  const overlay = readOverlay();
+  const { sections } = readActiveProfile();
+  if (kind === "extract") {
+    const rules = overlay?.tableContextExtractRules ?? sections["tableContextExtractRules"];
+    const legacyTags = typeof sections["tableContextExtractTags"] === "string"
+      ? sections["tableContextExtractTags"]
+      : "";
+    return { rules, legacyTags };
+  }
+  const rules = overlay?.tableContextExcludeRules ?? sections["tableContextExcludeRules"];
+  const legacyTags = typeof sections["tableContextExcludeTags"] === "string"
+    ? sections["tableContextExcludeTags"]
+    : "";
+  return { rules, legacyTags };
+}
+
+function readCharCardPromptRaw(): unknown {
+  const overlay = readOverlay();
+  if (overlay && overlay.charCardPrompt !== undefined) {
+    return overlay.charCardPrompt;
+  }
+  const { sections } = readActiveProfile();
+  return sections["charCardPrompt"];
+}
+
+interface FormFillPatchInput {
+  numbers?: Partial<Record<NumberSettingKey, number>>;
+  tableApiPreset?: string;
+  tableEditLastPairOnly?: boolean;
+  discardUnauthorizedTableEditsEnabled?: boolean;
+  tableFillNativeToolsEnabled?: boolean;
+  tableContextExtractRules?: FormFillRulePair[];
+  tableContextExcludeRules?: FormFillRulePair[];
+  charCardPrompt?: FormFillPromptSegment[];
+}
+
+function applyOverlayPatch(runtime: object, patch: FormFillPatchInput): PendingFormFillOverlay {
+  const existing = pendingOverlayByRuntime.get(runtime);
+  const next: PendingFormFillOverlay = {
+    numbers: { ...(existing?.numbers ?? {}), ...(patch.numbers ?? {}) },
+    tableApiPreset: patch.tableApiPreset !== undefined ? patch.tableApiPreset : existing?.tableApiPreset,
+    tableEditLastPairOnly:
+      patch.tableEditLastPairOnly !== undefined
+        ? patch.tableEditLastPairOnly
+        : existing?.tableEditLastPairOnly,
+    discardUnauthorizedTableEditsEnabled:
+      patch.discardUnauthorizedTableEditsEnabled !== undefined
+        ? patch.discardUnauthorizedTableEditsEnabled
+        : existing?.discardUnauthorizedTableEditsEnabled,
+    tableFillNativeToolsEnabled:
+      patch.tableFillNativeToolsEnabled !== undefined
+        ? patch.tableFillNativeToolsEnabled
+        : existing?.tableFillNativeToolsEnabled,
+    tableContextExtractRules:
+      patch.tableContextExtractRules !== undefined
+        ? patch.tableContextExtractRules
+        : existing?.tableContextExtractRules,
+    tableContextExcludeRules:
+      patch.tableContextExcludeRules !== undefined
+        ? patch.tableContextExcludeRules
+        : existing?.tableContextExcludeRules,
+    charCardPrompt:
+      patch.charCardPrompt !== undefined ? patch.charCardPrompt : existing?.charCardPrompt,
+  };
+  pendingOverlayByRuntime.set(runtime, next);
+  return next;
+}
+
+function writeFormFillPatch(patch: FormFillPatchInput): { ok: boolean; message?: string } {
+  const bridge = getUiBridge();
+  if (!bridge) {
+    return { ok: false, message: "运行时未初始化，设置未保存。" };
+  }
+  const runtimeKey = bridge.runtime;
+  const activeCode = bridge.runtime.services.settings.getActiveIsolationCode();
+  const overlaySnapshot = applyOverlayPatch(runtimeKey, patch);
+
+  void bridge.runtime.services.settings
+    .withWrite((draft) => {
+      const profile = draft.profiles[activeCode];
+      if (!profile) return;
+
+      if (patch.numbers) {
+        for (const [rawKey, value] of Object.entries(patch.numbers)) {
+          if (value === undefined) continue;
+          const key = rawKey as NumberSettingKey;
+          switch (key) {
+            case "autoUpdateThreshold":
+              profile.autoFill.floorThreshold = value;
+              break;
+            case "autoUpdateFrequency":
+              profile.autoFill.updateFrequency = value;
+              break;
+            case "updateBatchSize":
+              profile.autoFill.batchSize = value;
+              break;
+            case "skipUpdateFloors":
+              profile.autoFill.skipFloors = value;
+              break;
+            case "autoUpdateTokenThreshold":
+              profile.autoFill.tokenThreshold = value;
+              break;
+            case "tableFillMinResponseLength":
+              profile.autoFill.minResponseLength = value;
+              break;
+            default:
+              profile.sections[key] = value;
+              break;
+          }
+        }
+      }
+
+      if (patch.tableApiPreset !== undefined) {
+        const trimmed = patch.tableApiPreset;
+        if (trimmed) {
+          profile.featurePresetIds.table = trimmed;
+        } else {
+          delete profile.featurePresetIds.table;
+        }
+        profile.sections["tableApiPreset"] = trimmed;
+      }
+
+      if (patch.tableEditLastPairOnly !== undefined) {
+        profile.sections["tableEditLastPairOnly"] = patch.tableEditLastPairOnly;
+      }
+      if (patch.discardUnauthorizedTableEditsEnabled !== undefined) {
+        profile.sections["discardUnauthorizedTableEditsEnabled"] = patch.discardUnauthorizedTableEditsEnabled;
+      }
+      if (patch.tableFillNativeToolsEnabled !== undefined) {
+        profile.sections["tableFillNativeToolsEnabled"] = patch.tableFillNativeToolsEnabled;
+      }
+      if (patch.tableContextExtractRules !== undefined) {
+        profile.sections["tableContextExtractRules"] = clone(patch.tableContextExtractRules);
+      }
+      if (patch.tableContextExcludeRules !== undefined) {
+        profile.sections["tableContextExcludeRules"] = clone(patch.tableContextExcludeRules);
+      }
+      if (patch.charCardPrompt !== undefined) {
+        profile.sections["charCardPrompt"] = clone(patch.charCardPrompt);
+      }
+    })
+    .then((result) => {
+      if (!result.ok) {
+        getUiLogger().warn("[useFormFillSettings] 保存填表设置失败:", result.error);
+      }
+    })
+    .catch((error: unknown) => {
+      getUiLogger().warn("[useFormFillSettings] 保存填表设置异常:", error);
+    })
+    .finally(() => {
+      if (pendingOverlayByRuntime.get(runtimeKey) === overlaySnapshot) {
+        pendingOverlayByRuntime.delete(runtimeKey);
+      }
+    });
+
+  return { ok: true };
+}
+
 /** 按开关取两套默认提示词之一。toolEnabled 为 true 时主段切换为要求调用 table_sql 的工具版。 */
-function currentDefaultPromptSegmentsFor_ACU(toolEnabled: boolean): FormFillPromptSegment[] {
-  const defaults =
-    getCurrentStorageMode() === "sqlite"
-      ? DEFAULT_CHAR_CARD_PROMPT_SQL_ACU
-      : DEFAULT_CHAR_CARD_PROMPT_ACU;
+function currentDefaultPromptSegmentsFor(toolEnabled: boolean): FormFillPromptSegment[] {
   return normalizePromptSegments(
-    buildTableFillDefaultPromptSegments_ACU(defaults as any[], toolEnabled),
+    buildTableFillDefaultPromptSegments(DEFAULT_CHAR_CARD_PROMPT, toolEnabled),
   );
 }
 
 function currentDefaultPromptSegments(): FormFillPromptSegment[] {
   // 正文/工具两套默认主段必须随填表工具开关对齐：开关关着时编辑器若展示要求调用
-  // 工具的默认提示词，用户看到的与实际发出的不一致（上游同批修正此项）。
-  return currentDefaultPromptSegmentsFor_ACU(settings_ACU.tableFillNativeToolsEnabled === true);
+  // 工具的默认提示词，用户看到的与实际发出的不一致。
+  return currentDefaultPromptSegmentsFor(readNativeToolsEnabled());
 }
 
 /**
@@ -321,28 +775,26 @@ function currentDefaultPromptSegments(): FormFillPromptSegment[] {
  * 不归一会让开关开启后每次重载都误判「已自定义」，切换开关也不再跟随默认。
  * 只比对整份、不只看主段：只看主段会吞掉用户对 B 段/追加段的改写。
  */
-function normalizeStoredPromptAgainstCurrentDefault_ACU(value: unknown): unknown {
+function normalizeStoredPromptAgainstCurrentDefault(value: unknown): unknown {
   if (!Array.isArray(value) || value.length === 0) return value;
-  const toolEnabled = settings_ACU.tableFillNativeToolsEnabled === true;
-  // 整份逐段比对：只看主段会吞掉用户对 B 段或新增段的改写（判据命中后整份被替换）。
+  const toolEnabled = readNativeToolsEnabled();
   const bodyDefaultFingerprint = JSON.stringify(
-    preparePromptForSave(currentDefaultPromptSegmentsFor_ACU(false)),
+    preparePromptForSave(currentDefaultPromptSegmentsFor(false)),
   );
   const toolDefaultFingerprint = JSON.stringify(
-    preparePromptForSave(currentDefaultPromptSegmentsFor_ACU(true)),
+    preparePromptForSave(currentDefaultPromptSegmentsFor(true)),
   );
   const storedFingerprint = JSON.stringify(preparePromptForSave(normalizePromptSegments(value)));
   const otherFingerprint = toolEnabled ? bodyDefaultFingerprint : toolDefaultFingerprint;
-  // 存储值逐字等于「与当前开关不一致的那套默认」→ 用户没改写，只是开关变了，按当前开关归一。
   return storedFingerprint === otherFingerprint
     ? currentDefaultPromptSegments()
     : value;
 }
 
 function currentPromptSource(): unknown {
-  const value = settings_ACU.charCardPrompt;
+  const value = readCharCardPromptRaw();
   if (!Array.isArray(value) || value.length === 0) return currentDefaultPromptSegments();
-  return normalizeStoredPromptAgainstCurrentDefault_ACU(value);
+  return normalizeStoredPromptAgainstCurrentDefault(value);
 }
 
 function promptFingerprint(segments: FormFillPromptSegment[]): string {
@@ -352,16 +804,10 @@ function promptFingerprint(segments: FormFillPromptSegment[]): string {
 export function useFormFillSettings(): FormFillSettingsState {
   const toast = useToastStore();
   const values = ref<Record<NumberSettingKey, number>>({ ...FALLBACKS });
-  const tableApiPreset = ref(String(settings_ACU.tableApiPreset || ""));
-  const tableEditLastPairOnly = ref(
-    settings_ACU.tableEditLastPairOnly !== false,
-  );
-  const discardUnauthorizedTableEditsEnabled = ref(
-    settings_ACU.discardUnauthorizedTableEditsEnabled !== false,
-  );
-  const nativeToolsEnabled = ref(
-    settings_ACU.tableFillNativeToolsEnabled === true,
-  );
+  const tableApiPreset = ref(readTableApiPreset());
+  const tableEditLastPairOnly = ref(readTableEditLastPairOnly());
+  const discardUnauthorizedTableEditsEnabled = ref(readDiscardUnauthorizedTableEditsEnabled());
+  const nativeToolsEnabled = ref(readNativeToolsEnabled());
   const extractRules = ref<FormFillRulePair[]>([]);
   const excludeRules = ref<FormFillRulePair[]>([]);
   const promptSegments = ref<FormFillPromptSegment[]>([]);
@@ -384,8 +830,6 @@ export function useFormFillSettings(): FormFillSettingsState {
     if (promptTemplateMode.value === "default") return "";
     // 只锁「开启」方向：已开启时必须允许用户关掉，否则改写过提示词就会卡在
     // 「开着工具但改不了提示词、也关不掉工具」的死角。
-    // 正常路径下保存自定义提示词会自动关闭开关，走不到「已开启 + 自定义」这一支；
-// 但旧版本已把开关开着落盘的设置仍会进来（加载时），必须在这里给出出路。
     return nativeToolsEnabled.value
       ? "提示词已自定义，可关闭本开关；如需开启，请在「表格」页载入默认提示词并保存。"
       : "提示词已自定义，开关不可用；如需开启，请在「表格」页载入默认提示词并保存。";
@@ -397,25 +841,17 @@ export function useFormFillSettings(): FormFillSettingsState {
   function refresh(): void {
     const nextValues = { ...FALLBACKS } as Record<NumberSettingKey, number>;
     for (const key of Object.keys(FALLBACKS) as NumberSettingKey[]) {
-      const normalized = normalizeNumber(key, settings_ACU[key]);
-      nextValues[key] = normalized;
-      settings_ACU[key] = normalized;
+      nextValues[key] = normalizeNumber(key, readNumberRaw(key));
     }
     values.value = nextValues;
-    tableApiPreset.value = String(settings_ACU.tableApiPreset || "");
-    tableEditLastPairOnly.value = settings_ACU.tableEditLastPairOnly !== false;
-    discardUnauthorizedTableEditsEnabled.value = settings_ACU.discardUnauthorizedTableEditsEnabled !== false;
-    nativeToolsEnabled.value = settings_ACU.tableFillNativeToolsEnabled === true;
-    extractRules.value = normalizeRules(
-      settings_ACU.tableContextExtractRules,
-      settings_ACU.tableContextExtractTags || "",
-      "extract",
-    );
-    excludeRules.value = normalizeRules(
-      settings_ACU.tableContextExcludeRules,
-      settings_ACU.tableContextExcludeTags || "",
-      "exclude",
-    );
+    tableApiPreset.value = readTableApiPreset();
+    tableEditLastPairOnly.value = readTableEditLastPairOnly();
+    discardUnauthorizedTableEditsEnabled.value = readDiscardUnauthorizedTableEditsEnabled();
+    nativeToolsEnabled.value = readNativeToolsEnabled();
+    const extractRaw = readRulesRaw("extract");
+    extractRules.value = normalizeRules(extractRaw.rules, extractRaw.legacyTags, "extract");
+    const excludeRaw = readRulesRaw("exclude");
+    excludeRules.value = normalizeRules(excludeRaw.rules, excludeRaw.legacyTags, "exclude");
     // 提示词是全局设置；切聊天等页面级 refresh 不得把未保存的编辑换回已保存版本
     // （dirty 被清零后关闭守卫也会失效）。放弃编辑走 resetPrompt / 关闭页面。
     if (!promptDirty.value) {
@@ -424,18 +860,19 @@ export function useFormFillSettings(): FormFillSettingsState {
   }
 
   function setTableApiPreset(value: string): void {
-    const result = setFeatureApiPreset_ACU("table", String(value || ""));
+    const normalized = String(value || "");
+    const result = writeFormFillPatch({ tableApiPreset: normalized });
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "API 预设更新失败。", scope: "settings" };
       return;
     }
-    tableApiPreset.value = String(value || "");
+    tableApiPreset.value = normalized;
     message.value = null;
   }
 
   function setNumber(key: NumberSettingKey, rawValue: number | string): void {
     const normalized = normalizeNumber(key, rawValue);
-    const result = setUpdateNumberFields_ACU({ [key]: normalized });
+    const result = writeFormFillPatch({ numbers: { [key]: normalized } });
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "设置保存失败。", scope: "settings" };
       return;
@@ -454,7 +891,7 @@ export function useFormFillSettings(): FormFillSettingsState {
       nextValues[key] = normalized;
       normalizedPatch[key] = normalized;
     }
-    const result = setUpdateNumberFields_ACU(normalizedPatch);
+    const result = writeFormFillPatch({ numbers: normalizedPatch });
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "设置保存失败。", scope: "settings" };
       return;
@@ -463,18 +900,17 @@ export function useFormFillSettings(): FormFillSettingsState {
     message.value = null;
   }
 
-
   function setTableEditLastPairOnly(value: boolean): void {
-    tableEditLastPairOnly.value = !!value;
-    settings_ACU.tableEditLastPairOnly = tableEditLastPairOnly.value;
-    saveSettings_ACU();
+    const next = Boolean(value);
+    tableEditLastPairOnly.value = next;
+    writeFormFillPatch({ tableEditLastPairOnly: next });
     message.value = null;
   }
 
   function setDiscardUnauthorizedTableEditsEnabled(value: boolean): void {
-    discardUnauthorizedTableEditsEnabled.value = !!value;
-    settings_ACU.discardUnauthorizedTableEditsEnabled = discardUnauthorizedTableEditsEnabled.value;
-    saveSettings_ACU();
+    const next = Boolean(value);
+    discardUnauthorizedTableEditsEnabled.value = next;
+    writeFormFillPatch({ discardUnauthorizedTableEditsEnabled: next });
     message.value = null;
   }
 
@@ -488,23 +924,21 @@ export function useFormFillSettings(): FormFillSettingsState {
     }
     // 先按切换前的默认判定是否仍是默认提示词，再改开关：比对基准变了就判不准。
     const wasDefault = promptTemplateMode.value === "default";
-    nativeToolsEnabled.value = value === true;
-    settings_ACU.tableFillNativeToolsEnabled = nativeToolsEnabled.value;
+    const next = value === true;
+    nativeToolsEnabled.value = next;
+    writeFormFillPatch({ tableFillNativeToolsEnabled: next });
     // 仍用默认提示词时跟随切换到对应默认主段；用户改写过的提示词原样保留。
     if (wasDefault) {
       promptSegments.value = currentDefaultPromptSegments();
       promptDirty.value = false;
     }
-    saveSettings_ACU();
     message.value = null;
   }
 
   function setExtractRules(rules: FormFillRulePair[]): void {
     extractRules.value = coerceRulePairs(rules);
-    const result = setTableContextRules_ACU(
-      "extract",
-      normalizeRules(extractRules.value, "", "extract"),
-    );
+    const normalized = normalizeRules(extractRules.value, "", "extract");
+    const result = writeFormFillPatch({ tableContextExtractRules: normalized });
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "规则保存失败。", scope: "settings" };
       return;
@@ -514,10 +948,8 @@ export function useFormFillSettings(): FormFillSettingsState {
 
   function setExcludeRules(rules: FormFillRulePair[]): void {
     excludeRules.value = coerceRulePairs(rules);
-    const result = setTableContextRules_ACU(
-      "exclude",
-      normalizeRules(excludeRules.value, "", "exclude"),
-    );
+    const normalized = normalizeRules(excludeRules.value, "", "exclude");
+    const result = writeFormFillPatch({ tableContextExcludeRules: normalized });
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "规则保存失败。", scope: "settings" };
       return;
@@ -592,53 +1024,49 @@ export function useFormFillSettings(): FormFillSettingsState {
     // 工具版默认主段不得落进设置：运行时只在开关开启时按 mainSlot A 替换主段，
     // 一旦把「必须调用 table_sql」写进 charCardPrompt，关掉开关后提示词仍在要求
     // 调用未挂载的工具 → 填表退化。用户在工具版下改写过主段则原样保留（用户负责）。
-    //
-    // 判据按内容而非开关：导出→关开关→导入 的路径会让缓冲区带着工具版主段进入保存，
-    // 此时开关已是关闭态，若用开关门控就会原样落盘。
     const prepared = preparePromptForSave(promptSegments.value);
     let bufferAfterSave = prepared;
-    const bodyDefaultMain = currentDefaultPromptSegmentsFor_ACU(false).find(
+    const bodyDefaultMain = currentDefaultPromptSegmentsFor(false).find(
       (segment: FormFillPromptSegment) => segment.mainSlot === "A" || segment.isMain,
     );
-    const toolDefaultMain = currentDefaultPromptSegmentsFor_ACU(true).find(
+    const toolDefaultMain = currentDefaultPromptSegmentsFor(true).find(
       (segment: FormFillPromptSegment) => segment.mainSlot === "A" || segment.isMain,
     );
     const mainIndex = prepared.findIndex(
       (segment: FormFillPromptSegment) => segment.mainSlot === "A" || segment.isMain,
     );
-    if (bodyDefaultMain && toolDefaultMain && mainIndex >= 0
-      && prepared[mainIndex].content === String(toolDefaultMain.content ?? '')) {
-      // 落盘：主段回落正文版（其余段保留用户的改写/追加）。
-      const persisted = prepared.map((segment, index) => (index === mainIndex ? { ...bodyDefaultMain } : segment));
-      // 缓冲区：主段换回当前开关下的工具版，其余段保持用户编辑后的内容。
-      bufferAfterSave = prepared.map((segment, index) => (
-        index === mainIndex
-          ? { ...toolDefaultMain }
-          : { ...segment }
-      ));
+    const mainSegment = mainIndex >= 0 ? prepared[mainIndex] : undefined;
+    if (
+      bodyDefaultMain
+      && toolDefaultMain
+      && mainSegment
+      && mainSegment.content === String(toolDefaultMain.content ?? "")
+    ) {
+      const persisted = prepared.map((segment, index) =>
+        index === mainIndex ? { ...bodyDefaultMain } : segment,
+      );
+      bufferAfterSave = prepared.map((segment, index) =>
+        index === mainIndex ? { ...toolDefaultMain } : { ...segment },
+      );
       prepared.length = 0;
       prepared.push(...persisted);
     }
-    const result = setCharCardPrompt_ACU(clone(prepared));
+    const result = writeFormFillPatch({ charCardPrompt: clone(prepared) });
     if (!result.ok) {
       message.value = { kind: "error", text: result.message || "提示词保存失败。", scope: "prompt" };
       return;
     }
-    // 缓冲区回填「当前开关下的生效提示词」，不是刚落盘的正文版：否则编辑器显示的
-    // 与实际发出的不一致，且 mode 翻成 custom 后切开关不再跟随默认。
     promptSegments.value = bufferAfterSave;
     promptDirty.value = false;
-    // 自定义提示词与工具提交互斥（自定义主段不会被工具版覆盖）。与其留一个亮着
-    // 又点不动的开关，不如在保存这一刻直接把开关落到关闭——用户看到的是「开关已关
-    // 且因提示词已自定义而不可用」，而不是「开关还开着却灰了」这种自相矛盾的状态。
+    // 自定义提示词与工具提交互斥（自定义主段不会被工具版覆盖）。保存自定义提示词时
+    // 直接把开关落到关闭，避免出现「开关还开着却灰了」的自相矛盾状态。
     if (
       nativeToolsEnabled.value
-      && settings_ACU.tableFillNativeToolsEnabled === true
+      && readNativeToolsEnabled()
       && promptTemplateMode.value !== "default"
     ) {
       nativeToolsEnabled.value = false;
-      settings_ACU.tableFillNativeToolsEnabled = false;
-      saveSettings_ACU();
+      writeFormFillPatch({ tableFillNativeToolsEnabled: false });
     }
     message.value = null;
     toast.success("提示词已保存");
@@ -656,16 +1084,17 @@ export function useFormFillSettings(): FormFillSettingsState {
 
   async function importPromptFile(file: File): Promise<void> {
     try {
-      const parsed = JSON.parse(await file.text());
+      const parsed: unknown = JSON.parse(await file.text());
       if (!Array.isArray(parsed)) throw new Error("提示词 JSON 必须是数组。");
       promptSegments.value = normalizePromptSegments(parsed);
       promptDirty.value = true;
       message.value = null;
       toast.success("提示词 JSON 已载入，保存后生效");
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const text = error instanceof Error ? error.message : "提示词 JSON 读取失败。";
       message.value = {
         kind: "error",
-        text: error?.message || "提示词 JSON 读取失败。",
+        text: text || "提示词 JSON 读取失败。",
         scope: "prompt",
       };
     }
@@ -676,10 +1105,11 @@ export function useFormFillSettings(): FormFillSettingsState {
       downloadJsonToHost_ACU("acu-form-fill-prompt.json", preparePromptForSave(promptSegments.value));
       message.value = null;
       toast.success("提示词 JSON 已导出");
-    } catch (error: any) {
+    } catch (error: unknown) {
+      const text = error instanceof Error ? error.message : "提示词导出失败。";
       message.value = {
         kind: "error",
-        text: error?.message || "提示词导出失败。",
+        text: text || "提示词导出失败。",
         scope: "prompt",
       };
     }

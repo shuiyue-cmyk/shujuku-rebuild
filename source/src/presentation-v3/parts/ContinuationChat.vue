@@ -32,8 +32,10 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { AgentSessionEntry_ACU } from '../../service/continuation/agent/agent-session-log';
-import type { ContinuationTask_ACU } from '../../service/continuation/model';
+import type {
+  AgentSessionEntry as AgentSessionEntry_ACU,
+  ContinuationTask as ContinuationTask_ACU,
+} from '../../ui-bridge';
 import UbButton from '../ui/UbButton.vue';
 import ContinuationSessionFeed from './ContinuationSessionFeed.vue';
 

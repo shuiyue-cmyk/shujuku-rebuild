@@ -1,0 +1,188 @@
+import { describe, expect, it } from 'vitest';
+import type { AgentSkillMeta, AgentTakeoverMeta } from '../../../src/domain/m4-contracts';
+import {
+  ACU_SKILL_META_END,
+  ACU_SKILL_META_START,
+  AGENT_TAKEOVER_META_END,
+  AGENT_TAKEOVER_META_START,
+  buildWorldbookEntryDisplayLabel,
+  createAgentTakeoverMetaPattern,
+  createSkillMetaPattern,
+  DB_GENERATED_ENTRY_PREFIXES,
+  embedSkillMeta,
+  embedTakeoverMeta,
+  isDatabaseGeneratedEntry,
+  parseSkillMeta,
+  parseTakeoverMeta,
+  stripSkillMeta,
+  stripTakeoverMetaLoose,
+  stripTakeoverMetaStrict,
+} from '../../../src/domain/worldbook';
+
+describe('worldbook/comment-meta', () => {
+  it('exports exact byte-for-byte compatible marker constants', () => {
+    expect(AGENT_TAKEOVER_META_START).toBe('ACU_AGENT_WORLDBOOK_TAKEOVER_META_START');
+    expect(AGENT_TAKEOVER_META_END).toBe('ACU_AGENT_WORLDBOOK_TAKEOVER_META_END');
+    expect(ACU_SKILL_META_START).toBe('ACU_SKILL_META_START');
+    expect(ACU_SKILL_META_END).toBe('ACU_SKILL_META_END');
+    expect(DB_GENERATED_ENTRY_PREFIXES).toEqual(['TavernDB-ACU-', '外部导入-']);
+  });
+
+  it('creates fresh RegExp instances without shared lastIndex state', () => {
+    const p1 = createAgentTakeoverMetaPattern();
+    const p2 = createAgentTakeoverMetaPattern();
+    expect(p1).not.toBe(p2);
+    expect(p1.global).toBe(true);
+    expect(p1.lastIndex).toBe(0);
+    p1.lastIndex = 99;
+    expect(p2.lastIndex).toBe(0);
+
+    const s1 = createSkillMetaPattern();
+    const s2 = createSkillMetaPattern();
+    expect(s1).not.toBe(s2);
+    expect(s1.global).toBe(true);
+  });
+
+  it('round-trips valid v1 takeover meta and strips strictly vs loosely', () => {
+    const meta: AgentTakeoverMeta = {
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      originalEnabled: true,
+      originalConstant: false,
+      originalKeys: ['dragon', 'wyrm'],
+      takenOverAt: 1700000000000,
+    };
+
+    const embedded = embedTakeoverMeta('龙族设定\n详细说明', meta);
+    const parsed = parseTakeoverMeta(embedded);
+    expect(parsed.unsupportedVersion).toBe(false);
+    expect(parsed.meta).toEqual(meta);
+
+    expect(stripTakeoverMetaStrict(embedded)).toBe('龙族设定\n详细说明');
+    expect(stripTakeoverMetaLoose(embedded)).toBe('龙族设定\n详细说明');
+  });
+
+  it('preserves unknown takeover meta versions under strict strip while removing under loose strip', () => {
+    const unknownBlock = `<!-- ${AGENT_TAKEOVER_META_START}\n${JSON.stringify({ version: 2, kind: 'agent_worldbook_takeover', future: true })}\n${AGENT_TAKEOVER_META_END} -->`;
+    const comment = `魔法体系\n${unknownBlock}`;
+
+    const parsed = parseTakeoverMeta(comment);
+    expect(parsed.meta).toBeNull();
+    expect(parsed.unsupportedVersion).toBe(true);
+
+    expect(stripTakeoverMetaStrict(comment)).toContain(unknownBlock);
+    expect(stripTakeoverMetaLoose(comment)).toBe('魔法体系');
+  });
+
+  it('preserves malformed JSON takeover block under strict strip and flags unsupportedVersion', () => {
+    const badBlock = `<!-- ${AGENT_TAKEOVER_META_START}\n{not-valid-json\n${AGENT_TAKEOVER_META_END} -->`;
+    const comment = `条目标题\n${badBlock}`;
+
+    expect(parseTakeoverMeta(comment)).toEqual({ meta: null, unsupportedVersion: true });
+    expect(stripTakeoverMetaStrict(comment)).toContain('{not-valid-json');
+    expect(stripTakeoverMetaLoose(comment)).toBe('条目标题');
+  });
+
+  it('replaces existing v1 takeover block when re-embedding without duplicating blocks', () => {
+    const meta1: AgentTakeoverMeta = {
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      originalEnabled: true,
+      originalConstant: true,
+      originalKeys: [],
+      takenOverAt: 100,
+    };
+    const meta2: AgentTakeoverMeta = {
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      originalEnabled: false,
+      originalConstant: false,
+      originalKeys: ['k1'],
+      takenOverAt: 200,
+    };
+
+    const once = embedTakeoverMeta('Base', meta1);
+    const twice = embedTakeoverMeta(once, meta2);
+    expect(parseTakeoverMeta(twice).meta).toEqual(meta2);
+    const matches = twice.match(createAgentTakeoverMetaPattern());
+    expect(matches).toHaveLength(1);
+  });
+
+  it('round-trips skill metadata cleanly and replaces prior blocks', () => {
+    const skill1: AgentSkillMeta = {
+      version: 1,
+      skillName: 'Fire Magic',
+      summary: 'Rules for casting fire spells.',
+      triggers: ['fireball', 'flame'],
+      updatedAt: 1700000001000,
+      updatedBy: 'ai',
+    };
+    const skill2: AgentSkillMeta = {
+      version: 1,
+      skillName: 'Pyromancy',
+      summary: 'Updated pyromancy rules.',
+      triggers: ['ember', 'inferno', ''],
+      updatedAt: 1700000002000,
+      updatedBy: 'manual',
+    };
+
+    const embedded1 = embedSkillMeta('火焰魔法', skill1);
+    expect(parseSkillMeta(embedded1)).toEqual(skill1);
+
+    const embedded2 = embedSkillMeta(embedded1, skill2);
+    expect(parseSkillMeta(embedded2)).toEqual({
+      ...skill2,
+      triggers: ['ember', 'inferno'],
+    });
+    expect(stripSkillMeta(embedded2)).toBe('火焰魔法');
+    expect(embedded2.match(createSkillMetaPattern())).toHaveLength(1);
+  });
+
+  it('returns null for invalid or wrong-version skill meta', () => {
+    const bad = `<!-- ${ACU_SKILL_META_START}\n${JSON.stringify({ version: 2, skillName: 'X', summary: '', triggers: [], updatedAt: 0, updatedBy: 'ai' })}\n${ACU_SKILL_META_END} -->`;
+    expect(parseSkillMeta(bad)).toBeNull();
+    expect(parseSkillMeta('Plain comment')).toBeNull();
+  });
+
+  it('builds single-line display labels stripping both v1 takeover and skill meta', () => {
+    const takeover: AgentTakeoverMeta = {
+      version: 1,
+      kind: 'agent_worldbook_takeover',
+      originalEnabled: true,
+      originalConstant: false,
+      originalKeys: ['a'],
+      takenOverAt: 1,
+    };
+    const skill: AgentSkillMeta = {
+      version: 1,
+      skillName: 'Hero',
+      summary: 'Hero lore',
+      triggers: ['hero'],
+      updatedAt: 2,
+      updatedBy: 'ai',
+    };
+
+    const comment = embedSkillMeta(embedTakeoverMeta('第一行\n  第二行   说明', takeover), skill);
+    expect(buildWorldbookEntryDisplayLabel({ comment, uid: 42 })).toBe('第一行 第二行 说明');
+
+    const onlyMeta = embedTakeoverMeta('', takeover);
+    expect(buildWorldbookEntryDisplayLabel({ comment: onlyMeta, uid: 7 })).toBe('条目 7');
+  });
+
+  it('detects DB-generated entries across legacy, udb-table, and isolation keys', () => {
+    expect(isDatabaseGeneratedEntry({ comment: 'TavernDB-ACU-角色表', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: '外部导入-事件', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'udb-table-items', keys: [] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'Items', keys: ['udb-table-items'] })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: 'Custom', keys: [], raw: { udbManaged: true } })).toBe(true);
+    expect(isDatabaseGeneratedEntry({ comment: '用户手写世界书', keys: ['剑'] })).toBe(false);
+
+    // Isolation scoping
+    const slotA = { comment: 'TavernDB-ACU-slotA-角色表', keys: [], raw: { udbManaged: true, udbIsolationKey: 'slotA' } };
+    const slotB = { comment: 'TavernDB-ACU-slotB-角色表', keys: [], raw: { udbManaged: true, udbIsolationKey: 'slotB' } };
+    expect(isDatabaseGeneratedEntry(slotA, 'slotA')).toBe(true);
+    expect(isDatabaseGeneratedEntry(slotA, 'slotB')).toBe(false);
+    expect(isDatabaseGeneratedEntry(slotB, 'slotB')).toBe(true);
+    expect(isDatabaseGeneratedEntry(slotB)).toBe(true);
+  });
+});

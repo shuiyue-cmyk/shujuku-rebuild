@@ -10,7 +10,7 @@
 import type { AcuV2Theme } from './theme-types';
 import { TOKEN_VAR_MAP } from './theme-types';
 import { getAcuHostDocument } from '../bootstrap/host-document';
-import { ACU_HOST_SURFACE_CLASS_ACU } from '../../shared/constants';
+import { ACU_HOST_SURFACE_CLASS as ACU_HOST_SURFACE_CLASS_ACU } from '../../ui-bridge';
 
 export const THEME_STYLE_NODE_ID = 'acu-v2-theme';
 export const APP_ROOT_ID = 'acu-app-v2';

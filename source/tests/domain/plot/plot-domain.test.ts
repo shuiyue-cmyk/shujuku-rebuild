@@ -1,0 +1,345 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Clock } from '../../../src/core/contracts';
+import type {
+  AiCompletionRequest,
+  AiCompletionResult,
+  IAiGateway,
+  ISettingsDomain,
+  MutableSettingsDraft,
+  ProfileSettingsState,
+  SettingsSnapshot,
+  SettingsWriteResult,
+} from '../../../src/domain/contracts';
+import type {
+  ChronicleRecallSettings,
+  IRecallDomain,
+  PlotPresetConfig,
+} from '../../../src/domain/m4-contracts';
+import {
+  BUILTIN_TIME_RECALL_PRESET_ID,
+  PlotDomainService,
+} from '../../../src/domain/plot';
+
+function createFakeClock(initial = 1_000): Clock & { advance(ms: number): void } {
+  let now = initial;
+  return {
+    now: () => now,
+    advance(ms: number) {
+      now += ms;
+    },
+  };
+}
+
+function createMockAiGateway(
+  handler: (req: AiCompletionRequest) => Promise<string> | string,
+): IAiGateway & { calls: AiCompletionRequest[] } {
+  const calls: AiCompletionRequest[] = [];
+  return {
+    calls,
+    async complete(request: AiCompletionRequest): Promise<AiCompletionResult> {
+      calls.push(request);
+      const content = await handler(request);
+      return {
+        content,
+        model: 'mock-model',
+        protocol: 'openai',
+        durationMs: 10,
+        logId: `log-${calls.length}`,
+      };
+    },
+    testConnection: vi.fn(),
+    fetchOpencodeGoUsage: vi.fn(),
+    getCallLogs: () => [],
+    clearCallLogs: vi.fn(),
+    dispose: vi.fn(),
+  };
+}
+
+function createInMemorySettings(): ISettingsDomain {
+  const draft: MutableSettingsDraft = {
+    globalMeta: {
+      version: 1,
+      activeIsolationCode: 'default',
+      isolationCodeList: ['default'],
+      summaryVectorIndexModeGlobal: false,
+      plotEnabledGlobal: true,
+      vectorMemoryConfigGlobal: null,
+    },
+    profiles: {
+      default: {
+        version: 1,
+        apiPresets: [],
+        activeApiPresetId: '',
+        featurePresetIds: {},
+        autoFill: {
+          enabled: false,
+          updateFrequency: 1,
+          floorThreshold: 0,
+          tokenThreshold: 0,
+          minResponseLength: 0,
+          skipFloors: 0,
+          batchSize: 1,
+        },
+        activeTemplatePresetName: '',
+        tableUpdateLocks: {},
+        specialIndexLocks: {},
+        sections: {},
+      },
+    },
+    customTemplates: {},
+    templatePresets: {},
+  };
+
+  const buildSnapshot = (): SettingsSnapshot => {
+    const profile = draft.profiles.default as ProfileSettingsState;
+    return {
+      version: 1,
+      globalMeta: draft.globalMeta,
+      activeIsolationCode: draft.globalMeta.activeIsolationCode,
+      profile,
+      profiles: draft.profiles as Record<string, ProfileSettingsState>,
+      customTemplates: draft.customTemplates,
+      templatePresets: draft.templatePresets,
+      apiPresetRevision: 0,
+      migratedFromLegacy: false,
+    };
+  };
+
+  return {
+    load: async () => buildSnapshot(),
+    getSnapshot: buildSnapshot,
+    getActiveProfile: () => buildSnapshot().profile,
+    getActiveIsolationCode: () => draft.globalMeta.activeIsolationCode,
+    async withWrite(mutator): Promise<SettingsWriteResult> {
+      mutator(draft);
+      return { ok: true, persisted: true, snapshot: buildSnapshot() };
+    },
+    resolveApiPreset: () => null,
+    listApiPresets: () => [],
+    upsertApiPreset: async () => ({ ok: true, persisted: true, snapshot: buildSnapshot() }),
+    deleteApiPreset: async () => ({ ok: true, persisted: true, snapshot: buildSnapshot() }),
+    switchIsolationCode: async () => ({ ok: true, persisted: true, snapshot: buildSnapshot() }),
+    listTemplatePresets: () => [],
+    upsertTemplatePreset: async () => ({ ok: true, persisted: true, snapshot: buildSnapshot() }),
+    deleteTemplatePreset: async () => ({ ok: true, persisted: true, snapshot: buildSnapshot() }),
+    getActiveTemplateJson: () => '{}',
+    subscribe: () => () => {},
+    dispose: () => {},
+  };
+}
+
+function createMockRecallDomain(config: {
+  standalone?: boolean;
+  replacing?: boolean;
+  rawResponse?: string;
+  formattedBlock?: string;
+}): IRecallDomain {
+  const settings: ChronicleRecallSettings = {
+    enabled: true,
+    engine: 'local',
+    mode: config.standalone ? 'standalone' : 'plot_replace',
+    replacePlotRecallTasks: Boolean(config.replacing),
+    localFixedCount: 3,
+    maxRecallCount: 5,
+    contextAiFloors: 4,
+    provider: 'default_preset',
+    batchSize: 10,
+    concurrency: 2,
+    judgeRuns: 1,
+    maxRetries: 1,
+    customDirective: '',
+  };
+
+  return {
+    getSettings: () => settings,
+    isStandaloneActive: () => Boolean(config.standalone),
+    isReplacingPlotTasks: () => Boolean(config.replacing),
+    shouldPauseVectorAutoRecall: () => false,
+    canReplacePlotTask: (task) => Boolean(config.replacing && task?.extractTags === 'recall'),
+    runRecall: vi.fn(),
+    runForPlotTask: vi.fn(async () => ({
+      kind: 'done' as const,
+      rawResponse: config.rawResponse ?? '<recall>now =\nAM0007 | 25m</recall>',
+      result: {
+        status: 'ok' as const,
+        engine: 'local' as const,
+        selected: [],
+        codes: ['AM0007'],
+        formattedBlock: config.formattedBlock ?? 'now =\nAM0007 | 25m',
+        durationMs: 4,
+      },
+    })),
+    dispose: vi.fn(),
+  };
+}
+
+describe('PlotDomainService', () => {
+  it('returns paused_by_recall immediately when standalone recall is active', async () => {
+    const gateway = createMockAiGateway(() => '<plot>Should not run</plot>');
+    const recallDomain = createMockRecallDomain({ standalone: true });
+    const service = new PlotDomainService({ aiGateway: gateway, recallDomain });
+
+    const result = await service.runPlotProgression({ userInput: 'Knock on the gate' });
+
+    expect(result.status).toBe('paused_by_recall');
+    expect(result.taskResults).toHaveLength(0);
+    expect(result.finalInjectionText).toBe('');
+    expect(gateway.calls).toHaveLength(0);
+  });
+
+  it('enforces rate limit cooldown and supports bypassRateLimit', async () => {
+    const clock = createFakeClock(10_000);
+    const gateway = createMockAiGateway(() => '<recall>AM0001 | 5m</recall><plot>Advance scene</plot>');
+    const service = new PlotDomainService({ aiGateway: gateway, clock });
+
+    const preset: PlotPresetConfig = {
+      id: 'rate_test',
+      name: 'Rate Test',
+      rateLimitMs: 5_000,
+      tasks: [
+        { id: 't1', name: 'Plot', enabled: true, stage: 1, order: 0, prompt: '{{userInput}}', extractTags: 'plot' },
+      ],
+    };
+
+    const first = await service.runPlotProgression({ userInput: 'Turn 1', presetOverride: preset });
+    expect(first.status).toBe('ok');
+
+    clock.advance(2_000);
+    const blocked = await service.runPlotProgression({ userInput: 'Turn 2', presetOverride: preset });
+    expect(blocked.status).toBe('rate_limited');
+    expect(blocked.error).toContain('3000ms');
+
+    const bypassed = await service.runPlotProgression({
+      userInput: 'Turn 2 forced',
+      presetOverride: preset,
+      bypassRateLimit: true,
+    });
+    expect(bypassed.status).toBe('ok');
+
+    clock.advance(5_000);
+    const allowedAgain = await service.runPlotProgression({ userInput: 'Turn 3', presetOverride: preset });
+    expect(allowedAgain.status).toBe('ok');
+  });
+
+  it('manages preset CRUD persisted in settings while protecting built-in presets', async () => {
+    const settings = createInMemorySettings();
+    const gateway = createMockAiGateway(() => '<plot>ok</plot>');
+    const service = new PlotDomainService({ aiGateway: gateway, settings });
+
+    expect(service.getActivePreset().id).toBe(BUILTIN_TIME_RECALL_PRESET_ID);
+    expect(await service.deletePreset(BUILTIN_TIME_RECALL_PRESET_ID)).toBe(false);
+    expect(
+      await service.upsertPreset({
+        id: BUILTIN_TIME_RECALL_PRESET_ID,
+        name: 'Tampered',
+        tasks: [],
+      }),
+    ).toBe(false);
+
+    const customPreset: PlotPresetConfig = {
+      id: 'custom_mystery',
+      name: '悬疑推进',
+      builtin: true, // should be stripped for user presets
+      tasks: [
+        { id: 'clue', name: 'Clue', enabled: true, stage: 1, order: 0, prompt: '{{userInput}}', extractTags: 'clue' },
+      ],
+    };
+
+    expect(await service.upsertPreset(customPreset)).toBe(true);
+    expect(service.listPresets().map(p => p.id)).toEqual([
+      BUILTIN_TIME_RECALL_PRESET_ID,
+      'custom_mystery',
+    ]);
+    expect(service.listPresets().find(p => p.id === 'custom_mystery')?.builtin).toBeUndefined();
+
+    expect(await service.setActivePreset('custom_mystery')).toBe(true);
+    expect(service.getActivePreset().id).toBe('custom_mystery');
+
+    expect(await service.deletePreset('custom_mystery')).toBe(true);
+    expect(service.getActivePreset().id).toBe(BUILTIN_TIME_RECALL_PRESET_ID);
+    expect(await service.deletePreset('nonexistent')).toBe(false);
+  });
+
+  it('cancels an in-flight run cleanly when abortActiveRun() is called', async () => {
+    let signalSeen: AbortSignal | undefined;
+    const gateway = createMockAiGateway(async (req) => {
+      signalSeen = req.signal;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 200);
+        req.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          },
+          { once: true },
+        );
+      });
+      return '<plot>late</plot>';
+    });
+
+    const service = new PlotDomainService({ aiGateway: gateway });
+    const runPromise = service.runPlotProgression({
+      userInput: 'Wait for cancel',
+      presetOverride: {
+        id: 'slow_preset',
+        name: 'Slow',
+        tasks: [
+          { id: 'slow', name: 'Slow', enabled: true, stage: 1, order: 0, prompt: '{{userInput}}', extractTags: 'plot' },
+        ],
+      },
+    });
+
+    await Promise.resolve();
+    service.abortActiveRun();
+
+    const result = await runPromise;
+    expect(signalSeen?.aborted).toBe(true);
+    expect(result.status).toBe('aborted');
+    expect(result.finalInjectionText).toBe('');
+  });
+
+  it('runs end-to-end 2-stage "时间召回" with recall delegated to IRecallDomain feeding stage 2 plot task', async () => {
+    const clock = createFakeClock(50_000);
+    const recallDomain = createMockRecallDomain({
+      standalone: false,
+      replacing: true,
+      rawResponse: '<recall>now =\nAM0012 | 18m</recall>',
+      formattedBlock: 'now =\nAM0012 | 18m',
+    });
+
+    const gateway = createMockAiGateway(async (req) => {
+      const userPrompt = req.messages.find(m => m.role === 'user')?.content ?? '';
+      expect(userPrompt).toContain('AM0012 | 18m');
+      expect(userPrompt).toContain('城门外风雪交加');
+      expect(userPrompt).toContain('推开酒馆木门');
+      return '<plot>酒馆内的旧识认出了你身上沾雪的披风，提及十八分钟前的暗号。</plot>';
+    });
+
+    const service = new PlotDomainService({ aiGateway: gateway, recallDomain, clock });
+    const result = await service.runPlotProgression({
+      userInput: '推开酒馆木门',
+      worldbookText: '城门外风雪交加',
+      recentMessages: ['上一轮对话'],
+    });
+
+    expect(result.status).toBe('ok');
+    expect(result.presetName).toBe('时间召回');
+    expect(recallDomain.runForPlotTask).toHaveBeenCalledTimes(1);
+    expect(gateway.calls).toHaveLength(1);
+    expect(result.taskResults.map(t => [t.taskId, t.status])).toEqual([
+      ['time_recall', 'delegated_recall'],
+      ['plot_progression', 'ok'],
+    ]);
+    expect(result.mergedTags).toEqual({
+      recall: 'now =\nAM0012 | 18m',
+      plot: '酒馆内的旧识认出了你身上沾雪的披风，提及十八分钟前的暗号。',
+    });
+    expect(result.finalInjectionText).toContain('<time_recall>\nnow =\nAM0012 | 18m\n</time_recall>');
+    expect(result.finalInjectionText).toContain(
+      '<plot_progression>\n酒馆内的旧识认出了你身上沾雪的披风，提及十八分钟前的暗号。\n</plot_progression>',
+    );
+  });
+});

@@ -95,7 +95,7 @@ import { useDecisionRecallStore } from '../../presentation-v2/stores/decision-re
 import { usePlotPresetStore } from '../../presentation-v2/stores/plot-preset-store';
 import { useRouterStore } from '../../presentation-v2/stores/router-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
-import { logError_ACU } from '../../shared/utils';
+import { logError as logError_ACU } from '../../ui-bridge';
 import { updateTokenSavingsSettings_UB } from '../composables/token-savings-settings';
 import { syncFeaturePageGates_UB } from '../composables/feature-gates';
 import UbBadge from '../ui/UbBadge.vue';

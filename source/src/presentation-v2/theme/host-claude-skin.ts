@@ -6,7 +6,7 @@
  * Claude 风格下令牌已是 Claude 配色；这里再补形状、字阶与动效，同一个样式节点开关：
  * Claude 风格写入、默认风格清空，不动这些弹窗自己的样式表。
  */
-import { ACU_HOST_SURFACE_CLASS_ACU } from '../../shared/constants';
+import { ACU_HOST_SURFACE_CLASS as ACU_HOST_SURFACE_CLASS_ACU } from '../../ui-bridge';
 import { setHostSkinCss } from './host-skin-node';
 import type { AcuV2ColorScheme } from './theme-types';
 

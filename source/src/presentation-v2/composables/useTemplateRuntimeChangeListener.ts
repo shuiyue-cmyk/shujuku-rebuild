@@ -1,11 +1,8 @@
 /**
- * 将非 Vue 的模板提交通知转换为 V2 响应式刷新信号。
- * App 只安装一次监听；页面只观察 tick，因此不会把服务层耦合到 Vue。
+ * Converts vnext table/settings commit notifications into a reactive Vue refresh tick.
  */
 import { onBeforeUnmount, ref, type Ref } from 'vue';
-import {
-  subscribeTemplateRuntimeChanges_ACU,
-} from '../../shared/template-runtime-change';
+import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { requestVisualizerExternalRefresh_ACU } from '../surfaces/visualizer/open-visualizer-surface';
 
 const templateRuntimeChangeTick = ref(0);
@@ -17,7 +14,8 @@ export function useTemplateRuntimeChangeTick(): Ref<number> {
 export function useTemplateRuntimeChangeListener(): void {
   let disposed = false;
   let refreshQueued = false;
-  const unsubscribe = subscribeTemplateRuntimeChanges_ACU(() => {
+
+  const scheduleTick = (): void => {
     if (disposed || refreshQueued) return;
     refreshQueued = true;
     queueMicrotask(() => {
@@ -26,10 +24,15 @@ export function useTemplateRuntimeChangeListener(): void {
       templateRuntimeChangeTick.value += 1;
       void requestVisualizerExternalRefresh_ACU();
     });
-  });
+  };
+
+  const bridge = getUiBridge();
+  const unsubTable = bridge ? bridge.runtime.services.table.onTableUpdated(scheduleTick) : null;
+  const unsubSettings = bridge ? bridge.runtime.services.settings.subscribe(scheduleTick) : null;
 
   onBeforeUnmount(() => {
     disposed = true;
-    unsubscribe();
+    unsubTable?.();
+    unsubSettings?.();
   });
 }

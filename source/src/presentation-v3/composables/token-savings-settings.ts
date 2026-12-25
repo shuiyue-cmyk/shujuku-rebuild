@@ -1,14 +1,16 @@
-import { stopChronicleAutoCompression_ACU } from '../../presentation/bootstrap/chronicle-auto-compression';
-import { readTokenSavingsSettings_ACU, type TokenSavingsSettings_ACU } from '../../service/optimization/token-savings-settings';
-import { settings_ACU } from '../../service/runtime/state-manager';
-import { withSettingsWrite_ACU } from '../../service/settings/settings-write-service';
+import {
+  readTokenSavingsSettingsLive,
+  stopChronicleAutoCompression,
+  writeTokenSavingsSettingsSection,
+  type TokenSavingsSettings,
+} from '../../ui-bridge';
 
-export function updateTokenSavingsSettings_UB(patch: Partial<TokenSavingsSettings_ACU>) {
-  const settings = { ...readTokenSavingsSettings_ACU(), ...patch };
-  const result = withSettingsWrite_ACU(['tokenSavings'], () => { settings_ACU.tokenSavings = settings; });
+export function updateTokenSavingsSettings_UB(patch: Partial<TokenSavingsSettings>) {
+  const settings = { ...readTokenSavingsSettingsLive(), ...patch };
+  const result = writeTokenSavingsSettingsSection(settings);
   if (result.ok && (!settings.enabled || !settings.autoChronicle
     || patch.compressionPreset !== undefined || patch.auditPreset !== undefined)) {
-    stopChronicleAutoCompression_ACU();
+    stopChronicleAutoCompression();
   }
   return result;
 }

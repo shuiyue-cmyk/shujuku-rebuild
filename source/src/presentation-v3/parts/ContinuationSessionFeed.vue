@@ -46,7 +46,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import type { AgentSessionEntry_ACU } from '../../service/continuation/agent/agent-session-log';
+import type { AgentSessionEntry as AgentSessionEntry_ACU } from '../../ui-bridge';
 
 const props = defineProps<{
   entries: AgentSessionEntry_ACU[];

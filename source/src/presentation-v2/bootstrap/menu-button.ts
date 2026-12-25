@@ -9,17 +9,15 @@
  * button 挂 #leftSendForm 下），门控 ensureExtensionsUiReady 由 eventSource once
  * APP_READY 触发。因此本按钮改事件驱动，不再长轮询硬等：
  * 1) 立即试一次（宿主已就绪时零等待）；
- * 2) 订阅 APP_READY（SillyTavern_API_ACU.eventSource，once 优先、on 兜底）；
+ * 2) 订阅 APP_READY（宿主 eventSource，once 优先、on 兜底）；
  * 3) MutationObserver 观察 host document.body 等 #extensionsMenu 出现；
  * 4) 保留短轮询兜底（事件源缺失的宿主）；
  * 5) 主容器长期缺失时走备用入口：挂 wandButton 同宿主 #leftSendForm 旁。
  * 任一路径成功即一次性注入（重复进入幂等）；双锚点缺失则放弃并记错。
  */
-import { logDebug_ACU, logError_ACU } from '../../shared/utils';
-import { SillyTavern_API_ACU } from '../../shared/host-api';
+import { getUiLogger, isTauriRuntime } from '../../ui-bridge';
 import { getAcuHostDocument, getAcuHostWindow, getAcuHostSource } from './host-document';
 import { openAcuV2App } from './mount';
-import { isAcuTauriRuntime, awaitAcuTauriReady_ACU, readPanelRuntimeSnapshot_ACU } from '../../shared/host-bridge';
 
 const MENU_CONTAINER_ID = 'acu-v2-menu-container';
 const MENU_ITEM_ID = 'acu-v2-menu-item';
@@ -36,17 +34,82 @@ let menuButtonInstalled_ACU = false;
 let menuButtonInitStarted_ACU = false;
 let menuButtonObserver_ACU: MutationObserver | null = null;
 
-/** TT 下菜单按钮就绪等待上限：旧内联等待无上限（promise 永不解决则永不注册）。 */
+/** TT 下菜单按钮就绪等待上限：15s 后照常进兜底，不白屏。 */
 const MENU_BUTTON_TAURI_WAIT_MS_ACU = 15000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function resolveHostWindowRecord(): Record<string, unknown> | null {
+  try {
+    return getAcuHostWindow() as unknown as Record<string, unknown>;
+  } catch {
+    return typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : null;
+  }
+}
+
+async function awaitTauriReadyBounded(win: Record<string, unknown> | null, timeoutMs: number): Promise<void> {
+  if (!win) return;
+  const tauri = isRecord(win['__TAURITAVERN__']) ? win['__TAURITAVERN__'] : null;
+  const candidate = (tauri ? tauri['ready'] : undefined) ?? win['__TAURITAVERN_MAIN_READY__'];
+  if (!candidate || typeof candidate !== 'object' || !('then' in candidate)) return;
+  const thenFn = (candidate as { then?: unknown }).then;
+  if (typeof thenFn !== 'function') return;
+  await Promise.race([
+    (candidate as Promise<unknown>).then((): void => undefined, (): void => undefined),
+    new Promise<void>(resolve => {
+      globalThis.setTimeout(resolve, Math.max(0, timeoutMs));
+    }),
+  ]);
+}
+
+function readHostEventContext(): {
+  eventSource?: { once?: (event: string, cb: () => void) => void; on?: (event: string, cb: () => void) => void };
+  eventTypes?: Record<string, string>;
+} | null {
+  const hostWin = resolveHostWindowRecord();
+  if (!hostWin) return null;
+  try {
+    const st = isRecord(hostWin['SillyTavern']) ? hostWin['SillyTavern'] : null;
+    if (st && typeof st['getContext'] === 'function') {
+      const ctx: unknown = (st['getContext'] as () => unknown).call(st);
+      if (isRecord(ctx)) {
+        return {
+          eventSource: isRecord(ctx['eventSource'])
+            ? (ctx['eventSource'] as { once?: (event: string, cb: () => void) => void; on?: (event: string, cb: () => void) => void })
+            : undefined,
+          eventTypes: isRecord(ctx['eventTypes'])
+            ? (ctx['eventTypes'] as Record<string, string>)
+            : undefined,
+        };
+      }
+    }
+  } catch {
+    // 宿主上下文读取失败时降级到 MutationObserver + 短轮询。
+  }
+  return null;
+}
+
+function readPanelRuntimeSnapshot(): { profile: string; manager: string } {
+  try {
+    const hostWin = resolveHostWindowRecord();
+    const tt = hostWin && isRecord(hostWin['__TAURITAVERN__']) ? hostWin['__TAURITAVERN__'] : null;
+    const panelRuntime = tt && isRecord(tt['panelRuntime']) ? tt['panelRuntime'] : null;
+    return {
+      profile: typeof panelRuntime?.['profile'] === 'string' ? panelRuntime['profile'] : 'unknown',
+      manager: typeof panelRuntime?.['manager'] === 'string' ? panelRuntime['manager'] : 'unknown',
+    };
+  } catch {
+    return { profile: 'unknown', manager: 'unknown' };
+  }
+}
 
 /** 注册 UI v2 菜单按钮；TT 下先等 TT 内部 ABI 就绪再进事件驱动流程。 */
 export function registerAcuV2MenuButton(): void {
-  // TT 适配：TauriTavern 下先等 TT 内部 ABI 就绪（宿主异步引导，避免扩展先于 store/菜单就绪注册失败）。
-  // 与 waitForAcuHostReady 共用同一等待器（语义：解决才进；拒绝/超时也进，
-  // 靠 APP_READY/Observer/短轮询兜底——旧内联 `.then(start).catch(start)` 同理，
-  // 只是旧逻辑永不解决时永不注册，新逻辑 15s 后照常进兜底，不白屏）。
-  if (isAcuTauriRuntime()) {
-    void awaitAcuTauriReady_ACU(MENU_BUTTON_TAURI_WAIT_MS_ACU).then(() => startMenuButtonInit_ACU());
+  const hostWin = resolveHostWindowRecord();
+  if (isTauriRuntime(hostWin)) {
+    void awaitTauriReadyBounded(hostWin, MENU_BUTTON_TAURI_WAIT_MS_ACU).then(() => startMenuButtonInit_ACU());
     return;
   }
   startMenuButtonInit_ACU();
@@ -65,10 +128,10 @@ function startMenuButtonInit_ACU(): void {
 /** 订阅宿主 APP_READY（TT dev extensions.js initExtensions 同款门控：once APP_READY）。 */
 function subscribeAppReadyOnce_ACU(): void {
   try {
-    const api = SillyTavern_API_ACU as any;
+    const api = readHostEventContext();
     const eventSource = api?.eventSource;
     if (!eventSource) return;
-    const appReady = api?.eventTypes?.APP_READY ?? 'app_ready';
+    const appReady = api?.eventTypes?.['APP_READY'] ?? 'app_ready';
     const handler = (): void => { tryInsertMenuButton_ACU(); };
     if (typeof eventSource.once === 'function') {
       eventSource.once(appReady, handler);
@@ -85,8 +148,12 @@ function watchExtensionsMenuOnce_ACU(): void {
   try {
     const doc = getAcuHostDocument();
     if (!doc?.body || menuButtonObserver_ACU) return;
-    const hostWin = getAcuHostWindow() as any;
-    const ObserverCtor = hostWin?.MutationObserver ?? (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+    const hostWin = getAcuHostWindow() as unknown as Record<string, unknown>;
+    const ObserverCtor =
+      (typeof hostWin['MutationObserver'] === 'function'
+        ? (hostWin['MutationObserver'] as typeof MutationObserver)
+        : null)
+      ?? (typeof MutationObserver !== 'undefined' ? MutationObserver : null);
     if (typeof ObserverCtor !== 'function') return;
     const observer = new ObserverCtor(() => {
       if (menuButtonInstalled_ACU) {
@@ -176,23 +243,22 @@ function insertFallbackOrGiveUp_ACU(): void {
     const button = buildMenuButton_ACU(doc);
     sendForm.parentNode.insertBefore(button, sendForm.nextSibling);
     markMenuButtonInstalled_ACU('fallback-leftSendForm');
-    logDebug_ACU('[ACU-V2] menu button registered beside #leftSendForm (#extensionsMenu missing, fallback entry).');
+    getUiLogger().debug('[ACU-V2] menu button registered beside #leftSendForm (#extensionsMenu missing, fallback entry).');
     return;
   }
   disconnectMenuButtonObserver_ACU();
-  logError_ACU('[ACU-V2] menu button registration aborted: #extensionsMenu and #leftSendForm both missing.');
+  getUiLogger().error('[ACU-V2] menu button registration aborted: #extensionsMenu and #leftSendForm both missing.');
 }
 
 function markMenuButtonInstalled_ACU(where: string): void {
   menuButtonInstalled_ACU = true;
   disconnectMenuButtonObserver_ACU();
-  logDebug_ACU(`[ACU-V2] menu button registered into ${where}`);
-  // T2 感知日志：只读快照，不分支行为。抽屉关闭时宿主 Panel Runtime 会把面板 DOM park 走，
-  // 用户报“菜单找不到”时，这条日志能区分“没注入”与“被 park 了”。
+  const logger = getUiLogger();
+  logger.debug(`[ACU-V2] menu button registered into ${where}`);
   try {
-    const snapshot = readPanelRuntimeSnapshot_ACU();
-    logDebug_ACU(`[ACU-V2] 面板运行时快照：profile=${snapshot.profile}，manager=${snapshot.manager}。`);
-  } catch { /* 快照函数本身不抛，这里是双保险 */ }
+    const snapshot = readPanelRuntimeSnapshot();
+    logger.debug(`[ACU-V2] 面板运行时快照：profile=${snapshot.profile}，manager=${snapshot.manager}。`);
+  } catch { /* 双保险 */ }
 }
 
 function buildMenuButton_ACU(doc: Document): HTMLElement {

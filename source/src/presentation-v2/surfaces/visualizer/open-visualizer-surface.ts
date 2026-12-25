@@ -1,4 +1,4 @@
-import { logError_ACU } from '../../../shared/utils';
+import { getUiLogger, readVisualizerSourceRevision } from '../../../ui-bridge';
 import {
   getAcuV2PiniaForBridge,
   openAcuV2App,
@@ -11,7 +11,6 @@ import {
   useVisualizerStore,
   type VisualizerOpenSource,
 } from '../../stores/visualizer-store';
-import { readVisualizerSourceRevision_ACU } from '../../../service/visualizer/visualizer-source-revision';
 
 interface OpenVisualizerSurfaceOptions {
   source?: VisualizerOpenSource;
@@ -31,7 +30,7 @@ export async function openAcuV2Shell_ACU(): Promise<boolean> {
     await openAcuV2App();
     return true;
   } catch (error) {
-    logError_ACU('openAcuV2Shell failed:', error);
+    getUiLogger().error('openAcuV2Shell failed:', error);
     return false;
   }
 }
@@ -73,7 +72,7 @@ export async function openVisualizerSurface_ACU(
     });
     return true;
   } catch (error) {
-    logError_ACU('openVisualizerSurface failed:', error);
+    getUiLogger().error('openVisualizerSurface failed:', error);
     return false;
   }
 }
@@ -83,13 +82,13 @@ export async function requestVisualizerExternalRefresh_ACU(): Promise<void> {
   if (!pinia) return;
   // 带上当前数据源 revision：store 据此把同一轮的重复请求合并成一次重载，
   // 并在数据源没变时直接跳过（省掉整表重载与两次全库克隆）。
-  useVisualizerStore(pinia).requestExternalRefresh(readVisualizerSourceRevision_ACU());
+  useVisualizerStore(pinia).requestExternalRefresh(readVisualizerSourceRevision());
 }
 
 /**
  * 返回 V2 可视化表面当前是否处于激活（打开）状态。
- * 供 presentation 层在数据合并后决定是否需要刷新可视化编辑器，
- * 避免面板未打开时仍触发 200ms 延迟刷新与 800ms 前端读取等待。
+ * 供运行时在数据合并后决定是否需要刷新可视化编辑器，
+ * 避免面板未打开时仍触发延迟刷新。
  * 无 pinia（应用未挂载）时视为未激活。
  */
 export function isVisualizerSurfaceActive_ACU(): boolean {
@@ -98,10 +97,12 @@ export function isVisualizerSurfaceActive_ACU(): boolean {
   return useVisualizerStore(pinia).isActive;
 }
 
-function installAutoCardUpdaterV2ApiOnTarget_ACU(target: any): void {
+function installAutoCardUpdaterV2ApiOnTarget_ACU(target: Record<string, unknown> | null | undefined): void {
   if (!target) return;
-  const previous = target.AutoCardUpdaterV2API || {};
-  target.AutoCardUpdaterV2API = {
+  const previous = (target['AutoCardUpdaterV2API'] && typeof target['AutoCardUpdaterV2API'] === 'object')
+    ? (target['AutoCardUpdaterV2API'] as Record<string, unknown>)
+    : {};
+  target['AutoCardUpdaterV2API'] = {
     ...previous,
     open: openAcuV2Shell_ACU,
     openApp: openAcuV2Shell_ACU,
@@ -113,9 +114,9 @@ function installAutoCardUpdaterV2ApiOnTarget_ACU(target: any): void {
 
 export function installAutoCardUpdaterV2Api_ACU(): void {
   if (typeof window === 'undefined') return;
-  installAutoCardUpdaterV2ApiOnTarget_ACU(window as any);
+  installAutoCardUpdaterV2ApiOnTarget_ACU(window as unknown as Record<string, unknown>);
   const hostWindow = getAcuHostWindow();
   if (hostWindow !== window) {
-    installAutoCardUpdaterV2ApiOnTarget_ACU(hostWindow as any);
+    installAutoCardUpdaterV2ApiOnTarget_ACU(hostWindow as unknown as Record<string, unknown>);
   }
 }

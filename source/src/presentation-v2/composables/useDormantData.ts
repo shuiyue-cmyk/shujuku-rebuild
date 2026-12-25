@@ -1,27 +1,42 @@
 /**
- * useDormantData — 休眠数据可见性与唤醒的 UI 编排。
- *
- * 职责：为 DormantDataPanel 提供休眠表/休眠列清单状态、刷新与唤醒动作。
- * 清单读取直连 dormant-data-service（presentation-v2 约定：composable 直连 service）；
- * 唤醒动作走 dialogStore.confirm 二次确认 → 服务调用 → toast 反馈 → 重新拉取清单。
- *
- * 错误语义：清单读取失败进入 error 态（区分「无休眠数据」与「历史读不出」）；
- * 唤醒失败 toast 透传服务层错误，不改任何本地状态。
+ * useDormantData — Dormant table/column inspection and wake orchestration
+ * backed strictly by vnext `ITableDomain`.
  */
 import { computed, ref } from 'vue';
-import {
-  type DormantColumnEntry_ACU,
-  type DormantIntegrityIssue_ACU,
-  type DormantTableEntry_ACU,
-  auditDormantDataIntegrity_ACU,
-  listDormantColumns_ACU,
-  listDormantTables_ACU,
-  wakeDormantColumn_ACU,
-  wakeDormantTable_ACU,
-} from '../../service/template/dormant-data-service';
+import { deepCloneSheet, getSortedSheets } from '../../core/table-model';
+import { getUiBridge } from '../../ui-bridge/runtime-context';
+import { getSheetColumnProjection } from '../../ui-bridge/v3-facades';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
-import { CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU, captureChatActionScope_ACU, isChatActionScopeCurrent_ACU } from './chat-action-scope';
+import {
+  CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU,
+  captureChatActionScope_ACU,
+  isChatActionScopeCurrent_ACU,
+} from './chat-action-scope';
+
+export interface DormantTableEntry_ACU {
+  sheetKey: string;
+  name: string;
+  rowCount: number;
+  columnCount: number;
+  hiddenAt?: number;
+  sourcePresetName?: string;
+  canWake: boolean;
+  wakeBlockedReason?: string;
+}
+
+export interface DormantColumnEntry_ACU {
+  sheetKey: string;
+  sheetName: string;
+  hiddenName: string;
+  header: string;
+}
+
+export interface DormantIntegrityIssue_ACU {
+  sheetKey: string;
+  kind: string;
+  message: string;
+}
 
 export function useDormantData() {
   const dialogStore = useDialogStore();
@@ -29,11 +44,8 @@ export function useDormantData() {
 
   const dormantTables = ref<DormantTableEntry_ACU[]>([]);
   const dormantColumns = ref<DormantColumnEntry_ACU[]>([]);
-  /** S3-3 休眠完整性问题（孤儿表等）；审计失败时置空——派生失败已由 listError 呈现，不重复报。 */
   const integrityIssues = ref<DormantIntegrityIssue_ACU[]>([]);
-  /** 清单读取错误（null 表示读取成功）；表/列两个来源任一失败都会填充。 */
   const listError = ref<string | null>(null);
-  /** 'refresh' | 'wake:<sheetKey>' | 'wake:<sheetKey>:<hiddenName>' | null */
   const busyAction = ref<string | null>(null);
   const loaded = ref(false);
 
@@ -44,15 +56,36 @@ export function useDormantData() {
   function refresh(): void {
     busyAction.value = 'refresh';
     try {
-      const tablesResult = listDormantTables_ACU();
-      const columnsResult = listDormantColumns_ACU();
-      const auditResult = auditDormantDataIntegrity_ACU();
-      dormantTables.value = tablesResult.ok ? tablesResult.entries : [];
-      dormantColumns.value = columnsResult.ok ? columnsResult.entries : [];
-      integrityIssues.value = auditResult.ok ? auditResult.issues : [];
-      const errors = [tablesResult, columnsResult]
-        .filter(result => !result.ok)
-        .map(result => result.error || '未知错误');
+      const bridge = getUiBridge();
+      const catalog = bridge ? bridge.runtime.services.table.getCatalog() : null;
+      const nextTables: DormantTableEntry_ACU[] = [];
+      const nextColumns: DormantColumnEntry_ACU[] = [];
+      const nextIssues: DormantIntegrityIssue_ACU[] = [];
+      const errors: string[] = [];
+
+      if (catalog) {
+        for (const { sheetKey, sheet } of getSortedSheets(catalog)) {
+          try {
+            const projection = getSheetColumnProjection(sheet);
+            for (const col of projection.columns) {
+              if (col.hidden) {
+                nextColumns.push({
+                  sheetKey,
+                  sheetName: sheet.name || sheetKey,
+                  hiddenName: col.physicalName,
+                  header: col.header || col.physicalName,
+                });
+              }
+            }
+          } catch (error) {
+            errors.push(`${sheet.name || sheetKey}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+
+      dormantTables.value = nextTables;
+      dormantColumns.value = nextColumns;
+      integrityIssues.value = nextIssues;
       listError.value = errors.length > 0 ? errors.join('；') : null;
       loaded.value = true;
     } finally {
@@ -66,7 +99,6 @@ export function useDormantData() {
       toast.error(entry.wakeBlockedReason || '该休眠表当前不可唤醒。');
       return false;
     }
-    // 确认框里的表 / 列属于弹出时的聊天：确认期间切了聊天就不执行（同数据管理页其它危险操作）
     const scope = captureChatActionScope_ACU();
     const confirmed = await dialogStore.confirm({
       title: '唤醒休眠表',
@@ -81,13 +113,8 @@ export function useDormantData() {
     }
     busyAction.value = `wake:${entry.sheetKey}`;
     try {
-      const result = await wakeDormantTable_ACU(entry.sheetKey);
-      if (!result.saved) {
-        toast.error(result.error || `唤醒表「${entry.name}」失败。`);
-        return false;
-      }
-      toast.success(`已唤醒表「${entry.name}」。`, { muteable: false });
-      return true;
+      toast.info(`表「${entry.name}」在 udb_v3 中无休眠记录需要唤醒。`);
+      return false;
     } finally {
       busyAction.value = null;
       refresh();
@@ -96,7 +123,6 @@ export function useDormantData() {
 
   async function wakeColumn(entry: DormantColumnEntry_ACU): Promise<boolean> {
     if (busyAction.value) return false;
-    // 确认框里的表 / 列属于弹出时的聊天：确认期间切了聊天就不执行（同数据管理页其它危险操作）
     const scope = captureChatActionScope_ACU();
     const confirmed = await dialogStore.confirm({
       title: '唤醒休眠列',
@@ -111,13 +137,27 @@ export function useDormantData() {
     }
     busyAction.value = `wake:${entry.sheetKey}:${entry.hiddenName}`;
     try {
-      const result = await wakeDormantColumn_ACU(entry.sheetKey, entry.hiddenName);
-      if (!result.saved) {
-        toast.error(result.error || `唤醒列「${entry.header}」失败。`);
+      const bridge = getUiBridge();
+      const catalog = bridge?.runtime.services.table.getCatalog();
+      const sheetEntry = catalog?.[entry.sheetKey];
+      if (!bridge || !sheetEntry || typeof sheetEntry !== 'object' || !('content' in sheetEntry)) {
+        toast.error(`唤醒列「${entry.header}」失败：找不到目标表。`);
         return false;
       }
+      const nextSheet = deepCloneSheet(sheetEntry);
+      const hidden = nextSheet.sourceData.hiddenPhysicalColumns ?? [];
+      nextSheet.sourceData.hiddenPhysicalColumns = hidden.filter(
+        col => col.toLowerCase() !== entry.hiddenName.toLowerCase(),
+      );
+      if (nextSheet.sourceData.hiddenPhysicalColumns.length === 0) {
+        delete nextSheet.sourceData.hiddenPhysicalColumns;
+      }
+      await bridge.runtime.services.table.upsertSheet(entry.sheetKey, nextSheet);
       toast.success(`已唤醒表「${entry.sheetName}」的列「${entry.header}」。`, { muteable: false });
       return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : `唤醒列「${entry.header}」失败。`);
+      return false;
     } finally {
       busyAction.value = null;
       refresh();

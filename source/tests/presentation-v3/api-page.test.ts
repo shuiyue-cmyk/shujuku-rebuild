@@ -23,18 +23,22 @@ function createSettings(): any {
   };
 }
 
-async function mountApiPage(settings = createSettings()) {
-  const fetchModels = vi.fn(async () => ({ success: true, models: ['m1'] }));
-  const testConnection = vi.fn(async (): Promise<any> => ({ ok: true, elapsedMs: 1234, reply: '连接成功' }));
-  vi.doMock('../../src/service/ai/ai-service', async () => {
-    const actual = await vi.importActual<any>('../../src/service/ai/ai-service');
-    return { ...actual, getConnectionManagerProfiles_ACU: () => [], fetchAvailableModels_ACU: fetchModels, testApiConnection_ACU: testConnection };
+async function mountApiPage(settings = createSettings(), options?: { fetchImpl?: typeof fetch }) {
+  const testConnection = vi.fn(async (): Promise<any> => ({ ok: true, latencyMs: 1234, model: 'draft-model', reply: '连接成功' }));
+  if (options?.fetchImpl) {
+    vi.stubGlobal('fetch', options.fetchImpl);
+  }
+  const ctx = await mountV3({
+    settings,
+    uiState: { router: { activePageId: 'api' } },
+    onRuntimeReady: runtime => {
+      vi.spyOn(runtime.services.ai, 'testConnection').mockImplementation(testConnection);
+    },
   });
-  const ctx = await mountV3({ settings, uiState: { router: { activePageId: 'api' } } });
   cleanup = ctx.mount.__resetAcuV2MountForTests;
   const page = () => document.querySelector<HTMLElement>('[data-ub-main]')!;
   const input = (label: string) => page().querySelector<HTMLInputElement>(`[data-ub-row="${label}"] input`)!;
-  return { ...ctx, fetchModels, testConnection, page, input };
+  return { ...ctx, testConnection, page, input };
 }
 
 function typeValue(el: HTMLInputElement, value: string): void {
@@ -46,32 +50,33 @@ let cleanup: (() => void) | null = null;
 afterEach(() => {
   cleanup?.();
   cleanup = null;
-  vi.doUnmock('../../src/service/ai/ai-service');
-  vi.doUnmock('../../src/service/ai/opencode-go-usage');
+  vi.unstubAllGlobals();
 });
 
 describe('API 页', () => {
   it('把其他服务的草稿端点改成 OpenCode Go 不会用旧密钥查用量', async () => {
-    const fetchUsage = vi.fn(async () => {
-      const meter = { percent: 5, limited: false, resetsAt: Date.now() };
-      return { rolling: meter, weekly: meter, monthly: meter };
-    });
-    vi.doMock('../../src/service/ai/opencode-go-usage', async importOriginal => ({
-      ...await importOriginal<typeof import('../../src/service/ai/opencode-go-usage')>(),
-      fetchOpencodeGoUsage_ACU: fetchUsage,
-    }));
+    const meter = { status: 'ok', percent: 5, resetsAt: new Date().toISOString() };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      usage: { rolling: meter, weekly: meter, monthly: meter },
+    }), { status: 200 }));
     const settings = createSettings();
     settings.apiPresets[1].apiConfig.apiKey = 'previous-service-test-key';
-    const { input, page } = await mountApiPage(settings);
+    const { input, page } = await mountApiPage(settings, { fetchImpl: fetchMock });
     typeValue(input('端点（基础 URL）'), 'https://opencode.ai/zen/go/v1');
     await flush();
     await new Promise(resolve => setTimeout(resolve, 550));
-    expect(fetchUsage).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
 
     typeValue(input('API 密钥'), 'go-test-key');
     await flush();
     byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
-    await vi.waitFor(() => expect(fetchUsage).toHaveBeenCalledExactlyOnceWith('https://opencode.ai/zen/go/v1', 'go-test-key', expect.any(AbortSignal)));
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toBe('https://opencode.ai/inference/go/v1/usage');
+      expect((fetchMock.mock.calls[0]?.[1] as RequestInit | undefined)?.headers).toMatchObject({
+        Authorization: 'Bearer go-test-key',
+      });
+    });
   });
 
   it('改名后保存当前预设，并同步当前聊天绑定', { timeout: 60_000 }, async () => {
@@ -159,11 +164,11 @@ describe('API 页', () => {
     byText<HTMLButtonElement>('button', '测试连接', page())!.click();
     await flush();
     expect(testConnection).toHaveBeenCalledTimes(1);
-    expect((testConnection.mock.calls[0] as any[])[0]).toMatchObject({ url: 'https://beta.test', model: 'draft-model' });
+    expect((testConnection.mock.calls[0] as any[])[0]).toMatchObject({ endpoint: 'https://beta.test', model: 'draft-model' });
     expect(settings.apiPresets.find((preset: any) => preset.name === 'beta').apiConfig.model).toBe('beta-model');
     expect(page().textContent).toContain('连接成功（1.2 秒）：连接成功');
 
-    testConnection.mockResolvedValueOnce({ ok: false, elapsedMs: 300, status: 401, error: 'API请求失败: 401 invalid key' });
+    testConnection.mockResolvedValueOnce({ ok: false, latencyMs: 300, error: 'API请求失败: 401 invalid key' });
     byText<HTMLButtonElement>('button', '测试连接', page())!.click();
     await flush();
     expect(page().textContent).toContain('连接失败（300 毫秒）：API请求失败: 401 invalid key');
@@ -180,7 +185,7 @@ describe('API 页', () => {
     await flush();
     byText<HTMLElement>('.ub-picker-panel__item', 'alpha')!.click();
     await flush();
-    resolveTest?.({ ok: true, elapsedMs: 20_000, reply: '这是 beta 端点的回复' });
+    resolveTest?.({ ok: true, latencyMs: 20_000, reply: '这是 beta 端点的回复' });
     await flush();
 
     expect(page().textContent).not.toContain('这是 beta 端点的回复');
@@ -188,17 +193,24 @@ describe('API 页', () => {
   });
 
   it('「加载模型」按草稿的接口协议探活：customApiFormat 透传', { timeout: 60_000 }, async () => {
+    const fetchModels = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 }));
     const settings = createSettings();
     settings.apiPresets[1].apiConfig.customApiFormat = 'claude_messages';
-    const { page, fetchModels } = await mountApiPage(settings);
+    settings.apiPresets[1].apiConfig.apiKey = 'sk-claude';
+    const { page } = await mountApiPage(settings, { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
     expect(fetchModels).toHaveBeenCalledTimes(1);
-    expect(fetchModels).toHaveBeenCalledWith('https://beta.test', '', 'claude_messages', { force: true });
+    expect(String(fetchModels.mock.calls[0]?.[0])).toBe('https://beta.test/v1/models');
+    expect((fetchModels.mock.calls[0]?.[1] as RequestInit)?.headers).toMatchObject({
+      'x-api-key': 'sk-claude',
+      'anthropic-version': '2023-06-01',
+    });
   });
 
   it('G02-03：加载模型后切预设 / 新建草稿，模型下拉不残留在新表单下', { timeout: 60_000 }, async () => {
-    const { page } = await mountApiPage();
+    const fetchModels = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 }));
+    const { page } = await mountApiPage(createSettings(), { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
     expect(page().querySelector('select[aria-label="模型列表"]')).not.toBeNull();
@@ -221,7 +233,8 @@ describe('API 页', () => {
   });
 
   it('加载模型后改名保存：保存的还是这份内容，模型下拉保留', { timeout: 60_000 }, async () => {
-    const { page, input } = await mountApiPage();
+    const fetchModels = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 }));
+    const { page, input } = await mountApiPage(createSettings(), { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
     expect(page().querySelector('select[aria-label="模型列表"]')).not.toBeNull();
@@ -235,9 +248,9 @@ describe('API 页', () => {
   });
 
   it('G02-03：加载模型在途时切预设，迟到的模型列表不挂到新预设下', { timeout: 60_000 }, async () => {
-    const { page, fetchModels } = await mountApiPage();
-    let resolveModels: ((value: any) => void) | null = null;
-    fetchModels.mockImplementationOnce(() => new Promise(resolve => { resolveModels = resolve; }));
+    let resolveModels: ((value: Response) => void) | null = null;
+    const fetchModels = vi.fn(() => new Promise<Response>(resolve => { resolveModels = resolve; }));
+    const { page } = await mountApiPage(createSettings(), { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
 
@@ -245,7 +258,7 @@ describe('API 页', () => {
     await flush();
     byText<HTMLElement>('.ub-picker-panel__item', 'alpha')!.click();
     await flush();
-    resolveModels?.({ success: true, models: ['beta-only-model'] });
+    resolveModels?.(new Response(JSON.stringify({ data: [{ id: 'beta-only-model' }] }), { status: 200 }));
     await flush();
 
     expect(page().textContent).not.toContain('beta-only-model');
@@ -253,24 +266,30 @@ describe('API 页', () => {
   });
 
   it('G02-03：加载失败的报错文案同样不随预设切换残留', { timeout: 60_000 }, async () => {
-    const { page, fetchModels } = await mountApiPage();
-    fetchModels.mockResolvedValueOnce({ success: false, error: '模型列表加载失败：501' });
+    const fetchModels = vi.fn(async () => new Response('', { status: 501 }));
+    const { page } = await mountApiPage(createSettings(), { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
-    expect(page().textContent).toContain('模型列表加载失败：501');
+    expect(page().textContent).toContain('HTTP 501');
 
     page().querySelector<HTMLButtonElement>('.ub-picker__trigger')!.click();
     await flush();
     byText<HTMLElement>('.ub-picker-panel__item', 'alpha')!.click();
     await flush();
-    expect(page().textContent).not.toContain('模型列表加载失败：501');
+    expect(page().textContent).not.toContain('HTTP 501');
   });
 
   it('未设置接口协议的旧预设探活回退 openai_compat', { timeout: 60_000 }, async () => {
-    const { page, fetchModels } = await mountApiPage();
+    const fetchModels = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'm1' }] }), { status: 200 }));
+    const settings = createSettings();
+    settings.apiPresets[1].apiConfig.apiKey = 'sk-oai';
+    const { page } = await mountApiPage(settings, { fetchImpl: fetchModels });
     byText<HTMLButtonElement>('button', '加载模型', page())!.click();
     await flush();
-    expect(fetchModels).toHaveBeenCalledWith('https://beta.test', '', 'openai_compat', { force: true });
+    expect(String(fetchModels.mock.calls[0]?.[0])).toBe('https://beta.test/v1/models');
+    expect((fetchModels.mock.calls[0]?.[1] as RequestInit)?.headers).toMatchObject({
+      Authorization: 'Bearer sk-oai',
+    });
   });
 
   describe('OpenCode Go 用量', () => {
@@ -325,11 +344,8 @@ describe('API 页', () => {
       expect(row.textContent).toContain('本月');
       expect(row.textContent).toContain('93%');
 
-      const state = await import('../../src/service/runtime/state-manager');
-      state._set_isAutoUpdatingCard_ACU(true);
-      await flush();
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      state._set_isAutoUpdatingCard_ACU(false);
+      const { notifyTableFillRunEnded } = await import('../../src/ui-bridge');
+      notifyTableFillRunEnded();
       await flush();
 
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -359,9 +375,8 @@ describe('API 页', () => {
       expect(usageRow(page)).toBeNull();
       expect(fetchMock).not.toHaveBeenCalled();
 
-      const state = await import('../../src/service/runtime/state-manager');
-      state._set_isAutoUpdatingCard_ACU(true);
-      state._set_isAutoUpdatingCard_ACU(false);
+      const { notifyTableFillRunEnded } = await import('../../src/ui-bridge');
+      notifyTableFillRunEnded();
       await flush();
       expect(fetchMock).not.toHaveBeenCalled();
     });

@@ -3,8 +3,15 @@
  *
  * 与 useApiPresetManagement 形态一致：drawerView = closed/manage/create/edit。
  * edit 视图内嵌 usePlotTaskEditing，drawer 关闭时丢弃 draft。
+ * Backed by `src/` (`services.plot` + `plot-presets`). Zero legacy imports.
  */
 import { computed, reactive, ref } from 'vue';
+import {
+  exportPlotPresetJson,
+  importPlotPresetJson,
+  normalizePlotPreset,
+} from '../../domain/plot/plot-presets';
+import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 import {
   getDefaultPlotPresetRawForV2,
@@ -15,7 +22,6 @@ import {
 } from '../stores/plot-preset-store';
 import { useToastStore } from '../stores/toast-store';
 import { usePlotTaskEditing } from './usePlotTaskEditing';
-import { normalizeExcludeRules_ACU, normalizeExtractRules_ACU } from '../../shared/utils';
 
 export type PlotDrawerView = 'closed' | 'manage' | 'create' | 'edit';
 export type { PlotRateField } from '../stores/plot-preset-store';
@@ -58,14 +64,14 @@ function coercePlotRate(field: PlotRateField, value: unknown): number {
   return Number.isFinite(n) ? n : getDefaultPlotRateValueForV2(field);
 }
 
-function readDraftRates(raw: Record<string, any> | null | undefined): PlotRateDraft {
+function readDraftRates(raw: Record<string, unknown> | null | undefined): PlotRateDraft {
   return PLOT_RATE_FIELDS.reduce((acc, field) => {
     acc[field] = coercePlotRate(field, raw?.[field]);
     return acc;
   }, {} as PlotRateDraft);
 }
 
-function writeDraftRates(raw: Record<string, any>, rates: PlotRateDraft): void {
+function writeDraftRates(raw: Record<string, unknown>, rates: PlotRateDraft): void {
   for (const field of PLOT_RATE_FIELDS) {
     raw[field] = coercePlotRate(field, rates[field]);
   }
@@ -75,7 +81,7 @@ function emptyDraftRates(): PlotRateDraft {
   return readDraftRates(null);
 }
 
-function defaultRawPreset(): Record<string, any> {
+function defaultRawPreset(): Record<string, unknown> {
   return getDefaultPlotPresetRawForV2();
 }
 
@@ -91,27 +97,69 @@ function uniquePresetName(baseName: string, names: string[]): string {
   return `${normalizedBase} (${Date.now()})`;
 }
 
-function normalizeRulePairs(rules: unknown, legacyTags: unknown, kind: 'extract' | 'exclude'): PlotContextRulePair[] {
-  const normalized = kind === 'extract'
-    ? normalizeExtractRules_ACU(rules, String(legacyTags || ''))
-    : normalizeExcludeRules_ACU(rules, String(legacyTags || ''));
-  return normalized.map((rule: any) => ({
-    start: String(rule.start || ''),
-    end: String(rule.end || ''),
-  }));
+function buildBoundaryRulesFromLegacyTags(legacyTags: string): PlotContextRulePair[] {
+  return String(legacyTags || '')
+    .split(/[,，\n]/)
+    .map(tag => tag.trim())
+    .filter(Boolean)
+    .map(tag => ({ start: `<${tag}>`, end: `</${tag}>` }));
+}
+
+function normalizeRulePairs(rules: unknown, legacyTags: unknown): PlotContextRulePair[] {
+  const normalized: PlotContextRulePair[] = [];
+  const dedup = new Set<string>();
+
+  const pushRule = (startRaw: unknown, endRaw: unknown): void => {
+    const start = String(startRaw ?? '').trim();
+    const end = String(endRaw ?? '').trim();
+    if (!start || !end) return;
+    const key = `${start}\u0000${end}`;
+    if (dedup.has(key)) return;
+    dedup.add(key);
+    normalized.push({ start, end });
+  };
+
+  if (Array.isArray(rules)) {
+    for (const rule of rules) {
+      if (!rule) continue;
+      if (typeof rule === 'string') {
+        const parts = rule.split('|');
+        if (parts.length >= 2) {
+          const start = parts.shift();
+          pushRule(start, parts.join('|'));
+        }
+        continue;
+      }
+      if (typeof rule === 'object') {
+        const rec = rule as Record<string, unknown>;
+        pushRule(rec.start ?? rec.begin ?? rec.open, rec.end ?? rec.close ?? rec.finish);
+      }
+    }
+  }
+
+  if (normalized.length === 0 && legacyTags) {
+    for (const rule of buildBoundaryRulesFromLegacyTags(String(legacyTags))) {
+      pushRule(rule.start, rule.end);
+    }
+  }
+
+  return normalized;
 }
 
 function coerceRulePairs(rules: unknown): PlotContextRulePair[] {
   return Array.isArray(rules)
-    ? rules.map((rule: any) => ({
-        start: String(rule?.start || ''),
-        end: String(rule?.end || ''),
-      }))
+    ? rules.map((rule) => {
+        const rec = rule && typeof rule === 'object' ? rule as Record<string, unknown> : {};
+        return {
+          start: String(rec.start ?? ''),
+          end: String(rec.end ?? ''),
+        };
+      })
     : [];
 }
 
-function rulesForSave(rules: PlotContextRulePair[], kind: 'extract' | 'exclude'): PlotContextRulePair[] {
-  return normalizeRulePairs(rules, '', kind);
+function rulesForSave(rules: PlotContextRulePair[]): PlotContextRulePair[] {
+  return normalizeRulePairs(rules, '');
 }
 
 export function usePlotPresetManagement() {
@@ -125,7 +173,7 @@ export function usePlotPresetManagement() {
   const draftMeta = reactive<DraftMeta>(emptyDraftMeta());
   const contextRules = reactive<DraftContextRules>(emptyContextRules());
   const draftRates = reactive<PlotRateDraft>(emptyDraftRates());
-  const draftRaw = ref<Record<string, any>>(defaultRawPreset());
+  const draftRaw = ref<Record<string, unknown>>(defaultRawPreset());
   const error = ref<string>('');
   const initialSnapshot = ref<string>('');
 
@@ -202,10 +250,13 @@ export function usePlotPresetManagement() {
     const raw = defaultRawPreset();
     draftMeta.name = uniquePresetName(DEFAULT_NEW_PRESET_NAME, store.presets.map(p => p.name));
     draftRaw.value = raw;
-    contextRules.extractRules = normalizeRulePairs(raw.contextExtractRules, raw.contextExtractTags || '', 'extract');
-    contextRules.excludeRules = normalizeRulePairs(raw.contextExcludeRules, raw.contextExcludeTags || '', 'exclude');
+    contextRules.extractRules = normalizeRulePairs(raw.contextExtractRules, raw.contextExtractTags || '');
+    contextRules.excludeRules = normalizeRulePairs(raw.contextExcludeRules, raw.contextExcludeTags || '');
     Object.assign(draftRates, readDraftRates(raw));
-    taskEditing.loadFromRaw(raw.plotTasks || [], raw.finalSystemDirective || '');
+    taskEditing.loadFromRaw(
+      Array.isArray(raw.plotTasks) ? raw.plotTasks : [],
+      typeof raw.finalSystemDirective === 'string' ? raw.finalSystemDirective : '',
+    );
     error.value = '';
     drawerView.value = 'create';
     saveSnapshot();
@@ -218,17 +269,19 @@ export function usePlotPresetManagement() {
     originalName.value = target.name;
     draftMeta.name = target.name;
     draftMeta.taskApiPreset = '';
-    draftRaw.value = JSON.parse(JSON.stringify(target.raw || {}));
-    contextRules.extractRules = normalizeRulePairs(target.raw?.contextExtractRules, target.raw?.contextExtractTags || '', 'extract');
-    contextRules.excludeRules = normalizeRulePairs(target.raw?.contextExcludeRules, target.raw?.contextExcludeTags || '', 'exclude');
+    draftRaw.value = JSON.parse(JSON.stringify(target.raw || {})) as Record<string, unknown>;
+    contextRules.extractRules = normalizeRulePairs(target.raw?.contextExtractRules, target.raw?.contextExtractTags || '');
+    contextRules.excludeRules = normalizeRulePairs(target.raw?.contextExcludeRules, target.raw?.contextExcludeTags || '');
     Object.assign(draftRates, readDraftRates(target.raw || null));
-    taskEditing.loadFromRaw(target.raw?.plotTasks || [], target.raw?.finalSystemDirective || '');
+    taskEditing.loadFromRaw(
+      Array.isArray(target.raw?.plotTasks) ? target.raw.plotTasks : [],
+      typeof target.raw?.finalSystemDirective === 'string' ? target.raw.finalSystemDirective : '',
+    );
     error.value = '';
     drawerView.value = 'edit';
     saveSnapshot();
   }
 
-  /** "编辑当前预设"按钮：打开抽屉并直接进入 edit 视图。 */
   function openEditCurrent(): boolean {
     const active = store.activePreset;
     if (!active) {
@@ -259,7 +312,6 @@ export function usePlotPresetManagement() {
       error.value = '至少需要一个任务。';
       return false;
     }
-    // 新建或改名与另一个已有预设重名时拒绝，不覆盖它。
     if (name !== String(originalName.value || '').trim() && store.presets.some(preset => preset.name === name)) {
       error.value = `已有名为「${name}」的预设，请换一个名字。`;
       return false;
@@ -283,17 +335,26 @@ export function usePlotPresetManagement() {
   function saveDraft(): boolean {
     if (!validate()) return false;
     const merged = taskEditing.serializeIntoPresetRaw(draftRaw.value || {});
-    merged.name = String(draftMeta.name || '').trim();
-    merged.contextExtractRules = rulesForSave(contextRules.extractRules, 'extract');
-    merged.contextExcludeRules = rulesForSave(contextRules.excludeRules, 'exclude');
+    const name = String(draftMeta.name || '').trim();
+    merged.name = name;
+    merged.contextExtractRules = rulesForSave(contextRules.extractRules);
+    merged.contextExcludeRules = rulesForSave(contextRules.excludeRules);
     writeDraftRates(merged, draftRates);
     delete merged.contextExtractTags;
     delete merged.contextExcludeTags;
-    const ok = store.savePreset({ name: merged.name, raw: merged }, originalName.value);
+
+    const ok = store.savePreset({ name, raw: merged }, originalName.value);
     if (!ok) {
       error.value = '预设保存失败。';
       return false;
     }
+
+    const bridge = getUiBridge();
+    const vnextPreset = normalizePlotPreset(merged, name);
+    if (bridge && vnextPreset) {
+      void bridge.runtime.services.plot.upsertPreset(vnextPreset);
+    }
+
     drawerView.value = 'manage';
     resetDraft();
     toast.success('剧情推进预设已保存。');
@@ -301,11 +362,15 @@ export function usePlotPresetManagement() {
   }
 
   function deletePreset(name: string): boolean {
-    return store.deletePreset(name);
+    const ok = store.deletePreset(name);
+    const bridge = getUiBridge();
+    if (ok && bridge) {
+      void bridge.runtime.services.plot.deletePreset(name);
+    }
+    return ok;
   }
 
   async function importFromJsonText(text: string): Promise<boolean> {
-    // 同名预设会被整份覆盖，先让用户确认
     const conflicts = store.listImportConflicts(text) || [];
     if (conflicts.length > 0) {
       const confirmed = await dialogStore.confirm({
@@ -318,6 +383,14 @@ export function usePlotPresetManagement() {
     }
     const result = store.importPresetFromJson(text);
     if (!result) {
+      // Fallback: try vnext strict single-preset import format.
+      const vnextResult = importPlotPresetJson(text);
+      const bridge = getUiBridge();
+      if (vnextResult.ok && bridge) {
+        await bridge.runtime.services.plot.upsertPreset(vnextResult.preset);
+        toast.success('剧情推进预设 JSON 已导入。', { muteable: false });
+        return true;
+      }
       error.value = '导入失败：JSON 无效或缺少 name 字段。';
       return false;
     }
@@ -330,7 +403,11 @@ export function usePlotPresetManagement() {
   }
 
   function exportPresetAsText(name: string): string | null {
-    return store.exportPresetAsJson(name);
+    const legacyJson = store.exportPresetAsJson(name);
+    if (legacyJson) return legacyJson;
+    const bridge = getUiBridge();
+    const vnextPreset = bridge?.runtime.services.plot.listPresets().find(p => p.name === name || p.id === name);
+    return vnextPreset ? exportPlotPresetJson(vnextPreset) : null;
   }
 
   return {

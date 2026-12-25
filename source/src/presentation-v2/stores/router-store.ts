@@ -24,11 +24,14 @@ import {
 import type { AcuV2Page, AcuV2PageGroup } from '../router/page-types';
 import { ACU_V2_PAGE_GROUPS } from '../router/page-types';
 import { readSection, writeSection } from './persistence';
-import { settings_ACU } from '../../service/runtime/state-manager';
 import { useUiModeStore } from './ui-mode-store';
 import { setContentReplaceEnabledBySettings, syncContentReplaceAvailability } from './content-replace-gate';
-import { isDecisionRecallStandaloneActive_ACU, normalizeDecisionRecallSettings_ACU } from '../../service/decision-recall/decision-recall-settings';
-import { readTokenSavingsSettings_ACU } from '../../service/optimization/token-savings-settings';
+import {
+  isDecisionRecallStandaloneActive,
+  normalizeDecisionRecallSettings,
+  readSectionFromSettings,
+  readTokenSavingsSettings,
+} from '../../ui-bridge';
 
 const SECTION_KEY = 'router';
 const LEGACY_PAGE_ID_ALIASES: Record<string, string> = {
@@ -56,15 +59,24 @@ function isKnownPage(id: unknown): id is string {
   return Boolean(normalized && ACU_V2_PAGE_REGISTRY.some(p => p.id === normalized));
 }
 
+function readPlotEnabled(): boolean {
+  const plot = readSectionFromSettings<Record<string, unknown> | undefined>('plotSettings', undefined);
+  return plot?.['enabled'] === true;
+}
+
 function readInitialFeatureGates(): Record<string, boolean> {
+  const rawRecall = readSectionFromSettings<unknown>('decisionRecallSettings', undefined);
+  const continuationEnabled = readSectionFromSettings<unknown>('continuationPageEnabled', true);
+  const vectorModeDefault = readSectionFromSettings<unknown>('summaryVectorIndexModeDefault', false);
+
   return {
     [FEATURE_GATE_CONTENT_REPLACE]: syncContentReplaceAvailability(),
-    [FEATURE_GATE_TOKEN_SAVINGS]: readTokenSavingsSettings_ACU().enabled,
-    [FEATURE_GATE_CONTINUATION]: settings_ACU?.continuationPageEnabled !== false,
-    [FEATURE_GATE_PLOT]: settings_ACU?.plotSettings?.enabled === true,
-    [FEATURE_GATE_VECTOR_INDEX]: settings_ACU?.summaryVectorIndexModeDefault === true,
-    [FEATURE_GATE_DECISION_RECALL]: normalizeDecisionRecallSettings_ACU(settings_ACU?.decisionRecallSettings).enabled,
-    [FEATURE_FLAG_PLOT_PAUSED]: isDecisionRecallStandaloneActive_ACU(settings_ACU?.decisionRecallSettings),
+    [FEATURE_GATE_TOKEN_SAVINGS]: readTokenSavingsSettings().enabled,
+    [FEATURE_GATE_CONTINUATION]: continuationEnabled !== false,
+    [FEATURE_GATE_PLOT]: readPlotEnabled(),
+    [FEATURE_GATE_VECTOR_INDEX]: vectorModeDefault === true,
+    [FEATURE_GATE_DECISION_RECALL]: normalizeDecisionRecallSettings(rawRecall).enabled,
+    [FEATURE_FLAG_PLOT_PAUSED]: isDecisionRecallStandaloneActive(rawRecall),
   };
 }
 

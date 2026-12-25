@@ -5,7 +5,7 @@
  * 不在面板根节点之内，读不到面板的 data-ub-style。它们本就带 .acu-host-surface 并读 --acu-* 令牌，
  * Minimax 风格下令牌已是 Minimax 配色；这里只把几何改成与面板一致（线框为主，浮层 12、卡片 8、控件 6）。
  */
-import { ACU_HOST_SURFACE_CLASS_ACU } from '../../shared/constants';
+import { ACU_HOST_SURFACE_CLASS as ACU_HOST_SURFACE_CLASS_ACU } from '../../ui-bridge';
 import { setHostSkinCss } from './host-skin-node';
 import type { AcuV2ColorScheme } from './theme-types';
 

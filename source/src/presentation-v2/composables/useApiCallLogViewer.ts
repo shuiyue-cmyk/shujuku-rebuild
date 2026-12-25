@@ -1,34 +1,49 @@
 /**
- * useApiCallLogViewer — 高级工具「API 调用日志」状态与交互编排
+ * useApiCallLogViewer — API call log viewer backed by vnext `UiApiCallLogStore`
+ * (with fallback mapping of summary entries from `IAiGateway.getCallLogs()`).
  */
 
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import type { AiCallLogEntry } from '../../domain/contracts';
 import {
-  API_CALL_LOG_PERSIST_LIMIT_OPTIONS_ACU,
-  clearApiCallLogs_ACU,
-  getAllApiCallLogs_ACU,
-  getApiCallLogCapacity_ACU,
-  getApiCallLogPersistLimit_ACU,
-  hydrateApiCallLogs_ACU,
-  setApiCallLogPersistLimit_ACU,
-  subscribeApiCallLogs_ACU,
-  type ApiCallChannel_ACU,
-  type ApiCallLogEntry_ACU,
-  type ApiCallLogPersistLimit_ACU,
-  type ApiCallStatus_ACU,
-  type ApiCallUsage_ACU,
-} from '../../shared/api-call-log';
+  API_CALL_LOG_PERSIST_LIMIT_OPTIONS,
+  clearApiCallLogs,
+  getApiCallLogPersistLimit,
+  getApiCallLogs,
+  getUiApiCallLogStore,
+  getUiBridge,
+  setApiCallLogPersistLimit,
+  type ApiCallChannel,
+  type ApiCallHeaderEntry,
+  type ApiCallLogEntry,
+  type ApiCallLogPersistLimit,
+  type ApiCallMessageEntry,
+  type ApiCallStatus,
+  type ApiCallToolCall,
+  type ApiCallUsage,
+} from '../../ui-bridge';
 import { acuCancelAnimationFrame, acuRequestAnimationFrame } from '../bootstrap/host-env';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
 import { useToastStore } from '../stores/toast-store';
 
+export type ApiCallChannel_ACU = ApiCallChannel;
+export type ApiCallStatus_ACU = ApiCallStatus;
 export type ApiCallChannelFilter_ACU = ApiCallChannel_ACU | 'all';
 export type ApiCallStatusFilter_ACU = ApiCallStatus_ACU | 'all';
+export type ApiCallLogPersistLimit_ACU = ApiCallLogPersistLimit;
+export type ApiCallHeaderEntry_ACU = ApiCallHeaderEntry;
+export type ApiCallMessageEntry_ACU = ApiCallMessageEntry;
+export type ApiCallToolCall_ACU = ApiCallToolCall;
+export type ApiCallUsage_ACU = ApiCallUsage;
+export type ApiCallLogEntry_ACU = ApiCallLogEntry;
 
 const FORMAT_LABELS_ACU: Record<string, string> = {
+  openai: 'OpenAI 兼容',
   openai_compat: 'OpenAI 兼容',
   openai_responses: 'OpenAI Responses',
+  anthropic: 'Claude Messages',
   claude_messages: 'Claude Messages',
+  gemini: 'Gemini generateContent',
   gemini_interactions: 'Gemini Interactions',
   gemini_generate_content: 'Gemini generateContent',
 };
@@ -83,7 +98,9 @@ async function copyTextToClipboard_ACU(text: string): Promise<boolean> {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch { /* 降级到 textarea 复制 */ }
+  } catch {
+    // Fall back to textarea copy.
+  }
   try {
     if (typeof document === 'undefined') return false;
     const area = document.createElement('textarea');
@@ -101,6 +118,58 @@ async function copyTextToClipboard_ACU(text: string): Promise<boolean> {
   }
 }
 
+function stableNumericId(rawId: string, fallbackIndex: number): number {
+  const match = /(\d+)/.exec(rawId);
+  if (match && match[1]) {
+    const parsed = Number.parseInt(match[1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallbackIndex + 100_000;
+}
+
+function mapVnextCallLog(entry: AiCallLogEntry, index: number): ApiCallLogEntry_ACU {
+  const finishedAt = entry.durationMs !== undefined ? entry.timestamp + entry.durationMs : undefined;
+  return {
+    id: stableNumericId(entry.id, index),
+    startedAt: entry.timestamp,
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+    ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
+    status: entry.status,
+    channel: 'direct',
+    kind: 'chat',
+    source: entry.namespace || 'default',
+    ...(entry.presetName ? { presetName: entry.presetName } : {}),
+    model: entry.model || '',
+    format: entry.protocol,
+    stream: false,
+    method: 'POST',
+    url: entry.endpointHost || '',
+    requestHeaders: [],
+    requestBodyText: `${entry.requestMessageCount} message(s)`,
+    ...(entry.responseChars !== undefined ? { responseText: `[${entry.responseChars} chars]` } : {}),
+    ...(entry.errorMessage ? { error: entry.errorMessage } : {}),
+    ...(entry.usage
+      ? {
+          usage: {
+            promptTokens: entry.usage.promptTokens,
+            cachedTokens: entry.usage.cachedPromptTokens,
+            completionTokens: entry.usage.completionTokens,
+          },
+        }
+      : {}),
+  };
+}
+
+function readAllLogs(): ApiCallLogEntry_ACU[] {
+  const richEntries = getApiCallLogs();
+  if (richEntries.length > 0) {
+    return richEntries.slice();
+  }
+  const bridge = getUiBridge();
+  if (!bridge) return [];
+  return bridge.runtime.services.ai.getCallLogs().map((entry, index) => mapVnextCallLog(entry, index));
+}
+
 const channelOptions: Array<{ value: ApiCallChannelFilter_ACU; label: string }> = [
   { value: 'all', label: '全部发送方式' },
   { value: 'direct', label: '数据库直接发送' },
@@ -115,7 +184,7 @@ const statusOptions: Array<{ value: ApiCallStatusFilter_ACU; label: string }> = 
   { value: 'aborted', label: '已取消' },
 ];
 
-const persistLimitOptions: Array<{ value: string; label: string }> = API_CALL_LOG_PERSIST_LIMIT_OPTIONS_ACU.map(count => ({
+const persistLimitOptions: Array<{ value: string; label: string }> = API_CALL_LOG_PERSIST_LIMIT_OPTIONS.map(count => ({
   value: String(count),
   label: `最近 ${count} 条`,
 }));
@@ -159,10 +228,10 @@ export function useApiCallLogViewer() {
   const keyword = ref('');
   const debouncedKeyword = ref('');
   const selectedId = ref<number | null>(null);
-  const persistLimit = ref<ApiCallLogPersistLimit_ACU>(getApiCallLogPersistLimit_ACU());
-  let unsubscribe: (() => void) | null = null;
+  const persistLimit = ref<ApiCallLogPersistLimit_ACU>(getApiCallLogPersistLimit());
   let rafId: number | null = null;
   let keywordTimer: ReturnType<typeof setTimeout> | null = null;
+  let unsubscribe: (() => void) | null = null;
 
   watch(keyword, (next) => {
     if (keywordTimer !== null) {
@@ -179,7 +248,7 @@ export function useApiCallLogViewer() {
     }, 150);
   });
 
-  const capacity = getApiCallLogCapacity_ACU();
+  const capacity = getUiApiCallLogStore().getCapacity();
 
   const sourceOptions = computed(() => {
     const seen = new Set<string>();
@@ -198,6 +267,7 @@ export function useApiCallLogViewer() {
     if (sourceFilter.value !== 'all' && entry.source !== sourceFilter.value) return false;
     const needle = debouncedKeyword.value.trim().toLowerCase();
     if (!needle) return true;
+    const messageText = (entry.requestMessages || []).map(msg => msg.content).join(' ');
     const haystacks = [
       entry.source,
       entry.presetName || '',
@@ -206,7 +276,9 @@ export function useApiCallLogViewer() {
       entry.format || '',
       entry.error || '',
       entry.responseText || '',
+      entry.responseRawText || '',
       entry.requestBodyText || '',
+      messageText,
     ];
     return haystacks.some(text => text.toLowerCase().includes(needle));
   }
@@ -222,8 +294,8 @@ export function useApiCallLogViewer() {
   });
 
   function refresh(): void {
-    entries.value = getAllApiCallLogs_ACU();
-    persistLimit.value = getApiCallLogPersistLimit_ACU();
+    entries.value = readAllLogs();
+    persistLimit.value = getApiCallLogPersistLimit();
     if (sourceFilter.value !== 'all' && !entries.value.some(item => item.source === sourceFilter.value)) {
       sourceFilter.value = 'all';
     }
@@ -232,16 +304,16 @@ export function useApiCallLogViewer() {
     }
   }
 
-  function setPersistLimit(limit: number): void {
-    persistLimit.value = setApiCallLogPersistLimit_ACU(limit);
-  }
-
   function scheduleRefresh(): void {
     if (rafId !== null) return;
     rafId = acuRequestAnimationFrame(() => {
       rafId = null;
       refresh();
     });
+  }
+
+  function setPersistLimit(limit: number): void {
+    persistLimit.value = setApiCallLogPersistLimit(limit);
   }
 
   function selectEntry(id: number): void {
@@ -253,7 +325,7 @@ export function useApiCallLogViewer() {
   }
 
   function clearAll(): void {
-    clearApiCallLogs_ACU();
+    clearApiCallLogs();
     selectedId.value = null;
     refresh();
     toast.success('API 调用日志已清空。');
@@ -288,8 +360,8 @@ export function useApiCallLogViewer() {
 
   onMounted(() => {
     refresh();
-    unsubscribe = subscribeApiCallLogs_ACU(scheduleRefresh);
-    void hydrateApiCallLogs_ACU();
+    unsubscribe = getUiApiCallLogStore().subscribe(scheduleRefresh);
+    scheduleRefresh();
   });
 
   onBeforeUnmount(() => {

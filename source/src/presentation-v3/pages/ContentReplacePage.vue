@@ -244,7 +244,7 @@ import {
   type ContentReplacePromptSegment,
 } from '../../presentation-v2/stores/content-replace-store';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
-import { DECISION_PROVIDER_LABELS_ACU, type DecisionProvider_ACU } from '../../service/optimization/decision-gate';
+import { DECISION_PROVIDER_LABELS as DECISION_PROVIDER_LABELS_ACU, type DecisionProvider as DecisionProvider_ACU } from '../../ui-bridge';
 import PromptSegmentsSheet from '../parts/PromptSegmentsSheet.vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';

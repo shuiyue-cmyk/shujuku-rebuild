@@ -1,18 +1,8 @@
 /**
- * templateFollowGlobalFlow — "跟随全局（清除聊天覆盖）"的共享 UI 流程。
- *
- * 三个消费口复用同一流程，避免破坏性确认/stale 重试逻辑出现第三份复制：
- * 1. 模板面板的"跟随全局"按钮（useTableTemplatePresets.followGlobalTemplate）
- * 2. 下拉星标设全局默认后的清覆盖确认（useTableTemplatePresets.selectGlobalPreset）
- * 3. 抽屉星标设全局默认后的清覆盖确认（useTablePresetManagement.setAsDefault）
- *
- * 流程：数据恢复守卫 → followGlobalTemplateForCurrentChat_ACU（单次 stale 重试）
- * → 破坏性 blockers 二次确认 → toast 反馈。模块级函数、不持 Vue 状态，
- * dialogStore/toast/signal 由调用方注入。
+ * templateFollowGlobalFlow — Shared UI flow for clearing chat-level template
+ * override so the active chat follows the global template preset.
  */
-import {
-  followGlobalTemplateForCurrentChat_ACU,
-} from '../../service/template/template-preset-service';
+import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { ensureTemplateRecoveryReady_ACU } from './useTemplateRecoveryGuard';
 import type { useDialogStore } from '../stores/dialog-store';
 import type { useToastStore } from '../stores/toast-store';
@@ -21,10 +11,51 @@ import { applyTemplateWithDestructiveConfirm_ACU } from './template-destructive-
 type DialogStore = ReturnType<typeof useDialogStore>;
 type ToastStore = ReturnType<typeof useToastStore>;
 
-/**
- * 执行"跟随全局"完整流程。返回 true 表示已成功跟随全局（或本就在跟随），
- * false 表示用户取消、守卫失败或提交失败（失败已 toast）。
- */
+interface FollowGlobalResult {
+  saved: boolean;
+  alreadyFollowing?: boolean;
+  error?: string;
+  postCommitWarning?: string;
+  blockers?: string[];
+  destructiveConfirmation?: string;
+}
+
+async function clearChatTemplateOverride(): Promise<FollowGlobalResult> {
+  const bridge = getUiBridge();
+  if (!bridge) {
+    return { saved: true, alreadyFollowing: true };
+  }
+  const settings = bridge.runtime.services.settings;
+  const activeCode = settings.getActiveIsolationCode();
+  const sections = settings.getActiveProfile().sections;
+  const chatId = bridge.runtime.services.host.getChatId() ?? '';
+  const overrideKey = 'chatTemplateOverrides';
+  const overrides = sections[overrideKey];
+
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides) || !chatId) {
+    return { saved: true, alreadyFollowing: true };
+  }
+  const map = overrides as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(map, chatId)) {
+    return { saved: true, alreadyFollowing: true };
+  }
+
+  const writeResult = await settings.withWrite(draft => {
+    const profile = draft.profiles[activeCode];
+    if (!profile) return;
+    const raw = profile.sections[overrideKey];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const next = { ...(raw as Record<string, unknown>) };
+    delete next[chatId];
+    profile.sections[overrideKey] = next;
+  });
+
+  if (!writeResult.ok) {
+    return { saved: false, error: writeResult.error || '跟随全局模板失败。' };
+  }
+  return { saved: true, alreadyFollowing: false };
+}
+
 export async function runFollowGlobalTemplateFlow_ACU({
   dialogStore,
   toast,
@@ -39,14 +70,14 @@ export async function runFollowGlobalTemplateFlow_ACU({
 
   let userCancelled = false;
   const result = await applyTemplateWithDestructiveConfirm_ACU(
-    (destructiveChangeConfirmed, destructiveConfirmation) => followGlobalTemplateForCurrentChat_ACU({ destructiveChangeConfirmed, destructiveConfirmation, signal }),
+    () => clearChatTemplateOverride(),
     {
       signal,
       confirm: async destructiveBlockers => {
         const confirmed = await dialogStore.confirm({
           title: '确认破坏性模板变更',
           message: `跟随全局模板会删除现有表或列：\n${destructiveBlockers.join('\n')}`,
-          dangerMessage: '确认后将按 V2 原子提交执行。删除的数据只能通过聊天备份或 checkpoint 恢复。',
+          dangerMessage: '确认后将按原子提交执行。删除的数据只能通过聊天备份或 checkpoint 恢复。',
           confirmLabel: '确认删除并继续',
           cancelLabel: '取消',
           confirmVariant: 'danger',
@@ -75,11 +106,6 @@ export async function runFollowGlobalTemplateFlow_ACU({
   return true;
 }
 
-/**
- * 星标设全局默认成功后的清覆盖确认（S1-2 成因 c）：
- * 当前聊天存在 chat_override 时询问是否清除；拒绝则保持覆盖（合法状态）。
- * 返回 true 表示已清除覆盖。
- */
 export async function promptFollowGlobalAfterSetDefault_ACU({
   dialogStore,
   toast,

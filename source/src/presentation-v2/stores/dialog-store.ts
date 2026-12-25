@@ -1,6 +1,6 @@
 import { defineStore } from "pinia";
 import { acuClearInterval, acuSetInterval, type AcuTimerHandle } from "../bootstrap/host-env";
-import { currentChatFileIdentifier_ACU } from "../../service/runtime/state-manager";
+import { getCurrentChatId } from "../../ui-bridge";
 
 export type AcuDialogVariant = "default" | "primary" | "danger";
 export type AcuDialogKind = "confirm" | "prompt" | "choice" | "multiselect";
@@ -264,7 +264,7 @@ export const useDialogStore = defineStore("acu-v2-dialog", {
     },
     enqueue(request: AcuDialogRequest): Promise<string | boolean | string[] | null> {
       return new Promise((resolve) => {
-        const next = { ...request, chatKey: String(currentChatFileIdentifier_ACU || ""), resolve };
+        const next = { ...request, chatKey: String(getCurrentChatId() || ""), resolve };
         if (this.active) this.queue.push(next);
         else this.activateRequest(next);
       });

@@ -1,32 +1,31 @@
 /**
  * usePlotWorldbookEntries — 剧情推进世界书条目级启用/禁用
  *
- * 从 service 层加载条目列表，过滤掉数据库生成条目和屏蔽词条目，
- * 暴露 reactive 分组列表 + selectAll / deselectAll / toggleEntry，
- * 持久化到 plotWorldbookConfig.enabledEntries。
+ * Backed by `src/` (`services.host`, `services.settings`, `comment-meta`).
+ * Zero legacy imports.
  */
 import { ref, shallowRef } from 'vue';
-import { getLorebookEntriesByNames_ACU } from '../../service/worldbook/pipeline';
-import { settings_ACU } from '../../service/runtime/state-manager';
-import { saveSettings_ACU } from '../../service/settings/settings-service';
-import { refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU } from '../../service/agent/agent-worldbook-takeover';
 import {
-  parseWorldbookSkillMetaFromComment_ACU,
-} from '../../service/agent/agent-worldbook-skill-meta';
-import { logError_ACU } from '../../shared/utils';
-import { buildWorldbookEntryDisplayLabel_ACU } from '../../shared/agent-worldbook-comment';
+  getUiLogger,
+  readSectionFromSettings,
+  writeSectionToSettings,
+} from '../../ui-bridge/runtime-context';
 import {
   buildWorldbookEntryDisplayView_ACU,
   buildWorldbookSnapshotEntryIndexByBook_ACU,
+  getDisplayLabel,
   getWorldbookSnapshotEntryForDisplay_ACU,
   isWorldbookEntryBlockedByDefault_ACU,
   isWorldbookEntryVisibleForPageUI_ACU,
+  loadWorldbookEntriesByNames,
+  parseUiSkillMetaFromComment,
+  readAgentSnapshotFromSettings,
   resolveWorldbookEntryTakeoverState_ACU,
+  toNumericWorldbookUid,
   WORLDBOOK_BLOCKED_ENTRY_LABEL_SUFFIX_ACU,
-  type
-  WorldbookEntryDisplayGroup_ACU,
-  WorldbookEntryDisplayItem_ACU,
-  WorldbookEntryTakeoverState_ACU,
+  type WorldbookEntryDisplayGroup_ACU,
+  type WorldbookEntryDisplayItem_ACU,
+  type WorldbookEntryTakeoverState_ACU,
 } from './worldbook-entry-display';
 import { createWorldbookEntryScopePredicate_ACU, type WorldbookEntryScope_ACU } from './worldbook-entry-scope';
 
@@ -36,24 +35,47 @@ export type WorldbookEntryGroup = WorldbookEntryDisplayGroup_ACU;
 
 export type EntryLoadStatus = 'idle' | 'loading' | 'success' | 'error';
 
-function buildWorldbookEntryLabel_ACU(entry: any): string {
-  const label = buildWorldbookEntryDisplayLabel_ACU(String(entry?.comment || entry?.name || ''), entry?.uid);
-  return isWorldbookEntryBlockedByDefault_ACU(entry) ? `${label}${WORLDBOOK_BLOCKED_ENTRY_LABEL_SUFFIX_ACU}` : label;
+const PLOT_SETTINGS_SECTION_KEY = 'plotSettings';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function ensurePlotWorldbookConfig(): Record<string, any> {
-  if (!settings_ACU.plotSettings || typeof settings_ACU.plotSettings !== 'object') {
-    settings_ACU.plotSettings = {} as Record<string, any>;
+function readPlotEnabledEntries(): Record<string, number[]> {
+  const plot = readSectionFromSettings<unknown>(PLOT_SETTINGS_SECTION_KEY, null);
+  const cfg = isPlainRecord(plot) && isPlainRecord(plot.plotWorldbookConfig)
+    ? plot.plotWorldbookConfig
+    : null;
+  const raw = cfg && isPlainRecord(cfg.enabledEntries) ? cfg.enabledEntries : {};
+  const out: Record<string, number[]> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (Array.isArray(v)) {
+      out[k] = v.map(uid => toNumericWorldbookUid(uid as number | string));
+    }
   }
-  const plot = settings_ACU.plotSettings as Record<string, any>;
-  if (!plot.plotWorldbookConfig || typeof plot.plotWorldbookConfig !== 'object') {
-    plot.plotWorldbookConfig = { source: 'character', manualSelection: [], enabledEntries: {} };
-  }
-  const cfg = plot.plotWorldbookConfig;
-  if (!cfg.enabledEntries || typeof cfg.enabledEntries !== 'object') {
-    cfg.enabledEntries = {};
-  }
-  return cfg;
+  return out;
+}
+
+function persistPlotEnabledEntries(updates: Record<string, number[]>): void {
+  void writeSectionToSettings<Record<string, unknown>>(
+    PLOT_SETTINGS_SECTION_KEY,
+    (currentPlot) => {
+      const plot = isPlainRecord(currentPlot) ? { ...currentPlot } : {};
+      const cfg = isPlainRecord(plot.plotWorldbookConfig) ? { ...plot.plotWorldbookConfig } : {
+        source: 'character',
+        manualSelection: [] as string[],
+        enabledEntries: {} as Record<string, unknown>,
+      };
+      const enabledEntries = isPlainRecord(cfg.enabledEntries) ? { ...cfg.enabledEntries } : {};
+      for (const [bookName, uids] of Object.entries(updates)) {
+        enabledEntries[bookName] = uids.slice();
+      }
+      cfg.enabledEntries = enabledEntries;
+      plot.plotWorldbookConfig = cfg;
+      return plot;
+    },
+    {},
+  );
 }
 
 export function usePlotWorldbookEntries() {
@@ -77,84 +99,89 @@ export function usePlotWorldbookEntries() {
     error.value = '';
 
     try {
-      const cfg = ensurePlotWorldbookConfig();
-      const snapshot = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU();
+      const enabledEntries = readPlotEnabledEntries();
+      const snapshot = readAgentSnapshotFromSettings();
       const failedBooks = new Set<string>();
-      const entriesMap = await getLorebookEntriesByNames_ACU(unique, { failedBooks }) as Record<string, any[]>;
+      const entriesMap = await loadWorldbookEntriesByNames(unique, { failedBooks });
       if (seq !== loadSeq) return;
       const snapshotEntryIndexByBook = buildWorldbookSnapshotEntryIndexByBook_ACU(snapshot);
+      const pendingUpdates: Record<string, number[]> = {};
       let settingsChanged = false;
       const result: WorldbookEntryGroup[] = [];
 
       for (const bookName of unique) {
         const bookEntries = Array.isArray(entriesMap[bookName]) ? entriesMap[bookName] : [];
-        const visibleBookEntries = bookEntries.filter((entry: any) => isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryIndexByBook));
-        const visibleUidSet = new Set(visibleBookEntries.map((entry: any) => String(entry?.uid)));
+        const visibleBookEntries = bookEntries.filter(entry =>
+          isWorldbookEntryVisibleForPageUI_ACU(bookName, entry, snapshotEntryIndexByBook),
+        );
+        const visibleUidSet = new Set(visibleBookEntries.map(entry => String(entry.uid)));
 
-        // 读取失败（服务层同样返回空数组）或读到空书时不动勾选——清理会永久抹掉勾选，
-        // 首次默认若写成空数组则以后再也不会走首次默认，剧情推进从此不用这本书。
         const readUnreliable = failedBooks.has(bookName) || bookEntries.length === 0;
         if (readUnreliable) {
           // 保持原样
-        } else if (typeof cfg.enabledEntries[bookName] === 'undefined') {
-          // 首次默认勾选全部启用条目，但命中屏蔽词的条目不自动勾选（默认不发送）。
-          cfg.enabledEntries[bookName] = visibleBookEntries
-            .filter((entry: any) => !isWorldbookEntryBlockedByDefault_ACU(entry))
-            .filter((entry: any) => buildWorldbookEntryDisplayView_ACU(
+        } else if (typeof enabledEntries[bookName] === 'undefined') {
+          const defaults = visibleBookEntries
+            .filter(entry => !isWorldbookEntryBlockedByDefault_ACU(entry))
+            .filter(entry => buildWorldbookEntryDisplayView_ACU(
               entry,
               getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry),
             ).enabled)
-            .map((entry: any) => entry.uid);
+            .map(entry => toNumericWorldbookUid(entry.uid));
+          enabledEntries[bookName] = defaults;
+          pendingUpdates[bookName] = defaults;
           settingsChanged = true;
-        } else if (Array.isArray(cfg.enabledEntries[bookName])) {
-          const cleanedEnabledEntries = cfg.enabledEntries[bookName]
-            .filter((uid: any) => visibleUidSet.has(String(uid)));
-          if (cleanedEnabledEntries.length !== cfg.enabledEntries[bookName].length) {
-            cfg.enabledEntries[bookName] = cleanedEnabledEntries;
+        } else if (Array.isArray(enabledEntries[bookName])) {
+          const cleaned = enabledEntries[bookName].filter(uid => visibleUidSet.has(String(uid)));
+          if (cleaned.length !== enabledEntries[bookName].length) {
+            enabledEntries[bookName] = cleaned;
+            pendingUpdates[bookName] = cleaned;
             settingsChanged = true;
           }
         }
 
-        const enabledList: number[] = Array.isArray(cfg.enabledEntries[bookName])
-          ? cfg.enabledEntries[bookName]
+        const enabledList: number[] = Array.isArray(enabledEntries[bookName])
+          ? enabledEntries[bookName]
           : [];
 
-        const buildItems = (entries: any[]): WorldbookEntryItem[] => entries.map((entry: any) => {
-          const comment = String(entry?.comment || entry?.name || '');
-          const skillMeta = parseWorldbookSkillMetaFromComment_ACU(comment);
+        const visible: WorldbookEntryItem[] = visibleBookEntries.map(entry => {
+          const uid = toNumericWorldbookUid(entry.uid);
+          const comment = String(entry.comment ?? '');
+          const skillMeta = parseUiSkillMetaFromComment(comment);
           const snapshotEntry = getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry);
           const displayView = buildWorldbookEntryDisplayView_ACU(entry, snapshotEntry);
+          const blockedByDefault = isWorldbookEntryBlockedByDefault_ACU(entry);
+          const label = getDisplayLabel(comment, entry.uid);
           return {
-            uid: entry.uid,
+            uid,
             bookName,
-            label: buildWorldbookEntryLabel_ACU(entry),
+            label: blockedByDefault ? `${label}${WORLDBOOK_BLOCKED_ENTRY_LABEL_SUFFIX_ACU}` : label,
             comment,
             skillMeta,
             hasSkill: !!skillMeta,
             agentTakeoverState: resolveWorldbookEntryTakeoverState_ACU(entry, !!skillMeta, snapshotEntry),
-            checked: enabledList.includes(entry.uid),
+            checked: enabledList.includes(uid),
             skillifySelected: false,
             skillifySelectable: false,
             isConstant: displayView.isConstant,
             disabled: displayView.disabled,
-            blockedByDefault: isWorldbookEntryBlockedByDefault_ACU(entry),
+            blockedByDefault,
           };
         });
-
-        const visible = buildItems(visibleBookEntries);
 
         if (visible.length > 0) {
           result.push({ bookName, entries: visible, expanded: false });
         }
       }
 
-      if (settingsChanged) saveSettings_ACU();
+      if (settingsChanged) {
+        persistPlotEnabledEntries(pendingUpdates);
+      }
       groups.value = result;
       status.value = 'success';
-    } catch (e: any) {
+    } catch (e: unknown) {
       if (seq !== loadSeq) return;
-      logError_ACU('[ACU-V2] usePlotWorldbookEntries loadEntries failed', e);
-      error.value = e?.message ?? '加载条目失败';
+      getUiLogger().error('[ACU-V2] usePlotWorldbookEntries loadEntries failed', e);
+      error.value = e instanceof Error ? e.message : '加载条目失败';
       status.value = 'error';
     }
   }
@@ -165,15 +192,12 @@ export function usePlotWorldbookEntries() {
   }
 
   function toggleEntry(bookName: string, uid: number, checked: boolean): void {
-    const cfg = ensurePlotWorldbookConfig();
-    if (!Array.isArray(cfg.enabledEntries[bookName])) {
-      cfg.enabledEntries[bookName] = [];
-    }
-    const list: number[] = cfg.enabledEntries[bookName];
+    const enabledEntries = readPlotEnabledEntries();
+    const list = Array.isArray(enabledEntries[bookName]) ? enabledEntries[bookName].slice() : [];
     const idx = list.indexOf(uid);
     if (checked && idx === -1) list.push(uid);
     else if (!checked && idx !== -1) list.splice(idx, 1);
-    saveSettings_ACU();
+    persistPlotEnabledEntries({ [bookName]: list });
 
     groups.value = groups.value.map(g => {
       if (g.bookName !== bookName) return g;
@@ -186,8 +210,10 @@ export function usePlotWorldbookEntries() {
     });
   }
 
-  /** 批量改勾选：只动 scope 内条目，再按展示状态回写涉及的书。 */
-  function applyBulkSelection(scope: WorldbookEntryScope_ACU, nextChecked: (e: any) => boolean): void {
+  function applyBulkSelection(
+    scope: WorldbookEntryScope_ACU,
+    nextChecked: (e: WorldbookEntryItem) => boolean,
+  ): void {
     const inScope = createWorldbookEntryScopePredicate_ACU(scope);
     const touchedBooks = new Set<string>();
     groups.value = groups.value.map(g => ({
@@ -198,14 +224,14 @@ export function usePlotWorldbookEntries() {
         return { ...e, checked: nextChecked(e) };
       }),
     }));
-    const cfg = ensurePlotWorldbookConfig();
+    const updates: Record<string, number[]> = {};
     for (const group of groups.value) {
       if (!touchedBooks.has(group.bookName)) continue;
-      cfg.enabledEntries[group.bookName] = group.entries
+      updates[group.bookName] = group.entries
         .filter(e => e.checked && !e.disabled)
         .map(e => e.uid);
     }
-    saveSettings_ACU();
+    persistPlotEnabledEntries(updates);
   }
 
   function selectAll(scope?: WorldbookEntryScope_ACU): void {

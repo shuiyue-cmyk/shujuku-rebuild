@@ -1,20 +1,12 @@
 /**
  * usePlotTaskEditing — 抽屉 edit 视图内的任务列表 + 当前任务编辑（D23.3）
  *
- * 一次只编辑一个 preset 的 plotTasks 数组；操作的是抽屉内的 draft（不是 settings_ACU），
+ * 一次只编辑一个 preset 的 plotTasks 数组；操作的是抽屉内的 draft，
  * 直到外层的 management 调 savePreset 才落地。
+ * Backed by `src/domain/plot/plot-presets`. Zero legacy imports.
  */
-import {
-  computed,
-  ref
-} from 'vue';
-import {
-  normalizePlotTask_ACU,
-  normalizePlotTasks_ACU
-} from '../../service/plot/plot-logic';
-import {
-  buildDefaultPlotPromptGroup_ACU
-} from '../../service/plot/plot-state';
+import { computed, ref } from 'vue';
+import { normalizePlotTask } from '../../domain/plot/plot-presets';
 
 export interface PlotPromptSegment {
   role: string;
@@ -23,6 +15,18 @@ export interface PlotPromptSegment {
   mainSlot?: 'A' | 'B' | '';
   isMain?: boolean;
   isMain2?: boolean;
+}
+
+export interface PlotTaskAgentControlDraft {
+  enabled: boolean;
+  selectable: boolean;
+  defaultSelected: boolean;
+  allowSequential: boolean;
+  allowParallel: boolean;
+  preferredStage?: number;
+  preferredOrder?: number;
+  dependsOnTaskIds: string[];
+  blocksTaskIds: string[];
 }
 
 export interface PlotTaskDraft {
@@ -44,29 +48,20 @@ export interface PlotTaskDraft {
   agentControl: PlotTaskAgentControlDraft;
 }
 
-export interface PlotTaskAgentControlDraft {
-  enabled: boolean;
-  selectable: boolean;
-  defaultSelected: boolean;
-  allowSequential: boolean;
-  allowParallel: boolean;
-  preferredStage?: number;
-  preferredOrder?: number;
-  dependsOnTaskIds: string[];
-  blocksTaskIds: string[];
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function normalizeRoleString(role: any): string {
-  const r = String(role || '').trim();
+function normalizeRoleString(role: unknown): string {
+  const r = String(role ?? '').trim();
   return r || 'USER';
 }
 
 function ensureMainSlotIntegrity(segments: PlotPromptSegment[]): PlotPromptSegment[] {
-  // mainSlot 'A' / 'B' 各最多一个；首次 hits-only。多余的转为空 mainSlot。
   const seenA = { v: false };
   const seenB = { v: false };
   for (const seg of segments) {
-    const slot = String(seg?.mainSlot || '').toUpperCase();
+    const slot = String(seg.mainSlot || '').toUpperCase();
     if (slot === 'A') {
       if (seenA.v) seg.mainSlot = '';
       else seenA.v = true;
@@ -78,34 +73,52 @@ function ensureMainSlotIntegrity(segments: PlotPromptSegment[]): PlotPromptSegme
   return segments;
 }
 
-function cloneSegments(group: any): PlotPromptSegment[] {
+function cloneSegments(group: unknown): PlotPromptSegment[] {
   if (!Array.isArray(group)) return [];
   return ensureMainSlotIntegrity(
-    group.map((seg: any) => ({
-      role: normalizeRoleString(seg?.role),
-      content: typeof seg?.content === 'string' ? seg.content : '',
-      deletable: seg?.deletable !== false,
-      mainSlot:
-        String(seg?.mainSlot || '').toUpperCase() === 'A'
-          ? 'A'
-          : String(seg?.mainSlot || '').toUpperCase() === 'B'
-            ? 'B'
-            : '',
-      isMain: !!seg?.isMain,
-      isMain2: !!seg?.isMain2,
-    })),
+    group.map((seg) => {
+      const rec = isPlainRecord(seg) ? seg : {};
+      const slotRaw = String(rec.mainSlot ?? '').toUpperCase();
+      return {
+        role: normalizeRoleString(rec.role),
+        content: typeof rec.content === 'string' ? rec.content : '',
+        deletable: rec.deletable !== false,
+        mainSlot: slotRaw === 'A' ? 'A' : (slotRaw === 'B' ? 'B' : ''),
+        isMain: !!rec.isMain,
+        isMain2: !!rec.isMain2,
+      };
+    }),
   );
 }
 
-function cloneStringArray(value: any): string[] {
+function buildDefaultPlotPromptGroup(): PlotPromptSegment[] {
+  return [
+    {
+      role: 'SYSTEM',
+      content: '',
+      deletable: false,
+      mainSlot: 'A',
+      isMain: true,
+    },
+    {
+      role: 'USER',
+      content: '',
+      deletable: true,
+      mainSlot: 'B',
+      isMain2: true,
+    },
+  ];
+}
+
+function cloneStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value
     .map(item => String(item ?? '').trim())
-    .filter((item, index, array) => item && array.indexOf(item) === index);
+    .filter((item, index, array) => item.length > 0 && array.indexOf(item) === index);
 }
 
-function cloneAgentControl(value: any): PlotTaskAgentControlDraft {
-  const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+function cloneAgentControl(value: unknown): PlotTaskAgentControlDraft {
+  const source = isPlainRecord(value) ? value : {};
   const control: PlotTaskAgentControlDraft = {
     enabled: source.enabled === true,
     selectable: source.selectable !== false,
@@ -115,41 +128,47 @@ function cloneAgentControl(value: any): PlotTaskAgentControlDraft {
     dependsOnTaskIds: cloneStringArray(source.dependsOnTaskIds),
     blocksTaskIds: cloneStringArray(source.blocksTaskIds),
   };
-  if (Number.isFinite(source.preferredStage) && Number(source.preferredStage) > 0) control.preferredStage = Math.trunc(Number(source.preferredStage));
-  if (Number.isFinite(source.preferredOrder) && Number(source.preferredOrder) >= 0) control.preferredOrder = Math.trunc(Number(source.preferredOrder));
+  const prefStage = Number(source.preferredStage);
+  const prefOrder = Number(source.preferredOrder);
+  if (Number.isFinite(prefStage) && prefStage > 0) control.preferredStage = Math.trunc(prefStage);
+  if (Number.isFinite(prefOrder) && prefOrder >= 0) control.preferredOrder = Math.trunc(prefOrder);
   return control;
 }
 
-function taskFromRaw(raw: any, index = 0): PlotTaskDraft {
-  const normalized = normalizePlotTask_ACU(raw, { index });
+function taskFromRaw(raw: unknown, index = 0): PlotTaskDraft {
+  const rec = isPlainRecord(raw) ? raw : {};
+  const vnextTask = normalizePlotTask(rec, index);
+  const promptGroup = Array.isArray(rec.promptGroup) && rec.promptGroup.length > 0
+    ? cloneSegments(rec.promptGroup)
+    : (vnextTask?.prompt ? [{ role: 'USER', content: vnextTask.prompt, deletable: true, mainSlot: 'A' as const, isMain: true }] : buildDefaultPlotPromptGroup());
+
+  const minLength = Number(rec.minLength ?? rec.minResponseLength ?? vnextTask?.minResponseLength ?? 0);
+  const maxRetries = Number(rec.maxRetries ?? 3);
+
   return {
-    id: String(normalized.id || `plotTask${index + 1}`),
-    name: String(normalized.name || `剧情任务${index + 1}`),
-    enabled: normalized.enabled !== false,
-    promptGroup: cloneSegments(normalized.promptGroup),
-    extractTags: typeof normalized.extractTags === 'string' ? normalized.extractTags : '',
-    extractInjectTags:
-      typeof normalized.extractInjectTags === 'string' ? normalized.extractInjectTags : '',
-    allowEmptyTags: normalized.allowEmptyTags === true,
-    finalDirectiveTemplate:
-      typeof normalized.finalDirectiveTemplate === 'string' ? normalized.finalDirectiveTemplate : '',
-    minLength: Number.isFinite(normalized.minLength) ? Number(normalized.minLength) : 0,
-    maxRetries: Number.isFinite(normalized.maxRetries) ? Number(normalized.maxRetries) : 3,
-    mergeStrategy: String(normalized.mergeStrategy || 'append'),
-    stage: Number.isFinite(normalized.stage) ? Number(normalized.stage) : 1,
-    order: Number.isFinite(normalized.order) ? Number(normalized.order) : index,
-    description: typeof normalized.description === 'string' ? normalized.description : '',
-    triggerWhen: typeof normalized.triggerWhen === 'string' ? normalized.triggerWhen : '',
-    agentControl: cloneAgentControl(normalized.agentControl),
+    id: String(vnextTask?.id || rec.id || `plotTask${index + 1}`),
+    name: String(vnextTask?.name || rec.name || `剧情任务${index + 1}`),
+    enabled: rec.enabled !== false && (vnextTask ? vnextTask.enabled : true),
+    promptGroup,
+    extractTags: typeof rec.extractTags === 'string' ? rec.extractTags : (vnextTask?.extractTags ?? ''),
+    extractInjectTags: typeof rec.extractInjectTags === 'string' ? rec.extractInjectTags : (vnextTask?.extractInjectTags ?? ''),
+    allowEmptyTags: rec.allowEmptyTags === true || vnextTask?.allowEmptyTags === true,
+    finalDirectiveTemplate: typeof rec.finalDirectiveTemplate === 'string' ? rec.finalDirectiveTemplate : '',
+    minLength: Number.isFinite(minLength) ? minLength : 0,
+    maxRetries: Number.isFinite(maxRetries) ? maxRetries : 3,
+    mergeStrategy: String(rec.mergeStrategy || 'append'),
+    stage: Number.isFinite(Number(rec.stage)) ? Number(rec.stage) : (vnextTask?.stage ?? 1),
+    order: Number.isFinite(Number(rec.order)) ? Number(rec.order) : (vnextTask?.order ?? index),
+    description: typeof rec.description === 'string' ? rec.description : '',
+    triggerWhen: typeof rec.triggerWhen === 'string' ? rec.triggerWhen : '',
+    agentControl: cloneAgentControl(rec.agentControl),
   };
 }
 
-function tasksFromRaw(rawList: any[]): PlotTaskDraft[] {
-  const normalized = normalizePlotTasks_ACU({ plotTasks: rawList });
-  return normalized.map((t: any, i: number) => taskFromRaw(t, i));
+function tasksFromRaw(rawList: unknown[]): PlotTaskDraft[] {
+  return rawList.map((t, i) => taskFromRaw(t, i));
 }
 
-// 同一毫秒连加两个任务时时间戳会相同：追加序号并跳过已存在的 id。
 function makeUniqueTaskId(existing: readonly PlotTaskDraft[]): string {
   const used = new Set(existing.map(t => t.id));
   const base = `plotTask${Date.now()}`;
@@ -163,7 +182,7 @@ function makeDefaultTask(index: number, existing: readonly PlotTaskDraft[] = [])
     id: makeUniqueTaskId(existing),
     name: `剧情任务${index + 1}`,
     enabled: true,
-    promptGroup: cloneSegments(buildDefaultPlotPromptGroup_ACU()),
+    promptGroup: cloneSegments(buildDefaultPlotPromptGroup()),
     extractTags: '',
     extractInjectTags: '',
     allowEmptyTags: false,
@@ -196,11 +215,11 @@ export function usePlotTaskEditing() {
     () => tasks.value.find(t => t.id === currentTaskId.value) || null,
   );
 
-  function loadFromRaw(rawTasks: any[], rawFinalDirective: string): void {
+  function loadFromRaw(rawTasks: unknown[], rawFinalDirective: string): void {
     const list = tasksFromRaw(Array.isArray(rawTasks) ? rawTasks : []);
     if (list.length === 0) list.push(makeDefaultTask(0));
     tasks.value = list;
-    currentTaskId.value = list[0].id;
+    currentTaskId.value = list[0]?.id ?? '';
     finalDirective.value = String(rawFinalDirective || '');
   }
 
@@ -218,10 +237,11 @@ export function usePlotTaskEditing() {
     if (tasks.value.length <= 1) return;
     const idx = tasks.value.findIndex(t => t.id === currentTaskId.value);
     if (idx < 0) return;
-    const removedId = tasks.value[idx].id;
+    const target = tasks.value[idx];
+    if (!target) return;
+    const removedId = target.id;
     const copy = tasks.value.slice();
     copy.splice(idx, 1);
-    // 其它任务对被删任务的依赖/阻塞引用一并清掉，否则保存后留下指向不存在任务的悬空引用。
     tasks.value = copy.map(t => {
       const { dependsOnTaskIds, blocksTaskIds } = t.agentControl;
       if (!dependsOnTaskIds.includes(removedId) && !blocksTaskIds.includes(removedId)) return t;
@@ -234,7 +254,7 @@ export function usePlotTaskEditing() {
         },
       };
     });
-    currentTaskId.value = copy[Math.max(0, idx - 1)].id;
+    currentTaskId.value = copy[Math.max(0, idx - 1)]?.id ?? '';
   }
 
   function moveCurrent(delta: -1 | 1): void {
@@ -243,19 +263,23 @@ export function usePlotTaskEditing() {
     const target = idx + delta;
     if (target < 0 || target >= tasks.value.length) return;
     const copy = tasks.value.slice();
-    [copy[idx], copy[target]] = [copy[target], copy[idx]];
+    const a = copy[idx];
+    const b = copy[target];
+    if (!a || !b) return;
+    copy[idx] = b;
+    copy[target] = a;
     tasks.value = copy;
   }
 
   function patchCurrent(patch: Partial<PlotTaskDraft>): void {
     const idx = tasks.value.findIndex(t => t.id === currentTaskId.value);
     if (idx < 0) return;
+    const existing = tasks.value[idx];
+    if (!existing) return;
     const copy = tasks.value.slice();
-    copy[idx] = { ...copy[idx], ...patch };
+    copy[idx] = { ...existing, ...patch };
     tasks.value = copy;
   }
-
-  // ── Prompt segments ──
 
   function addSegment(position: 'top' | 'bottom'): void {
     if (!currentTask.value) return;
@@ -274,8 +298,8 @@ export function usePlotTaskEditing() {
   function deleteSegment(index: number): void {
     if (!currentTask.value) return;
     const segments = currentTask.value.promptGroup.slice();
-    if (index < 0 || index >= segments.length) return;
-    if (segments[index].deletable === false) return;
+    const target = segments[index];
+    if (!target || target.deletable === false) return;
     segments.splice(index, 1);
     patchCurrent({ promptGroup: segments });
   }
@@ -285,28 +309,35 @@ export function usePlotTaskEditing() {
     const segments = currentTask.value.promptGroup.slice();
     const target = index + delta;
     if (index < 0 || index >= segments.length || target < 0 || target >= segments.length) return;
-    [segments[index], segments[target]] = [segments[target], segments[index]];
+    const a = segments[index];
+    const b = segments[target];
+    if (!a || !b) return;
+    segments[index] = b;
+    segments[target] = a;
     patchCurrent({ promptGroup: ensureMainSlotIntegrity(segments) });
   }
 
   function updateSegment(index: number, patch: Partial<PlotPromptSegment>): void {
     if (!currentTask.value) return;
     const segments = currentTask.value.promptGroup.slice();
-    if (index < 0 || index >= segments.length) return;
-    segments[index] = { ...segments[index], ...patch };
+    const existing = segments[index];
+    if (!existing) return;
+    segments[index] = { ...existing, ...patch };
     if (patch.mainSlot === 'A' || patch.mainSlot === 'B') {
-      // 取消其他段相同 slot
       for (let i = 0; i < segments.length; i++) {
         if (i === index) continue;
-        if (segments[i].mainSlot === patch.mainSlot) segments[i] = { ...segments[i], mainSlot: '' };
+        const other = segments[i];
+        if (other && other.mainSlot === patch.mainSlot) {
+          segments[i] = { ...other, mainSlot: '' };
+        }
       }
     }
     patchCurrent({ promptGroup: ensureMainSlotIntegrity(segments) });
   }
 
   /** 序列化整套 tasks + finalDirective，写回到 preset.raw 上。 */
-  function serializeIntoPresetRaw(rawPreset: Record<string, any>): Record<string, any> {
-    const out = { ...rawPreset };
+  function serializeIntoPresetRaw(rawPreset: Record<string, unknown>): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...rawPreset };
     out.plotTasks = tasks.value.map((t, i) => ({
       id: t.id,
       name: t.name,

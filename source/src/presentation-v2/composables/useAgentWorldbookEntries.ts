@@ -1,31 +1,33 @@
+/**
+ * useAgentWorldbookEntries — Agent 世界书条目列表与批量操作
+ *
+ * Backed by `src/` (`services.host`, `services.worldbook`, `comment-meta`).
+ * Zero legacy imports. Safe when `getUiBridge() === null`.
+ */
 import { ref, shallowRef } from 'vue';
-import { getLorebookEntriesByNames_ACU } from '../../service/worldbook/pipeline';
-import { getLorebookEntries_ACU, setLorebookEntries_ACU } from '../../data/gateways/worldbook-gateway';
+import type { WorldbookEntryRecord } from '../../core/contracts';
+import type { AgentSkillMeta } from '../../domain/m4-contracts';
+import { isDatabaseGeneratedEntry } from '../../domain/worldbook/comment-meta';
 import {
-  refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU,
-  takeoverWorldbookGreenlights_ACU,
-} from '../../service/agent/agent-worldbook-takeover';
+  getUiBridge,
+  getUiLogger,
+  readSectionFromSettings,
+} from '../../ui-bridge/runtime-context';
 import {
   buildWorldbookSnapshotEntryIndexByBook_ACU,
+  getDisplayLabel,
   getWorldbookSnapshotEntryForDisplay_ACU,
+  isWorldbookEntryConstant,
+  loadWorldbookEntriesByNames,
+  parseUiSkillMetaFromComment,
+  readAgentSnapshotFromSettings,
   resolveWorldbookEntryTakeoverState_ACU,
-} from './worldbook-entry-display';
-import {
-  deleteWorldbookEntrySkillMeta_ACU,
-  parseWorldbookSkillMetaFromComment_ACU,
-  saveWorldbookEntrySkillMeta_ACU,
+  toNumericWorldbookUid,
+  type WorldbookEntryDisplayGroup_ACU,
+  type WorldbookEntryDisplayItem_ACU,
+  type WorldbookEntryTakeoverState_ACU,
+  type WorldbookSkillifySelectedEntry_ACU,
   type WorldbookSkillMeta_ACU,
-  type WorldbookSkillMetaUpdatedBy_ACU,
-} from '../../service/agent/agent-worldbook-skill-meta';
-import { isWorldbookEntrySkillifyCandidate_ACU } from '../../service/agent/agent-skillify-service';
-import { resolveAgentWorldbookScopeBookNames_ACU } from '../../service/agent/agent-worldbook-config-meta';
-import { logError_ACU } from '../../shared/utils';
-import { buildWorldbookEntryDisplayLabel_ACU } from '../../shared/agent-worldbook-comment';
-import type {
-  WorldbookEntryDisplayGroup_ACU,
-  WorldbookEntryDisplayItem_ACU,
-  WorldbookEntryTakeoverState_ACU,
-  WorldbookSkillifySelectedEntry_ACU,
 } from './worldbook-entry-display';
 import { createWorldbookEntryScopePredicate_ACU, type WorldbookEntryScope_ACU } from './worldbook-entry-scope';
 
@@ -36,23 +38,54 @@ export type AgentWorldbookEntryItem = WorldbookEntryDisplayItem_ACU;
 export type AgentWorldbookEntryGroup = WorldbookEntryDisplayGroup_ACU;
 export type AgentWorldbookSkillifySelectedEntry = WorldbookSkillifySelectedEntry_ACU;
 
-function getEntryLabel_ACU(entry: any): string {
-  return buildWorldbookEntryDisplayLabel_ACU(String(entry?.comment || entry?.name || ''), entry?.uid);
+const AGENT_CONTROL_SECTION_KEY = 'agentWorldbookControl';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function selectionKey_ACU(bookName: string, uid: number): string {
   return `${bookName}\u0000${String(uid)}`;
 }
 
+function isSkillifyCandidate(entry: WorldbookEntryRecord): boolean {
+  if (isDatabaseGeneratedEntry(entry)) return false;
+  const content = String(entry.content ?? '').trim();
+  return content.length > 0;
+}
+
 function isAgentWorldbookEntryVisible_ACU(
-  bookName: string,
-  entry: any,
+  entry: WorldbookEntryRecord,
   skillMeta: WorldbookSkillMeta_ACU | null,
   snapshotEntry: unknown,
 ): boolean {
-  return isWorldbookEntrySkillifyCandidate_ACU(entry)
+  return isSkillifyCandidate(entry)
     || skillMeta !== null
     || !!snapshotEntry;
+}
+
+async function resolveAgentScopeBookNames(): Promise<string[]> {
+  const bridge = getUiBridge();
+  if (!bridge) return [];
+  const host = bridge.runtime.services.host;
+  if (!host.isWorldbookAvailable()) return [];
+
+  const control = readSectionFromSettings<unknown>(AGENT_CONTROL_SECTION_KEY, null);
+  const scope = isPlainRecord(control) && isPlainRecord(control.worldbookScope)
+    ? control.worldbookScope
+    : null;
+  if (scope && scope.source === 'manual' && Array.isArray(scope.manualSelection)) {
+    return [...new Set(scope.manualSelection.map(name => String(name ?? '').trim()).filter(Boolean))];
+  }
+
+  const binding = await host.getCharacterWorldbookBinding();
+  const names: string[] = [];
+  if (binding.primary) names.push(binding.primary.trim());
+  for (const extra of binding.additional) {
+    const trimmed = extra.trim();
+    if (trimmed && !names.includes(trimmed)) names.push(trimmed);
+  }
+  return names.filter(Boolean);
 }
 
 export interface UseAgentWorldbookEntriesOptions {
@@ -70,17 +103,13 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   /** loadEntries 代际 guard：并发调用时旧响应不覆盖新数据 */
   let loadGeneration = 0;
 
-  /**
-   * 加载条目列表。返回 null 表示本次调用已被更新的调用取代（不写任何状态），
-   * 调用方应忽略结果；返回 string[] 为解析到的世界书名列表（失败时为 []，status='error'）。
-   */
   async function loadEntries(): Promise<string[] | null> {
     const generation = ++loadGeneration;
     const isStale = () => generation !== loadGeneration;
     status.value = 'loading';
     error.value = '';
     try {
-      const bookNames = await resolveAgentWorldbookScopeBookNames_ACU();
+      const bookNames = await resolveAgentScopeBookNames();
       if (isStale()) return null;
       const uniqueBookNames = [...new Set(bookNames.map(name => String(name || '').trim()).filter(Boolean))];
       if (uniqueBookNames.length === 0) {
@@ -89,52 +118,60 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
         status.value = 'success';
         return [];
       }
-      const snapshot = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU();
-      if (isStale()) return null;
+      const snapshot = readAgentSnapshotFromSettings();
       const snapshotEntryIndexByBook = buildWorldbookSnapshotEntryIndexByBook_ACU(snapshot);
-      const entriesByBook = await getLorebookEntriesByNames_ACU(uniqueBookNames) as Record<string, any[]>;
+      const entriesByBook = await loadWorldbookEntriesByNames(uniqueBookNames);
       if (isStale()) return null;
+
       const nextGroups: AgentWorldbookEntryGroup[] = [];
       const visibleSelections = new Set<string>();
-      // 刷新后保留用户已展开的分组，避免每次保存/删除 Skill 都把列表全部收起。
       const previousExpandedByBook = new Map(groups.value.map(group => [group.bookName, group.expanded]));
+
       for (const bookName of uniqueBookNames) {
         const entries = Array.isArray(entriesByBook[bookName]) ? entriesByBook[bookName] : [];
-        const items = entries.flatMap((entry: any): AgentWorldbookEntryItem[] => {
-          const comment = String(entry?.comment || entry?.name || '');
-          const skillMeta = parseWorldbookSkillMetaFromComment_ACU(comment);
+        const items = entries.flatMap((entry): AgentWorldbookEntryItem[] => {
+          const comment = String(entry.comment ?? '');
+          const skillMeta = parseUiSkillMetaFromComment(comment);
           const snapshotEntry = getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry);
-          if (!isAgentWorldbookEntryVisible_ACU(bookName, entry, skillMeta, snapshotEntry)) {
+          if (!isAgentWorldbookEntryVisible_ACU(entry, skillMeta, snapshotEntry)) {
             return [];
           }
-          const key = selectionKey_ACU(bookName, entry.uid);
+          const uid = toNumericWorldbookUid(entry.uid);
+          const key = selectionKey_ACU(bookName, uid);
           visibleSelections.add(key);
-          const isConstant = String((entry as any)?.type || '').trim().toLowerCase() === 'constant';
+          const isConstant = isWorldbookEntryConstant(entry);
           return [{
-            uid: entry.uid,
+            uid,
             bookName,
-            label: getEntryLabel_ACU(entry),
+            label: getDisplayLabel(comment, entry.uid),
             comment,
             skillMeta,
             hasSkill: !!skillMeta,
             agentTakeoverState: resolveWorldbookEntryTakeoverState_ACU(entry, !!skillMeta, snapshotEntry),
             checked: false,
             skillifySelected: selected.value.has(key),
-            skillifySelectable: isWorldbookEntrySkillifyCandidate_ACU(entry),
+            skillifySelectable: isSkillifyCandidate(entry),
             isConstant,
             disabled: false,
           }];
         });
-        if (items.length > 0) nextGroups.push({ bookName, entries: items, expanded: previousExpandedByBook.get(bookName) ?? false });
+        if (items.length > 0) {
+          nextGroups.push({
+            bookName,
+            entries: items,
+            expanded: previousExpandedByBook.get(bookName) ?? false,
+          });
+        }
       }
+
       selected.value = new Map([...selected.value].filter(([key]) => visibleSelections.has(key)));
       groups.value = nextGroups;
       status.value = 'success';
       return uniqueBookNames;
-    } catch (cause: any) {
-      logError_ACU('[ACU-V2] useAgentWorldbookEntries loadEntries failed', cause);
+    } catch (cause: unknown) {
+      getUiLogger().error('[ACU-V2] useAgentWorldbookEntries loadEntries failed', cause);
       if (isStale()) return null;
-      error.value = cause?.message || '加载 Agent 世界书条目失败';
+      error.value = cause instanceof Error ? cause.message : '加载 Agent 世界书条目失败';
       status.value = 'error';
       return [];
     }
@@ -143,7 +180,10 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   function syncSelection(): void {
     groups.value = groups.value.map(group => ({
       ...group,
-      entries: group.entries.map(entry => ({ ...entry, skillifySelected: selected.value.has(selectionKey_ACU(entry.bookName, entry.uid)) })),
+      entries: group.entries.map(entry => ({
+        ...entry,
+        skillifySelected: selected.value.has(selectionKey_ACU(entry.bookName, entry.uid)),
+      })),
     }));
   }
 
@@ -161,7 +201,6 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   }
 
   function selectAllForSkillify(scope?: WorldbookEntryScope_ACU): void {
-    // 有筛选范围时只追加范围内条目，范围外的已选保持不变
     const inScope = createWorldbookEntryScopePredicate_ACU(scope);
     const next = scope ? new Map(selected.value) : new Map<string, AgentWorldbookSkillifySelectedEntry>();
     for (const group of groups.value) {
@@ -189,7 +228,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
   }
 
   function updateEntrySkillMetaLocal(bookName: string, uid: number, comment: string): void {
-    const skillMeta = parseWorldbookSkillMetaFromComment_ACU(comment);
+    const skillMeta = parseUiSkillMetaFromComment(comment);
     groups.value = groups.value.map(group => {
       if (group.bookName !== bookName) return group;
       return {
@@ -199,7 +238,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
           return {
             ...entry,
             comment,
-            label: buildWorldbookEntryDisplayLabel_ACU(comment, uid),
+            label: getDisplayLabel(comment, uid),
             skillMeta,
             hasSkill: !!skillMeta,
           };
@@ -213,16 +252,7 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
     try {
       await options.onSkillMetaChanged();
     } catch (cause) {
-      logError_ACU('[ACU-V2] sync Agent worldbook takeover after Skill meta change failed', cause);
-    }
-  }
-
-  /** 与 agent-worldbook-skill-meta 的 noop 返回语义对齐：内容未变化/本就没有元数据不算失败。 */
-  const SKILL_META_NOOP_REASONS = new Set(['世界书 Skill 元数据未变化', '世界书条目没有 Skill 元数据']);
-
-  function throwIfSkillMetaWriteFailed(result: { updated: boolean; reason?: string }): void {
-    if (!result.updated && result.reason && !SKILL_META_NOOP_REASONS.has(result.reason)) {
-      throw new Error(result.reason);
+      getUiLogger().error('[ACU-V2] sync Agent worldbook takeover after Skill meta change failed', cause);
     }
   }
 
@@ -230,48 +260,89 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
     bookName: string,
     uid: number,
     draft: Partial<WorldbookSkillMeta_ACU>,
-    updatedBy: WorldbookSkillMetaUpdatedBy_ACU = 'manual',
+    updatedBy: 'manual' | 'ai' | 'import' = 'manual',
   ): Promise<void> {
-    const result = await saveWorldbookEntrySkillMeta_ACU(bookName, uid, draft, updatedBy);
-    throwIfSkillMetaWriteFailed(result);
-    if (result.entry && typeof result.entry.comment === 'string') {
-      updateEntrySkillMetaLocal(bookName, uid, result.entry.comment);
+    const bridge = getUiBridge();
+    if (!bridge) {
+      throw new Error('运行时未绑定，无法保存 Skill 元数据');
     }
-    if (result.updated) await notifySkillMetaChanged();
+    const existingEntry = groups.value.find(g => g.bookName === bookName)?.entries.find(e => e.uid === uid);
+    const summary = String(draft.description ?? draft.summary ?? existingEntry?.skillMeta?.description ?? '').trim();
+    const triggerText = String(draft.triggerWhen ?? existingEntry?.skillMeta?.triggerWhen ?? '').trim();
+    const triggers = Array.isArray(draft.triggers)
+      ? draft.triggers.map(t => String(t ?? '').trim()).filter(Boolean)
+      : (triggerText ? triggerText.split(/[、,，;；]+/).map(s => s.trim()).filter(Boolean) : []);
+    const skillName = String(draft.skillName ?? existingEntry?.label ?? `条目 ${uid}`).trim();
+
+    const meta: AgentSkillMeta = {
+      version: 1,
+      skillName,
+      summary,
+      triggers,
+      updatedAt: Date.now(),
+      updatedBy,
+    };
+
+    const ok = await bridge.runtime.services.worldbook.saveSkillMeta(bookName, uid, meta);
+    if (!ok) {
+      throw new Error('保存世界书 Skill 元数据失败');
+    }
+
+    try {
+      const updatedEntries = await bridge.runtime.services.host.getWorldbookEntries(bookName);
+      const matched = updatedEntries.find(e => String(e.uid) === String(uid));
+      if (matched) {
+        updateEntrySkillMetaLocal(bookName, uid, matched.comment);
+      }
+    } catch {
+      // Refresh skipped gracefully
+    }
+    await notifySkillMetaChanged();
   }
 
   async function deleteEntrySkillMeta(bookName: string, uid: number): Promise<void> {
-    const result = await deleteWorldbookEntrySkillMeta_ACU(bookName, uid);
-    throwIfSkillMetaWriteFailed(result);
-    if (result.entry && typeof result.entry.comment === 'string') {
-      updateEntrySkillMetaLocal(bookName, uid, result.entry.comment);
+    const bridge = getUiBridge();
+    if (!bridge) {
+      throw new Error('运行时未绑定，无法删除 Skill 元数据');
     }
-    if (result.updated) {
-      if (options.onSkillMetaChanged) {
-        try {
-          const syncResult = await options.onSkillMetaChanged();
-          if (syncResult === false) throw new Error('active snapshot 对账返回失败');
-        } catch (cause: any) {
-          logError_ACU('[ACU-V2] Skill meta 删除后接管同步失败', cause);
-          throw new Error(`Skill 元数据已删除，但 active snapshot 对账失败：${cause?.message || 'unknown'}`);
-        }
-      } else {
-        const takeover = await takeoverWorldbookGreenlights_ACU();
-        if (takeover.failed > 0) {
-          throw new Error(`Skill 元数据已删除，但 active snapshot 对账失败：${takeover.reason || 'unknown'}`);
-        }
+    const ok = await bridge.runtime.services.worldbook.deleteSkillMeta(bookName, uid);
+    if (!ok) {
+      throw new Error('删除世界书 Skill 元数据失败');
+    }
+    try {
+      const updatedEntries = await bridge.runtime.services.host.getWorldbookEntries(bookName);
+      const matched = updatedEntries.find(e => String(e.uid) === String(uid));
+      if (matched) {
+        updateEntrySkillMetaLocal(bookName, uid, matched.comment);
+      }
+    } catch {
+      // Refresh skipped gracefully
+    }
+    if (options.onSkillMetaChanged) {
+      try {
+        const syncResult = await options.onSkillMetaChanged();
+        if (syncResult === false) throw new Error('active snapshot 对账返回失败');
+      } catch (cause: unknown) {
+        const msg = cause instanceof Error ? cause.message : 'unknown';
+        getUiLogger().error('[ACU-V2] Skill meta 删除后接管同步失败', cause);
+        throw new Error(`Skill 元数据已删除，但 active snapshot 对账失败：${msg}`);
+      }
+    } else if (bridge.runtime.services.worldbook.getAgentControlMode() === 'agent') {
+      const takeover = await bridge.runtime.services.worldbook.setAgentControlMode('agent', {
+        runTakeover: true,
+      });
+      if (takeover.failed > 0) {
+        throw new Error(`Skill 元数据已删除，但 active snapshot 对账失败：${takeover.errors.join('；') || 'unknown'}`);
       }
     }
   }
 
   function toggleGroupExpanded(bookName: string): void {
-    groups.value = groups.value.map(group => group.bookName === bookName ? { ...group, expanded: !group.expanded } : group);
+    groups.value = groups.value.map(group =>
+      group.bookName === bookName ? { ...group, expanded: !group.expanded } : group,
+    );
   }
 
-  /**
-   * 收集目标条目（按书分组 uid 列表）。
-   * predicate 逐条判定是否命中；命中条目 uid 按 bookName 归组，供批量读改写回。
-   */
   function collectTargetUidsByBook(predicate: (entry: AgentWorldbookEntryItem) => boolean): Map<string, number[]> {
     const byBook = new Map<string, number[]>();
     for (const group of groups.value) {
@@ -289,7 +360,9 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
 
   /** 世界书编辑①：把「skill 化且当前关闭（enabled=false，initial_disabled）」的条目一键启用 */
   async function batchEnableDisabledSkillEntries(): Promise<number> {
-    if (batchBusy.value) return 0;
+    const bridge = getUiBridge();
+    if (batchBusy.value || !bridge) return 0;
+    const host = bridge.runtime.services.host;
     const byBook = collectTargetUidsByBook(entry => entry.hasSkill === true && entry.agentTakeoverState === 'initial_disabled');
     batchBusy.value = true;
     lastBatchFailedBooks.value = [];
@@ -298,16 +371,23 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
       for (const [bookName, uids] of byBook) {
         const uidSet = new Set(uids.map(uid => String(uid)));
         try {
-          const all = await getLorebookEntries_ACU(bookName);
-          // 只写回改动条目的改动字段（宿主按 uid 合并）；整本写回会用读时快照覆盖并发修改。
-          const patches = (Array.isArray(all) ? all : [])
-            .filter(entry => uidSet.has(String(entry.uid)) && entry.enabled === false)
-            .map(entry => ({ uid: entry.uid, enabled: true }));
-          if (patches.length === 0) continue;
-          await setLorebookEntries_ACU(bookName, patches);
-          changed += patches.length;
-        } catch (cause: any) {
-          logError_ACU(`[ACU-V2] 启用 skill 世界书失败（${bookName}）`, cause);
+          const all = await host.getWorldbookEntries(bookName);
+          const nextEntries: WorldbookEntryRecord[] = [];
+          let updatedInBook = 0;
+          for (const entry of Array.isArray(all) ? all : []) {
+            if (uidSet.has(String(entry.uid)) && entry.enabled === false) {
+              nextEntries.push({ ...entry, enabled: true });
+              updatedInBook += 1;
+            } else {
+              nextEntries.push(entry);
+            }
+          }
+          if (updatedInBook === 0) continue;
+          const ok = await host.setWorldbookEntries(bookName, nextEntries);
+          if (!ok) throw new Error('写入世界书条目失败');
+          changed += updatedInBook;
+        } catch (cause: unknown) {
+          getUiLogger().error(`[ACU-V2] 启用 skill 世界书失败（${bookName}）`, cause);
           lastBatchFailedBooks.value = [...lastBatchFailedBooks.value, bookName];
         }
       }
@@ -315,15 +395,17 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
       batchBusy.value = false;
     }
     if (changed > 0) {
-      try { await loadEntries(); } catch {}
-      try { await notifySkillMetaChanged(); } catch {}
+      try { await loadEntries(); } catch { /* ignore */ }
+      try { await notifySkillMetaChanged(); } catch { /* ignore */ }
     }
     return changed;
   }
 
-  /** 世界书编辑②：把「skill 化且当前为蓝灯（type=constant，恒常注入）」的条目转为绿灯（去掉 constant，改由 agent 放行） */
+  /** 世界书编辑②：把「skill 化且当前为蓝灯（constant）」的条目转为绿灯 */
   async function batchConvertBlueToGreenEntries(): Promise<number> {
-    if (batchBusy.value) return 0;
+    const bridge = getUiBridge();
+    if (batchBusy.value || !bridge) return 0;
+    const host = bridge.runtime.services.host;
     const byBook = collectTargetUidsByBook(entry => entry.hasSkill === true && entry.isConstant === true);
     batchBusy.value = true;
     lastBatchFailedBooks.value = [];
@@ -332,15 +414,24 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
       for (const [bookName, uids] of byBook) {
         const uidSet = new Set(uids.map(uid => String(uid)));
         try {
-          const all = await getLorebookEntries_ACU(bookName);
-          const patches = (Array.isArray(all) ? all : [])
-            .filter(entry => uidSet.has(String(entry.uid)) && String(entry.type || '').trim().toLowerCase() === 'constant')
-            .map(entry => ({ uid: entry.uid, type: '' }));
-          if (patches.length === 0) continue;
-          await setLorebookEntries_ACU(bookName, patches);
-          changed += patches.length;
-        } catch (cause: any) {
-          logError_ACU(`[ACU-V2] 蓝灯转绿灯失败（${bookName}）`, cause);
+          const all = await host.getWorldbookEntries(bookName);
+          const nextEntries: WorldbookEntryRecord[] = [];
+          let updatedInBook = 0;
+          for (const entry of Array.isArray(all) ? all : []) {
+            if (uidSet.has(String(entry.uid)) && isWorldbookEntryConstant(entry)) {
+              const raw = entry.raw ? { ...entry.raw, type: '' } : undefined;
+              nextEntries.push({ ...entry, constant: false, ...(raw ? { raw } : {}) });
+              updatedInBook += 1;
+            } else {
+              nextEntries.push(entry);
+            }
+          }
+          if (updatedInBook === 0) continue;
+          const ok = await host.setWorldbookEntries(bookName, nextEntries);
+          if (!ok) throw new Error('写入世界书条目失败');
+          changed += updatedInBook;
+        } catch (cause: unknown) {
+          getUiLogger().error(`[ACU-V2] 蓝灯转绿灯失败（${bookName}）`, cause);
           lastBatchFailedBooks.value = [...lastBatchFailedBooks.value, bookName];
         }
       }
@@ -348,15 +439,17 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
       batchBusy.value = false;
     }
     if (changed > 0) {
-      try { await loadEntries(); } catch {}
-      try { await notifySkillMetaChanged(); } catch {}
+      try { await loadEntries(); } catch { /* ignore */ }
+      try { await notifySkillMetaChanged(); } catch { /* ignore */ }
     }
     return changed;
   }
 
-  /** 世界书编辑③二合一：skill 化蓝灯变绿灯，然后绿灯全开启（两步合并为一次遍历） */
+  /** 世界书编辑③二合一：skill 化蓝灯变绿灯，然后绿灯全开启 */
   async function batchCombinedBlueToGreenAndEnable(): Promise<{ converted: number; enabled: number }> {
-    if (batchBusy.value) return { converted: 0, enabled: 0 };
+    const bridge = getUiBridge();
+    if (batchBusy.value || !bridge) return { converted: 0, enabled: 0 };
+    const host = bridge.runtime.services.host;
     const blueByBook = collectTargetUidsByBook(entry => entry.hasSkill === true && entry.isConstant === true);
     const disabledByBook = collectTargetUidsByBook(entry => entry.hasSkill === true && entry.agentTakeoverState === 'initial_disabled');
     batchBusy.value = true;
@@ -369,36 +462,41 @@ export function useAgentWorldbookEntries(options: UseAgentWorldbookEntriesOption
         const blueSet = new Set((blueByBook.get(bookName) || []).map(uid => String(uid)));
         const disabledSet = new Set((disabledByBook.get(bookName) || []).map(uid => String(uid)));
         try {
-          const all = await getLorebookEntries_ACU(bookName);
+          const all = await host.getWorldbookEntries(bookName);
           let convertedInBook = 0;
           let enabledInBook = 0;
-          const patches: Array<{ uid: any; type?: string; enabled?: boolean }> = [];
+          const nextEntries: WorldbookEntryRecord[] = [];
           for (const entry of Array.isArray(all) ? all : []) {
             const uidStr = String(entry.uid);
-            const patch: { uid: any; type?: string; enabled?: boolean } = { uid: entry.uid };
-            if (blueSet.has(uidStr) && String(entry.type || '').trim().toLowerCase() === 'constant') {
-              patch.type = '';
-              convertedInBook++;
+            let nextEntry: WorldbookEntryRecord = entry;
+            let touched = false;
+            if (blueSet.has(uidStr) && isWorldbookEntryConstant(entry)) {
+              const raw = nextEntry.raw ? { ...nextEntry.raw, type: '' } : undefined;
+              nextEntry = { ...nextEntry, constant: false, ...(raw ? { raw } : {}) };
+              convertedInBook += 1;
+              touched = true;
             }
-            if (disabledSet.has(uidStr) && (entry as any).enabled === false) {
-              patch.enabled = true;
-              enabledInBook++;
+            if (disabledSet.has(uidStr) && entry.enabled === false) {
+              nextEntry = { ...nextEntry, enabled: true };
+              enabledInBook += 1;
+              touched = true;
             }
-            if (Object.keys(patch).length > 1) patches.push(patch);
+            nextEntries.push(touched ? nextEntry : entry);
           }
-          if (patches.length > 0) {
-            await setLorebookEntries_ACU(bookName, patches);
+          if (convertedInBook > 0 || enabledInBook > 0) {
+            const ok = await host.setWorldbookEntries(bookName, nextEntries);
+            if (!ok) throw new Error('写入世界书条目失败');
             converted += convertedInBook;
             enabled += enabledInBook;
           }
-        } catch (cause: any) {
-          logError_ACU(`[ACU-V2] 二合一失败（${bookName}）`, cause);
+        } catch (cause: unknown) {
+          getUiLogger().error(`[ACU-V2] 二合一失败（${bookName}）`, cause);
           lastBatchFailedBooks.value = [...lastBatchFailedBooks.value, bookName];
         }
       }
       if (converted > 0 || enabled > 0) {
-        try { await loadEntries(); } catch {}
-        try { await notifySkillMetaChanged(); } catch {}
+        try { await loadEntries(); } catch { /* ignore */ }
+        try { await notifySkillMetaChanged(); } catch { /* ignore */ }
       }
     } finally {
       batchBusy.value = false;

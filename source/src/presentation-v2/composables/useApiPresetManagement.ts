@@ -1,19 +1,135 @@
 import type { AcuV2ApiMode, AcuV2ApiPreset } from '../stores/api-preset-store';
-import {
-  createDefaultExtraPromptsConfig_ACU,
-  normalizeExtraPromptsConfig_ACU,
-  type ExtraPromptsConfig_ACU,
-} from '../../service/ai/scope-guard-prompt';
-import {
-  API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
-  DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU,
-  normalizeApiSendChannel_ACU,
-  normalizeContextLimitTokens_ACU,
-  normalizePresetMaxConcurrency_ACU,
-  normalizePromptPostProcessing_ACU,
-  normalizeUniqueSessionHeaderName_ACU,
-  type ApiSendChannel_ACU,
-} from '../../service/settings/api-preset-service';
+import { SCOPE_GUARD_TARGET_KEYS, type ScopeGuardTarget } from '../../domain/contracts';
+import { normalizeExtraPromptsConfig } from '../../domain/settings/api-preset-manager';
+
+export type ApiSendChannel_ACU = 'tavern' | 'direct';
+
+export type ExtraPromptsTargetMap_ACU = Record<ScopeGuardTarget, boolean>;
+
+export interface ExtraPromptsConfig_ACU {
+  scopeGuard: ExtraPromptsTargetMap_ACU;
+  safetyReview: ExtraPromptsTargetMap_ACU;
+}
+
+const API_PROMPT_POST_PROCESSING_DEFAULT_ACU = 'strict';
+const DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU = 'x-unbirthdb-session';
+
+const VALID_PROMPT_POST_PROCESSING = new Set([
+  '',
+  'strict',
+  'merge',
+  'semi',
+  'single',
+  'merge_tools',
+  'semi_tools',
+  'strict_tools',
+  'single_tools',
+]);
+
+const VALID_REASONING_EFFORTS = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'false',
+  'auto',
+] as const;
+
+const VALID_API_FORMATS = [
+  'openai_compat',
+  'openai_responses',
+  'claude_messages',
+  'gemini_interactions',
+  'gemini_generate_content',
+] as const;
+
+function normalizePromptPostProcessing(raw: unknown): string {
+  if (raw === '') return '';
+  if (typeof raw !== 'string') return API_PROMPT_POST_PROCESSING_DEFAULT_ACU;
+  const value = raw.trim();
+  if (VALID_PROMPT_POST_PROCESSING.has(value)) return value;
+  return API_PROMPT_POST_PROCESSING_DEFAULT_ACU;
+}
+
+function normalizeApiSendChannel(raw: unknown): ApiSendChannel_ACU {
+  return raw === 'direct' ? 'direct' : 'tavern';
+}
+
+function normalizeContextLimitTokens(raw: unknown): number | undefined {
+  if (raw === '' || raw === null || raw === undefined) return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.max(1, Math.floor(num));
+}
+
+function normalizePresetMaxConcurrency(raw: unknown): number | undefined {
+  if (raw === '' || raw === null || raw === undefined) return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.max(1, Math.floor(num));
+}
+
+function normalizeUniqueSessionHeaderName(raw: unknown): string {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (!value) return '';
+  return /^[a-z0-9-]+$/.test(value) ? value : '';
+}
+
+function createEmptyTargetMap(): ExtraPromptsTargetMap_ACU {
+  return {
+    fill: false,
+    plot: false,
+    continuation: false,
+    agent: false,
+    optimize: false,
+    template: false,
+    summary: false,
+    worldbook: false,
+    tokenSavings: false,
+  };
+}
+
+function createDefaultExtraPromptsConfig(): ExtraPromptsConfig_ACU {
+  return {
+    scopeGuard: createEmptyTargetMap(),
+    safetyReview: createEmptyTargetMap(),
+  };
+}
+
+function normalizeUiExtraPromptsConfig(raw: unknown): ExtraPromptsConfig_ACU {
+  const normalized = normalizeExtraPromptsConfig(raw);
+  const record = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawScope = record.scopeGuard && typeof record.scopeGuard === 'object' && !Array.isArray(record.scopeGuard)
+    ? (record.scopeGuard as Record<string, unknown>)
+    : null;
+  const rawSafety = record.safetyReview && typeof record.safetyReview === 'object' && !Array.isArray(record.safetyReview)
+    ? (record.safetyReview as Record<string, unknown>)
+    : null;
+
+  const toMap = (
+    rawMap: Record<string, unknown> | null,
+    normalizedList: readonly ScopeGuardTarget[],
+  ): ExtraPromptsTargetMap_ACU => {
+    const out = createEmptyTargetMap();
+    const set = new Set<ScopeGuardTarget>(normalizedList);
+    for (const key of SCOPE_GUARD_TARGET_KEYS) {
+      if (rawMap && Object.prototype.hasOwnProperty.call(rawMap, key) && typeof rawMap[key] === 'boolean') {
+        out[key] = rawMap[key] === true;
+      } else {
+        out[key] = set.has(key);
+      }
+    }
+    return out;
+  };
+
+  return {
+    scopeGuard: toMap(rawScope, normalized.scopeGuardTargets),
+    safetyReview: toMap(rawSafety, normalized.safetyReviewTargets),
+  };
+}
 
 export interface ApiPresetDraft {
   name: string;
@@ -22,45 +138,26 @@ export interface ApiPresetDraft {
   apiKey: string;
   model: string;
   max_tokens: number;
-  /** 上下文上限（预设级，可选）：空串表示不限制 */
   contextLimitTokens: number | '';
-  /** 并发限制（预设级，可选）：空串表示不限制 */
   maxConcurrency: number | '';
   temperature: number;
   bodyParams: string;
   excludeBodyParams: string;
   requestHeaders: string;
-  /** 非预填充支持（预设级）：assistant 消息改写为 user +「助手：」前缀 */
   nonPrefillSupport: boolean;
-  /** 流式输出（预设级）：undefined=未配置（跟随全局），保存时不写键 */
   streamingEnabled?: boolean;
-  /** 思考强度（预设级）：minimal / low / medium / high / xhigh / max / ultra / false / auto；undefined=未配置（跟随全局），保存时不写键 */
   reasoningEffort?: string;
-  /** 公益站兼容（预设级）：限速每分钟最多 3 次请求（各预设独立计数） */
   publicServiceMode: boolean;
-  /** JSON 格式化输出（预设级）：开启后，需要明确返回 JSON 的调用会在请求体附加 response_format json_object */
   jsonFormatOutput: boolean;
-  /** 接口协议（预设级）：openai_compat / openai_responses / claude_messages / gemini_interactions */
   customApiFormat: string;
-  /**
-   * 提示词后处理（预设级）：strict（默认）/ merge / semi / single / *_tools；
-   * 显式 '' = 未选择（请求体省略该字段）。旧预设缺失时归一为 strict（与运行时发送一致），
-   * 草稿若回显「未选择」，用户直接保存会把行为静默改成透传，故缺失必须回 strict。
-   */
   promptPostProcessing: string;
-  /** 保留多个 system（预设级）：默认开启；严格/半严格后处理也不把中部 system 降级为 user */
   preserveMultipleSystem: boolean;
-  /** 发送方式（预设级）：tavern = 经酒馆转接发送（默认）；direct = 数据库直接发送 */
   sendChannel: ApiSendChannel_ACU;
-  /** 附加提示词（预设级）：每个提示词独立开关并选择附加到的功能 */
   extraPrompts: ExtraPromptsConfig_ACU;
-  /** 独特会话请求头开关（预设级，可选） */
   uniqueSessionHeaderEnabled: boolean;
-  /** 独特会话请求头名称（预设级，可选，默认 x-unbirthdb-session） */
   uniqueSessionHeaderName: string;
 }
 
-/** 连接模式（酒馆主 API / 酒馆预设已剥离，恒为自定义 API） */
 export type ConnectionMode = 'custom';
 
 export function createEmptyApiPresetDraft(): ApiPresetDraft {
@@ -86,15 +183,16 @@ export function createEmptyApiPresetDraft(): ApiPresetDraft {
     promptPostProcessing: API_PROMPT_POST_PROCESSING_DEFAULT_ACU,
     preserveMultipleSystem: true,
     sendChannel: 'tavern',
-    extraPrompts: createDefaultExtraPromptsConfig_ACU(),
+    extraPrompts: createDefaultExtraPromptsConfig(),
     uniqueSessionHeaderEnabled: false,
     uniqueSessionHeaderName: '',
   };
 }
 
 export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft {
-  const uniqueSessionHeaderEnabled = preset.apiConfig.uniqueSessionHeaderEnabled === true;
-  const savedUniqueHeaderName = normalizeUniqueSessionHeaderName_ACU(preset.apiConfig.uniqueSessionHeaderName);
+  const cfg = preset.apiConfig as unknown as Record<string, unknown>;
+  const uniqueSessionHeaderEnabled = cfg.uniqueSessionHeaderEnabled === true;
+  const savedUniqueHeaderName = normalizeUniqueSessionHeaderName(cfg.uniqueSessionHeaderName);
   return {
     name: preset.name,
     apiMode: preset.apiMode,
@@ -102,69 +200,72 @@ export function apiPresetDraftFromPreset(preset: AcuV2ApiPreset): ApiPresetDraft
     apiKey: preset.apiConfig.apiKey || '',
     model: preset.apiConfig.model || '',
     max_tokens: Number(preset.apiConfig.max_tokens || 60000),
-    contextLimitTokens: normalizeContextLimitTokens_ACU(preset.apiConfig.contextLimitTokens) ?? '',
-    maxConcurrency: normalizePresetMaxConcurrency_ACU(preset.apiConfig.maxConcurrency) ?? '',
+    contextLimitTokens: normalizeContextLimitTokens(cfg.contextLimitTokens) ?? '',
+    maxConcurrency: normalizePresetMaxConcurrency(cfg.maxConcurrency) ?? '',
     temperature: Number(preset.apiConfig.temperature ?? 1),
     bodyParams: preset.apiConfig.bodyParams || '',
     excludeBodyParams: preset.apiConfig.excludeBodyParams || '',
     requestHeaders: preset.apiConfig.requestHeaders || '',
     nonPrefillSupport: preset.nonPrefillSupport === true,
     jsonFormatOutput: preset.jsonFormatOutput === true,
-    // A2 修复：undefined 必须原样保留（=跟随全局）。旧版把 undefined 读成 false/'medium'
-    // 再恒写具体值，旧预设只要「打开面板并保存」一次就被固化为显式配置，永久失去全局回退。
-    streamingEnabled: typeof preset.apiConfig.streamingEnabled === 'boolean' ? preset.apiConfig.streamingEnabled : undefined,
-    reasoningEffort: typeof preset.apiConfig.reasoningEffort === 'string' && preset.apiConfig.reasoningEffort ? preset.apiConfig.reasoningEffort : undefined,
+    streamingEnabled: typeof cfg.streamingEnabled === 'boolean' ? cfg.streamingEnabled : undefined,
+    reasoningEffort: typeof cfg.reasoningEffort === 'string' && cfg.reasoningEffort
+      ? cfg.reasoningEffort
+      : undefined,
     publicServiceMode: preset.publicServiceMode === true,
     customApiFormat: preset.apiConfig.customApiFormat || 'openai_compat',
-    // 与请求体共用同一归一化：缺失 → strict；显式 ''（未选择）保留；非法 → strict。
-    promptPostProcessing: normalizePromptPostProcessing_ACU(preset.apiConfig.promptPostProcessing),
-    preserveMultipleSystem: preset.apiConfig.preserveMultipleSystem !== false,
-    sendChannel: normalizeApiSendChannel_ACU(preset.apiConfig.sendChannel),
-    extraPrompts: normalizeExtraPromptsConfig_ACU(preset.apiConfig.extraPrompts),
+    promptPostProcessing: normalizePromptPostProcessing(cfg.promptPostProcessing),
+    preserveMultipleSystem: cfg.preserveMultipleSystem !== false,
+    sendChannel: normalizeApiSendChannel(cfg.sendChannel),
+    extraPrompts: normalizeUiExtraPromptsConfig(cfg.extraPrompts),
     uniqueSessionHeaderEnabled,
     uniqueSessionHeaderName: savedUniqueHeaderName || (uniqueSessionHeaderEnabled ? DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU : ''),
   };
 }
 
 export function apiPresetFromDraft(draft: ApiPresetDraft): AcuV2ApiPreset {
-  const contextLimitTokens = normalizeContextLimitTokens_ACU(draft.contextLimitTokens);
-  const maxConcurrency = normalizePresetMaxConcurrency_ACU(draft.maxConcurrency);
+  const contextLimitTokens = normalizeContextLimitTokens(draft.contextLimitTokens);
+  const maxConcurrency = normalizePresetMaxConcurrency(draft.maxConcurrency);
   const uniqueSessionHeaderEnabled = draft.uniqueSessionHeaderEnabled === true;
-  const normalizedUniqueHeaderName = normalizeUniqueSessionHeaderName_ACU(draft.uniqueSessionHeaderName);
+  const normalizedUniqueHeaderName = normalizeUniqueSessionHeaderName(draft.uniqueSessionHeaderName);
+  const reasoningEffort = typeof draft.reasoningEffort === 'string'
+    && (VALID_REASONING_EFFORTS as readonly string[]).includes(draft.reasoningEffort)
+    ? (draft.reasoningEffort as (typeof VALID_REASONING_EFFORTS)[number])
+    : undefined;
+  const customApiFormat = (VALID_API_FORMATS as readonly string[]).includes(draft.customApiFormat)
+    ? (draft.customApiFormat as (typeof VALID_API_FORMATS)[number])
+    : 'openai_compat';
+
+  const apiConfig: Record<string, unknown> = {
+    url: draft.url.trim(),
+    apiKey: draft.apiKey,
+    model: draft.model.trim(),
+    max_tokens: Math.max(1, Math.floor(Number(draft.max_tokens) || 60000)),
+    ...(contextLimitTokens !== undefined ? { contextLimitTokens } : {}),
+    ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+    temperature: Number.isFinite(Number(draft.temperature)) ? Number(draft.temperature) : 1,
+    bodyParams: draft.bodyParams || '',
+    excludeBodyParams: draft.excludeBodyParams || '',
+    requestHeaders: draft.requestHeaders || '',
+    ...(draft.streamingEnabled === true || draft.streamingEnabled === false
+      ? { streamingEnabled: draft.streamingEnabled }
+      : {}),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    customApiFormat,
+    promptPostProcessing: normalizePromptPostProcessing(draft.promptPostProcessing),
+    preserveMultipleSystem: draft.preserveMultipleSystem !== false,
+    sendChannel: normalizeApiSendChannel(draft.sendChannel),
+    extraPrompts: normalizeUiExtraPromptsConfig(draft.extraPrompts),
+    ...(uniqueSessionHeaderEnabled ? { uniqueSessionHeaderEnabled: true } : {}),
+    ...(normalizedUniqueHeaderName && normalizedUniqueHeaderName !== DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU
+      ? { uniqueSessionHeaderName: normalizedUniqueHeaderName }
+      : {}),
+  };
+
   return {
     name: draft.name.trim(),
     apiMode: draft.apiMode,
-    apiConfig: {
-      url: draft.url.trim(),
-      apiKey: draft.apiKey,
-      model: draft.model.trim(),
-      max_tokens: Math.max(1, Math.floor(Number(draft.max_tokens) || 60000)),
-      ...(contextLimitTokens !== undefined ? { contextLimitTokens } : {}),
-      ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
-      temperature: Number.isFinite(Number(draft.temperature)) ? Number(draft.temperature) : 1,
-      bodyParams: draft.bodyParams || '',
-      excludeBodyParams: draft.excludeBodyParams || '',
-      requestHeaders: draft.requestHeaders || '',
-      // undefined = 用户未显式配置 → 整个键不写，保持「跟随全局」语义（A2 修复）。
-      ...(draft.streamingEnabled === true || draft.streamingEnabled === false
-        ? { streamingEnabled: draft.streamingEnabled }
-        : {}),
-      ...(typeof draft.reasoningEffort === 'string' && (['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'false', 'auto'] as const).includes(draft.reasoningEffort as any)
-        ? { reasoningEffort: draft.reasoningEffort as 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'false' | 'auto' }
-        : {}),
-      customApiFormat: (['openai_compat', 'openai_responses', 'claude_messages', 'gemini_interactions', 'gemini_generate_content'] as const).includes(draft.customApiFormat as any)
-        ? (draft.customApiFormat as 'openai_compat' | 'openai_responses' | 'claude_messages' | 'gemini_interactions' | 'gemini_generate_content')
-        : 'openai_compat',
-      // 白名单校验仿 customApiFormat：显式 ''（未选择）保留，非法值降级 strict，不写入预设。
-      promptPostProcessing: normalizePromptPostProcessing_ACU(draft.promptPostProcessing),
-      preserveMultipleSystem: draft.preserveMultipleSystem !== false,
-      sendChannel: normalizeApiSendChannel_ACU(draft.sendChannel),
-      extraPrompts: normalizeExtraPromptsConfig_ACU(draft.extraPrompts),
-      ...(uniqueSessionHeaderEnabled ? { uniqueSessionHeaderEnabled: true } : {}),
-      ...(normalizedUniqueHeaderName && normalizedUniqueHeaderName !== DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU
-        ? { uniqueSessionHeaderName: normalizedUniqueHeaderName }
-        : {}),
-    },
+    apiConfig: apiConfig as unknown as AcuV2ApiPreset['apiConfig'],
     nonPrefillSupport: draft.nonPrefillSupport === true,
     jsonFormatOutput: draft.jsonFormatOutput === true,
     publicServiceMode: draft.publicServiceMode === true,

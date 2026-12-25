@@ -1,0 +1,456 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NOOP_LOGGER, type HostEventListener, type IHostGateway } from '@core/contracts';
+import { resolvePhysicalTableNames } from '@core/sheet-identity';
+import type { TableCatalog } from '@core/table-model';
+import type { ISettingsDomain, ITableDomain } from '@domain/contracts';
+import { SqliteEngine } from '@infra/sqlite/sqlite-engine';
+import {
+  COMPLETION_COMPAT_EVENT_NAMES,
+  COMPLETION_INTERCEPTOR_NAME,
+  CompletionCompatController,
+  createUdbAppRuntime,
+} from '@app/runtime';
+
+interface MockEventBus {
+  listeners: Map<string, Set<HostEventListener>>;
+  emit: (eventName: string, ...args: unknown[]) => void;
+  host: IHostGateway;
+}
+
+function createMockEventBus(): MockEventBus {
+  const listeners = new Map<string, Set<HostEventListener>>();
+
+  const host = {
+    isHostReady: () => true,
+    getChat: () => [],
+    getChatLength: () => 0,
+    getChatId: () => 'chat-compat-test',
+    getCharacterId: () => 'char-1',
+    getUserName: () => 'User',
+    getPersonaDescription: () => '',
+    getCurrentCharacter: () => null,
+    getExtensionSettings: () => null,
+    saveSettingsDebounced: () => {},
+    saveChat: async () => true,
+    beginCoalescedSaveWindow: () => async () => {},
+    onPostChatSave: () => () => {},
+    setChatMessages: async () => true,
+    deleteLastMessage: async () => true,
+    stopGeneration: () => {},
+    getRequestHeaders: () => ({}),
+    onHostEvent(eventName: string, listener: HostEventListener) {
+      let set = listeners.get(eventName);
+      if (!set) {
+        set = new Set();
+        listeners.set(eventName, set);
+      }
+      set.add(listener);
+      return () => {
+        set?.delete(listener);
+      };
+    },
+    emitHostEvent(eventName: string, ...args: unknown[]) {
+      const set = listeners.get(eventName);
+      if (!set) return;
+      for (const listener of [...set]) {
+        listener(...args);
+      }
+    },
+    isWorldbookAvailable: () => false,
+    listWorldbooks: async () => [],
+    resolveRawWorldbookName: async () => null,
+    getCharacterWorldbookBinding: async () => ({ primary: null, additional: [] }),
+    getWorldbookEntries: async () => [],
+    setWorldbookEntries: async () => false,
+    createWorldbookEntries: async () => false,
+    deleteWorldbookEntries: async () => false,
+    dispose: () => {},
+  } satisfies IHostGateway;
+
+  return {
+    listeners,
+    emit: (eventName: string, ...args: unknown[]) => host.emitHostEvent(eventName, ...args),
+    host,
+  };
+}
+
+function createMockTableDomain(options: {
+  sqlReady?: boolean;
+  catalog?: TableCatalog | null;
+} = {}): ITableDomain {
+  const sqlReady = options.sqlReady ?? false;
+  const catalog = options.catalog ?? null;
+
+  return {
+    getSessionState: () => ({
+      chatId: 'chat-compat-test',
+      isolationKey: '',
+      epoch: 1,
+      ready: sqlReady,
+      origin: 'udb_v3',
+      catalog,
+      lastFrameMessageIndex: 0,
+      warnings: [],
+    }),
+    isSqlReadReady: () => sqlReady,
+    loadChatSession: async () => ({
+      chatId: 'chat-compat-test',
+      isolationKey: '',
+      epoch: 1,
+      ready: sqlReady,
+      origin: 'udb_v3',
+      catalog,
+      lastFrameMessageIndex: 0,
+      warnings: [],
+    }),
+    getCatalog: () => catalog,
+    queryReadOnly: () => ({ columns: [], values: [] }),
+    executeRawSql: async () => ({
+      ok: true,
+      statementsExecuted: 0,
+      totalChanges: 0,
+      changedSheetKeys: [],
+      lockedViolationsBlocked: 0,
+    }),
+    insertRow: async () => ({ written: true, kind: 'delta', seq: 1, messageIndex: 0, serializedBytes: 0 }),
+    updateRow: async () => ({ written: true, kind: 'delta', seq: 1, messageIndex: 0, serializedBytes: 0 }),
+    deleteRow: async () => ({ written: true, kind: 'delta', seq: 1, messageIndex: 0, serializedBytes: 0 }),
+    upsertSheet: async () => ({ written: true, kind: 'delta', seq: 1, messageIndex: 0, serializedBytes: 0 }),
+    dropSheet: async () => ({ written: true, kind: 'delta', seq: 1, messageIndex: 0, serializedBytes: 0 }),
+    applyAiFillResponse: async () => ({
+      ok: true,
+      statementsExecuted: 0,
+      totalChanges: 0,
+      changedSheetKeys: [],
+      lockedViolationsBlocked: 0,
+    }),
+    onTableUpdated: () => () => {},
+    onFillStart: () => () => {},
+    dispose: () => {},
+  };
+}
+
+function createMinimalSettingsDomain(): ISettingsDomain {
+  return {
+    load: async () => {
+      throw new Error('unused');
+    },
+    getSnapshot: () => {
+      throw new Error('unused');
+    },
+    getActiveProfile: () => {
+      throw new Error('unused');
+    },
+    getActiveIsolationCode: () => '',
+    withWrite: async () => {
+      throw new Error('unused');
+    },
+    resolveApiPreset: () => null,
+    listApiPresets: () => [],
+    upsertApiPreset: async () => {
+      throw new Error('unused');
+    },
+    deleteApiPreset: async () => {
+      throw new Error('unused');
+    },
+    switchIsolationCode: async () => {
+      throw new Error('unused');
+    },
+    listTemplatePresets: () => [],
+    upsertTemplatePreset: async () => {
+      throw new Error('unused');
+    },
+    deleteTemplatePreset: async () => {
+      throw new Error('unused');
+    },
+    getActiveTemplateJson: () => '',
+    subscribe: () => () => {},
+    dispose: () => {},
+  };
+}
+
+describe('CompletionCompatController', () => {
+  const globalRecord = globalThis as Record<string, unknown>;
+
+  afterEach(() => {
+    delete globalRecord[COMPLETION_INTERCEPTOR_NAME];
+  });
+
+  it('passes exact smoke-hosted.mjs openai -> textgenerationwebui -> openai switch sequence', async () => {
+    const bus = createMockEventBus();
+    const ctx = {
+      mainApi: 'openai',
+      eventTypes: {
+        MAIN_API_CHANGED: 'apiChanged',
+        GENERATION_AFTER_COMMANDS: 'gac',
+        CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+        GENERATE_AFTER_DATA: 'gad',
+      },
+    };
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ctx,
+      },
+    };
+
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      logger: NOOP_LOGGER,
+    });
+
+    controller.start();
+    expect(typeof fakeWindow[COMPLETION_INTERCEPTOR_NAME]).toBe('function');
+    expect(typeof globalRecord[COMPLETION_INTERCEPTOR_NAME]).toBe('function');
+
+    const interceptor = globalRecord[COMPLETION_INTERCEPTOR_NAME] as (
+      chat: unknown[],
+      contextSize: number,
+      abort: (immediately: boolean) => void,
+      type?: string,
+    ) => Promise<void>;
+
+    const template = '<random min="7" max="7" />';
+    const observed: string[] = [];
+
+    for (const mode of ['openai', 'textgenerationwebui', 'openai'] as const) {
+      ctx.mainApi = mode;
+      bus.emit('apiChanged', { apiId: mode });
+      bus.emit('gac', 'normal', {}, false);
+      await interceptor([], 4000, () => {
+        throw new Error('unexpected generation abort');
+      }, 'normal');
+
+      if (mode === 'openai') {
+        bus.emit('gad', { prompt: [{ role: 'system', content: template }] }, false);
+        const request = { messages: [{ role: 'system', content: template }] };
+        bus.emit('ccsr', request);
+        observed.push(request.messages[0]!.content);
+      } else {
+        const request = { type: 'normal', prompt: `### User\n${template}\n### Assistant\n` };
+        bus.emit('gad', request, false);
+        observed.push(request.prompt);
+      }
+    }
+
+    expect(observed).toEqual(['7', '### User\n7\n### Assistant\n', '7']);
+
+    controller.dispose();
+    expect(fakeWindow[COMPLETION_INTERCEPTOR_NAME]).toBeUndefined();
+    expect(globalRecord[COMPLETION_INTERCEPTOR_NAME]).toBeUndefined();
+    expect(bus.listeners.get('apiChanged')?.size ?? 0).toBe(0);
+    expect(bus.listeners.get('gac')?.size ?? 0).toBe(0);
+    expect(bus.listeners.get('ccsr')?.size ?? 0).toBe(0);
+    expect(bus.listeners.get('gad')?.size ?? 0).toBe(0);
+  });
+
+  it('does not double-evaluate <random> in OpenAI mode when gad runs before ccsr', () => {
+    const bus = createMockEventBus();
+    const rng = vi.fn<() => number>().mockReturnValueOnce(0.1).mockReturnValueOnce(0.9);
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          mainApi: 'openai',
+          eventTypes: {
+            MAIN_API_CHANGED: 'apiChanged',
+            GENERATION_AFTER_COMMANDS: 'gac',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+            GENERATE_AFTER_DATA: 'gad',
+          },
+        }),
+      },
+    };
+
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+      rng,
+    });
+    controller.start();
+
+    bus.emit('gac');
+    const gadReq = { prompt: [{ role: 'user', content: '<random min="1" max="10" />' }] };
+    bus.emit('gad', gadReq);
+    // gad must leave array prompts untouched in OpenAI mode
+    expect(gadReq.prompt[0]!.content).toBe('<random min="1" max="10" />');
+    expect(rng).toHaveBeenCalledTimes(0);
+
+    const ccsrReq = { messages: [{ role: 'user', content: '<random min="1" max="10" />' }] };
+    bus.emit('ccsr', ccsrReq);
+    expect(ccsrReq.messages[0]!.content).toBe('2');
+    expect(rng).toHaveBeenCalledTimes(1);
+
+    controller.dispose();
+  });
+
+  it('evaluates SQL template variables and [if] blocks with a real SqliteEngine', async () => {
+    const engine = new SqliteEngine({ logger: NOOP_LOGGER });
+    await engine.init();
+    await engine.open();
+
+    const catalog: TableCatalog = {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'before_character_definition', depth: 2, order: 99981 },
+          wrapperPlacement: { position: 'before_character_definition', depth: 2, order: 99980 },
+        },
+      },
+      sheet_heroes: {
+        uid: 'sheet_heroes',
+        name: '角色表',
+        content: [
+          ['row_id', '姓名', '生命'],
+          ['1', 'Alice', 95],
+        ],
+        sourceData: {
+          note: '',
+          initNode: '',
+          deleteNode: '',
+          updateNode: '',
+          insertNode: '',
+          ddl: 'CREATE TABLE heroes ( -- 角色表\n  row_id INTEGER PRIMARY KEY,\n  name TEXT, -- 姓名\n  hp INTEGER -- 生命\n)',
+        },
+        updateConfig: {
+          uiSentinel: -1,
+          contextDepth: -1,
+          updateFrequency: -1,
+          batchSize: -1,
+          skipFloors: -1,
+        },
+        exportConfig: {
+          enabled: false,
+          splitByRow: false,
+          entryName: '',
+          entryType: '',
+          keywords: '',
+          preventRecursion: false,
+          injectionTemplate: '',
+          extraIndexEnabled: false,
+          extraIndexEntryName: '',
+          extraIndexColumns: [],
+          extraIndexColumnModes: {},
+          extraIndexInjectionTemplate: '',
+          entryPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+          extraIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+          fixedEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+          fixedIndexPlacement: { position: 'at_depth_as_system', depth: 2, order: 100 },
+        },
+        orderNo: 0,
+      },
+    };
+
+    const physicalTable = resolvePhysicalTableNames(catalog).get('sheet_heroes')!;
+    engine.run(`CREATE TABLE "${physicalTable}" (row_id INTEGER PRIMARY KEY, name TEXT, hp INTEGER)`);
+    engine.run(`INSERT INTO "${physicalTable}" (row_id, name, hp) VALUES (?, ?, ?)`, [1, 'Alice', 95]);
+
+    const bus = createMockEventBus();
+    const fakeWindow: Record<string, unknown> = {};
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain({ sqlReady: true, catalog }),
+      settings: createMinimalSettingsDomain(),
+      sqliteEngine: engine,
+      logger: NOOP_LOGGER,
+    });
+    controller.start();
+
+    bus.emit(COMPLETION_COMPAT_EVENT_NAMES.GENERATION_AFTER_COMMANDS);
+    const req = {
+      messages: [
+        {
+          role: 'system',
+          content: 'Name={[sql SELECT 姓名 FROM 角色表 WHERE row_id = 1]}; HP={[sql SELECT 生命 FROM 角色表 WHERE row_id = 1 as hp]}; [if cond:$v:hp > 50]healthy[else]low[/if]',
+        },
+      ],
+    };
+    bus.emit(COMPLETION_COMPAT_EVENT_NAMES.CHAT_COMPLETION_SETTINGS_READY, req);
+
+    expect(req.messages[0]!.content).toBe('Name=Alice; HP=; healthy');
+
+    controller.dispose();
+    engine.close();
+  });
+
+  it('restores pre-existing unbirthDBPrepareCompletion descriptor cleanly on dispose()', () => {
+    const bus = createMockEventBus();
+    const priorWindowFn = (): string => 'prior-window';
+    const priorGlobalFn = (): string => 'prior-global';
+
+    const fakeWindow: Record<string, unknown> = {};
+    Object.defineProperty(fakeWindow, COMPLETION_INTERCEPTOR_NAME, {
+      value: priorWindowFn,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(globalRecord, COMPLETION_INTERCEPTOR_NAME, {
+      value: priorGlobalFn,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+
+    const controller = new CompletionCompatController({
+      getWindow: () => fakeWindow,
+      host: bus.host,
+      table: createMockTableDomain(),
+      settings: createMinimalSettingsDomain(),
+    });
+    controller.start();
+
+    expect(fakeWindow[COMPLETION_INTERCEPTOR_NAME]).not.toBe(priorWindowFn);
+    expect(globalRecord[COMPLETION_INTERCEPTOR_NAME]).not.toBe(priorGlobalFn);
+
+    controller.dispose();
+
+    const winDesc = Object.getOwnPropertyDescriptor(fakeWindow, COMPLETION_INTERCEPTOR_NAME);
+    expect(winDesc?.value).toBe(priorWindowFn);
+    expect(winDesc?.writable).toBe(false);
+    expect(winDesc?.enumerable).toBe(false);
+
+    const globalDesc = Object.getOwnPropertyDescriptor(globalRecord, COMPLETION_INTERCEPTOR_NAME);
+    expect(globalDesc?.value).toBe(priorGlobalFn);
+    expect(globalDesc?.writable).toBe(true);
+    expect(globalDesc?.enumerable).toBe(false);
+  });
+
+  it('is started and disposed cleanly by createUdbAppRuntime', async () => {
+    const fakeWindow: Record<string, unknown> = {
+      SillyTavern: {
+        getContext: () => ({
+          chat: [],
+          chatId: 'runtime-chat',
+          extensionSettings: {},
+          eventSource: { on: () => {}, removeListener: () => {}, emit: () => {} },
+          eventTypes: {
+            MAIN_API_CHANGED: 'apiChanged',
+            GENERATION_AFTER_COMMANDS: 'gac',
+            CHAT_COMPLETION_SETTINGS_READY: 'ccsr',
+            GENERATE_AFTER_DATA: 'gad',
+          },
+          saveSettingsDebounced: () => {},
+        }),
+      },
+    };
+
+    const runtime = createUdbAppRuntime({
+      getWindow: () => fakeWindow,
+      mountGlobalApi: false,
+      logger: NOOP_LOGGER,
+    });
+
+    await runtime.start();
+    expect(typeof fakeWindow[COMPLETION_INTERCEPTOR_NAME]).toBe('function');
+
+    await runtime.dispose();
+    expect(fakeWindow[COMPLETION_INTERCEPTOR_NAME]).toBeUndefined();
+  });
+});

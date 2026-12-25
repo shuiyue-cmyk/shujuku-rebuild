@@ -1,0 +1,292 @@
+/**
+ * domain/settings/defaults.ts — Fresh default factories and primitive validators
+ * for the vnext Settings & Presets domain.
+ *
+ * Pure functions only. Every factory returns freshly allocated objects/arrays
+ * with zero shared mutable references.
+ */
+
+import type {
+  ApiPresetConfig,
+  ApiProtocolFormat,
+  AutoFillSettings,
+  ExtraPromptsConfig,
+  GlobalMetaState,
+  ProfileSettingsState,
+  ReasoningEffort,
+  ScopeGuardTarget,
+  SettingsSnapshot,
+} from '../contracts';
+import { SCOPE_GUARD_TARGET_KEYS } from '../contracts';
+
+export const SETTINGS_SNAPSHOT_VERSION = 1;
+export const PROFILE_SETTINGS_VERSION = 1;
+export const GLOBAL_META_VERSION = 1;
+export const MAX_ISOLATION_CODE_HISTORY = 20;
+
+const DEFAULT_ISOLATION_SLOT_MARKER = '__default__';
+
+const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set<ReasoningEffort>([
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'false',
+  'auto',
+]);
+
+const VALID_API_PROTOCOLS: ReadonlySet<string> = new Set<ApiProtocolFormat>([
+  'openai',
+  'anthropic',
+  'gemini',
+  'custom',
+]);
+
+export const VALID_SCOPE_GUARD_TARGETS: ReadonlySet<string> = new Set<ScopeGuardTarget>(
+  SCOPE_GUARD_TARGET_KEYS,
+);
+
+/**
+ * Recursively clones plain data structures without relying on ES2022-only
+ * globals such as `structuredClone`. Preserves `undefined` properties inside
+ * objects and handles nested arrays/objects safely.
+ */
+export function deepCloneValue<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+
+  const obj = value as object;
+  if (seen.has(obj)) {
+    return seen.get(obj) as T;
+  }
+
+  if (value instanceof Date) {
+    return new Date(value.getTime()) as unknown as T;
+  }
+
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(obj, out);
+    for (let i = 0; i < value.length; i += 1) {
+      out.push(deepCloneValue(value[i], seen));
+    }
+    return out as unknown as T;
+  }
+
+  const out: Record<string, unknown> = {};
+  seen.set(obj, out);
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out[k] = deepCloneValue(v, seen);
+  }
+  return out as T;
+}
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Normalizes an isolation code string (trimmed string, or `''` for non-strings).
+ */
+export function normalizeIsolationCode(code: unknown): string {
+  return typeof code === 'string' ? code.trim() : '';
+}
+
+/**
+ * Returns `true` when `code` is a reserved isolation code that must not be
+ * used as a user profile identifier.
+ *
+ * - Rejects `'default'` (case-insensitive)
+ * - Rejects `'__default__'` (case-insensitive)
+ * - Rejects any code whose URI-encoded slot equals `'__default__'` (case-insensitive)
+ * - Explicitly allows `''` (empty string) as the canonical default slot.
+ */
+export function isReservedIsolationCode(code: string): boolean {
+  const trimmed = normalizeIsolationCode(code);
+  if (trimmed === '') {
+    return false;
+  }
+
+  const lower = trimmed.toLowerCase();
+  if (lower === 'default' || lower === DEFAULT_ISOLATION_SLOT_MARKER) {
+    return true;
+  }
+
+  try {
+    const encoded = encodeURIComponent(trimmed).toLowerCase();
+    if (encoded === DEFAULT_ISOLATION_SLOT_MARKER) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Normalizes reasoning effort strings/booleans to a canonical `ReasoningEffort`.
+ */
+export function normalizeReasoningEffort(value: unknown): ReasoningEffort {
+  if (value === false) {
+    return 'false';
+  }
+  if (typeof value !== 'string') {
+    return 'auto';
+  }
+
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) {
+    return 'auto';
+  }
+  if (VALID_REASONING_EFFORTS.has(normalized)) {
+    return normalized as ReasoningEffort;
+  }
+  if (normalized === 'none' || normalized === 'off' || normalized === 'disabled') {
+    return 'false';
+  }
+  return 'auto';
+}
+
+/**
+ * Normalizes API protocol identifiers to a canonical `ApiProtocolFormat`.
+ */
+export function normalizeApiProtocol(value: unknown): ApiProtocolFormat {
+  if (typeof value !== 'string') {
+    return 'openai';
+  }
+
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) {
+    return 'openai';
+  }
+  if (VALID_API_PROTOCOLS.has(normalized)) {
+    return normalized as ApiProtocolFormat;
+  }
+  if (normalized === 'claude') {
+    return 'anthropic';
+  }
+  if (normalized === 'google' || normalized === 'google-gemini' || normalized === 'google_gemini') {
+    return 'gemini';
+  }
+  if (
+    normalized === 'openai-compatible' ||
+    normalized === 'openai_compatible' ||
+    normalized === 'openai-compat' ||
+    normalized === 'oai'
+  ) {
+    return 'openai';
+  }
+  return 'openai';
+}
+
+export function createDefaultGlobalMeta(): GlobalMetaState {
+  return {
+    version: GLOBAL_META_VERSION,
+    activeIsolationCode: '',
+    isolationCodeList: [],
+    summaryVectorIndexModeGlobal: false,
+    plotEnabledGlobal: true,
+    vectorMemoryConfigGlobal: null,
+  };
+}
+
+export function createDefaultExtraPromptsConfig(): ExtraPromptsConfig {
+  return {
+    scopeGuardTargets: [],
+    safetyReviewTargets: [],
+  };
+}
+
+export function createDefaultApiPreset(overrides?: Partial<ApiPresetConfig>): ApiPresetConfig {
+  const baseHeaders: Record<string, string> = {};
+  if (overrides?.customHeaders) {
+    for (const [key, value] of Object.entries(overrides.customHeaders)) {
+      if (typeof value === 'string') {
+        baseHeaders[key] = value;
+      }
+    }
+  }
+
+  const extraPrompts: ExtraPromptsConfig = overrides?.extraPrompts
+    ? {
+        scopeGuardTargets: [...overrides.extraPrompts.scopeGuardTargets],
+        safetyReviewTargets: [...overrides.extraPrompts.safetyReviewTargets],
+      }
+    : createDefaultExtraPromptsConfig();
+
+  const preset: ApiPresetConfig = {
+    id: overrides?.id ?? 'preset_default',
+    name: overrides?.name ?? 'Default',
+    protocol: overrides?.protocol ? normalizeApiProtocol(overrides.protocol) : 'openai',
+    endpoint: overrides?.endpoint ?? '',
+    apiKey: overrides?.apiKey ?? '',
+    model: overrides?.model ?? '',
+    stream: overrides?.stream ?? true,
+    reasoningEffort:
+      overrides?.reasoningEffort !== undefined
+        ? normalizeReasoningEffort(overrides.reasoningEffort)
+        : 'auto',
+    temperature: overrides?.temperature ?? 0.7,
+    maxTokens: overrides?.maxTokens ?? 4096,
+    contextLimitTokens: overrides?.contextLimitTokens ?? 0,
+    maxConcurrency: overrides?.maxConcurrency ?? 4,
+    rateLimitRpm: overrides?.rateLimitRpm ?? 0,
+    customHeaders: baseHeaders,
+    extraPrompts,
+  };
+
+  if (typeof overrides?.promptPostProcessing === 'string' && overrides.promptPostProcessing.length > 0) {
+    return {
+      ...preset,
+      promptPostProcessing: overrides.promptPostProcessing,
+    };
+  }
+
+  return preset;
+}
+
+export function createDefaultAutoFillSettings(): AutoFillSettings {
+  return {
+    enabled: true,
+    updateFrequency: 1,
+    floorThreshold: 0,
+    tokenThreshold: 0,
+    minResponseLength: 0,
+    skipFloors: 0,
+    batchSize: 1,
+  };
+}
+
+export function createDefaultProfileSettings(): ProfileSettingsState {
+  return {
+    version: PROFILE_SETTINGS_VERSION,
+    apiPresets: [],
+    activeApiPresetId: '',
+    featurePresetIds: {},
+    autoFill: createDefaultAutoFillSettings(),
+    activeTemplatePresetName: '',
+    tableUpdateLocks: {},
+    specialIndexLocks: {},
+    sections: {},
+  };
+}
+
+export function createDefaultSettingsSnapshot(): SettingsSnapshot {
+  const defaultProfile = createDefaultProfileSettings();
+  return {
+    version: SETTINGS_SNAPSHOT_VERSION,
+    globalMeta: createDefaultGlobalMeta(),
+    activeIsolationCode: '',
+    profile: defaultProfile,
+    profiles: { '': defaultProfile },
+    customTemplates: {},
+    templatePresets: {},
+    apiPresetRevision: 0,
+    migratedFromLegacy: false,
+  };
+}

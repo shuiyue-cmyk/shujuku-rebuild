@@ -9,8 +9,12 @@
  */
 import { effectScope, onScopeDispose, watch, type App as VueApp, type EffectScope } from 'vue';
 import { createPinia, type Pinia } from 'pinia';
-import { logDebug_ACU, logError_ACU } from '../../shared/utils';
-import { TT_MOBILE_SURFACE_ACU, applyTtMobileSurface_ACU } from '../../shared/tt-mobile-surface';
+import {
+  TT_MOBILE_SURFACE,
+  applyTtMobileSurface,
+  getUiLogger,
+  setGlobalBuildBadgeVisible,
+} from '../../ui-bridge';
 import App from '../../presentation-v3/App.vue';
 import { useAppearanceStore } from '../stores/appearance-store';
 import { useRootShellStore } from '../stores/root-shell-store';
@@ -29,7 +33,6 @@ import {
 } from './host-document';
 import { createHostDocumentApp, __resetHostRendererForTests } from './host-renderer';
 import { __resetSfcStyleRuntimeForTests } from '../build/sfc-style-runtime';
-import { setGlobalBuildBadgeVisible_ACU } from '../../presentation/bootstrap/install-build-badge';
 
 const ROOT_ID = 'acu-app-v2';
 
@@ -55,7 +58,7 @@ function createAcuRenderErrorHandler(): (err: unknown, instance: unknown, info: 
     }
     renderErrorReentry_ACU = true;
     try {
-      logError_ACU(`[ACU-V2] render error (${info}):`, err);
+      getUiLogger().error(`[ACU-V2] render error (${info}):`, err);
     } finally {
       renderErrorReentry_ACU = false;
     }
@@ -100,9 +103,9 @@ function ensureMounted(): MountedState {
   root.setAttribute('data-acu-host-width', String(hostWidth));
   // TT Layout ABI：主挂载 root 声明为全屏交互窗口（ExtensionDEV §5 硬 ABI）。
   // 仅移动端 TauriTavern 的 classifier/firewall/IME 路由会消费该属性；桌面/原版 ST 惰性无影响。
-  applyTtMobileSurface_ACU(root, TT_MOBILE_SURFACE_ACU.FullscreenWindow);
+  applyTtMobileSurface(root, TT_MOBILE_SURFACE.FullscreenWindow);
   if (hostWidth > 0 && hostWidth <= 240) {
-    logDebug_ACU(`[ACU-V2] narrow host detected: source=${source}, width=${hostWidth}px`);
+    getUiLogger().debug(`[ACU-V2] narrow host detected: source=${source}, width=${hostWidth}px`);
   }
 
   const pinia = createPinia();
@@ -126,7 +129,7 @@ function ensureMounted(): MountedState {
   const vueApp = mountRootApp(root, pinia, doc);
 
   state = { vueApp, pinia, root, themeScope };
-  logDebug_ACU(`[ACU-V2] app mounted into ${source} (id=#${ROOT_ID}, width=${hostWidth}px)`);
+  getUiLogger().debug(`[ACU-V2] app mounted into ${source} (id=#${ROOT_ID}, width=${hostWidth}px)`);
   return state;
 }
 
@@ -136,7 +139,7 @@ export async function openAcuV2App(): Promise<void> {
   const s = ensureMounted();
   renderErrorReportCount_ACU = 0;
   s.root.style.display = '';
-  setGlobalBuildBadgeVisible_ACU(true);
+  setGlobalBuildBadgeVisible(true, getAcuHostDocument());
   const store = useRootShellStore(s.pinia);
   const wasOpen = store.isOpen;
   store.setOpen(true);
@@ -162,7 +165,7 @@ export function __getAcuV2AppForTests(): VueApp | null {
 export function closeAcuV2App(): void {
   if (!state) return;
   state.root.style.display = 'none';
-  setGlobalBuildBadgeVisible_ACU(false);
+  setGlobalBuildBadgeVisible(false, getAcuHostDocument());
   const store = useRootShellStore(state.pinia);
   store.setOpen(false);
   store.requestScrollReset();
@@ -187,5 +190,3 @@ export function __resetAcuV2MountForTests(): void {
   __resetHostRendererForTests();
   __resetSfcStyleRuntimeForTests();
 }
-
-

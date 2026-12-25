@@ -2,19 +2,27 @@
  * useFormFillWorldbookConfig — 填表"附加世界书条目"来源（Component B，§4.2）
  *
  * 操作 worldbookConfig.source / worldbookConfig.manualSelection。
- * 决定填表 AI 提示词附带的条目从哪本书来。
- *   - source='character'：跟随角色卡的所有世界书（primary + additional）
- *   - source='manual'：手动指定多本世界书（manualSelection）
- *
- * 与 useFormFillInjectionTarget（写入侧）相互独立。
- * 决策召回页的「附加世界书条目」复用这一套，只是换成它自己那份配置（getConfig）。
+ * Backed by `src/`. Zero legacy imports.
  */
 import { computed, ref } from 'vue';
-import { getCurrentWorldbookConfig_ACU } from '../../service/settings/settings-readers';
-import { saveSettings_ACU } from '../../service/settings/settings-service';
-import { getCharLorebooks_ACU, getActiveWorldbookNamesForFill_ACU } from '../../service/worldbook/worldbook-service';
+import {
+  getUiBridge,
+  readSectionFromSettings,
+  saveDecisionRecallWorldbookConfig,
+  writeSectionToSettings,
+  type DecisionRecallWorldbookConfig,
+} from '../../ui-bridge';
 
 export type FormFillWorldbookSource = 'character' | 'manual' | 'active';
+
+/** 来源与手动选择所在的配置对象（原地读写后保存设置）。 */
+export type WorldbookSourceConfigReader = () => Record<string, unknown>;
+
+const WORLDBOOK_CONFIG_SECTION_KEY = 'worldbookConfig';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function normalizeSelection(names: unknown): string[] {
   if (!Array.isArray(names)) return [];
@@ -26,36 +34,74 @@ function normalizeSelection(names: unknown): string[] {
   return result;
 }
 
-/** 来源与手动选择所在的配置对象（原地读写后保存设置）。 */
-export type WorldbookSourceConfigReader = () => Record<string, any>;
+function readDefaultWorldbookConfig(): Record<string, unknown> {
+  const raw = readSectionFromSettings<unknown>(WORLDBOOK_CONFIG_SECTION_KEY, null);
+  return isPlainRecord(raw) ? { ...raw } : { source: 'character', manualSelection: [], enabledEntries: {} };
+}
 
-export function useFormFillWorldbookConfig(getConfig: WorldbookSourceConfigReader = getCurrentWorldbookConfig_ACU) {
+function persistDefaultWorldbookConfig(updater: (current: Record<string, unknown>) => Record<string, unknown>): void {
+  void writeSectionToSettings<Record<string, unknown>>(
+    WORLDBOOK_CONFIG_SECTION_KEY,
+    (current) => updater(isPlainRecord(current) ? { ...current } : {}),
+    { source: 'character', manualSelection: [], enabledEntries: {} },
+  );
+}
+
+function saveCustomConfigIfNeeded(
+  getConfig: WorldbookSourceConfigReader | undefined,
+  cfg?: Record<string, unknown>,
+): void {
+  if (!getConfig) return;
+  const bridge = getUiBridge();
+  if (!bridge) return;
+  if (cfg) {
+    void saveDecisionRecallWorldbookConfig(cfg as unknown as DecisionRecallWorldbookConfig);
+  } else {
+    bridge.runtime.services.host.saveSettingsDebounced();
+  }
+}
+
+export function useFormFillWorldbookConfig(getConfig?: WorldbookSourceConfigReader) {
+  const reader: WorldbookSourceConfigReader = getConfig ?? readDefaultWorldbookConfig;
   const source = ref<FormFillWorldbookSource>('character');
   const manualSelection = ref<string[]>([]);
   const manualBook = computed<string>(() => manualSelection.value[0] || '');
 
   function refreshFromSettings(): void {
-    const cfg = getConfig();
+    const cfg = reader();
     source.value = cfg.source === 'manual' ? 'manual' : (cfg.source === 'active' ? 'active' : 'character');
-    cfg.manualSelection = normalizeSelection(cfg.manualSelection);
-    manualSelection.value = [...cfg.manualSelection];
+    const normalized = normalizeSelection(cfg.manualSelection);
+    cfg.manualSelection = normalized;
+    manualSelection.value = [...normalized];
   }
 
   function setSource(next: FormFillWorldbookSource): void {
-    const cfg = getConfig();
-    cfg.source = next;
+    if (getConfig) {
+      const cfg = getConfig();
+      cfg.source = next;
+      saveCustomConfigIfNeeded(getConfig, cfg);
+    } else {
+      persistDefaultWorldbookConfig(current => ({ ...current, source: next }));
+    }
     source.value = next;
-    saveSettings_ACU();
   }
 
   function setManualSelection(names: string[]): void {
-    const cfg = getConfig();
     const next = normalizeSelection(names);
-    cfg.source = 'manual';
-    cfg.manualSelection = next;
+    if (getConfig) {
+      const cfg = getConfig();
+      cfg.source = 'manual';
+      cfg.manualSelection = next;
+      saveCustomConfigIfNeeded(getConfig, cfg);
+    } else {
+      persistDefaultWorldbookConfig(current => ({
+        ...current,
+        source: 'manual',
+        manualSelection: next,
+      }));
+    }
     source.value = 'manual';
     manualSelection.value = [...next];
-    saveSettings_ACU();
   }
 
   function toggleManualBook(name: string, checked: boolean): void {
@@ -69,23 +115,33 @@ export function useFormFillWorldbookConfig(getConfig: WorldbookSourceConfigReade
   }
 
   async function resolveBookNames(): Promise<string[]> {
-    const cfg = getConfig();
+    const cfg = reader();
     if (cfg.source === 'manual') {
       return normalizeSelection(cfg.manualSelection);
     }
+    const bridge = getUiBridge();
+    if (!bridge) return [];
+    const host = bridge.runtime.services.host;
+    if (!host.isWorldbookAvailable()) return [];
     if (cfg.source === 'active') {
-      // 正文接收：激活全局书 + 角色卡绑定书（agent 绿灯书由运行时按 options.agentGreenlights 并入）
       try {
-        return await getActiveWorldbookNamesForFill_ACU();
-      } catch { /* empty */ }
-      return [];
+        const binding = await host.getCharacterWorldbookBinding();
+        const names: string[] = [];
+        if (binding.primary) names.push(binding.primary);
+        if (binding.additional?.length) names.push(...binding.additional);
+        return [...new Set(names.filter(Boolean))];
+      } catch {
+        return [];
+      }
     }
     const names: string[] = [];
     try {
-      const charLorebooks = await getCharLorebooks_ACU({ type: 'all' });
-      if (charLorebooks.primary) names.push(charLorebooks.primary);
-      if (charLorebooks.additional?.length) names.push(...charLorebooks.additional);
-    } catch { /* empty */ }
+      const binding = await host.getCharacterWorldbookBinding();
+      if (binding.primary) names.push(binding.primary);
+      if (binding.additional?.length) names.push(...binding.additional);
+    } catch {
+      // Graceful fallback
+    }
     return [...new Set(names.filter(Boolean))];
   }
 

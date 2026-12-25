@@ -25,10 +25,10 @@ async function mountAdvancedToolsWithApiLogs() {
   });
   cleanup = () => ctx.mount.__resetAcuV2MountForTests();
 
-  const apiCallLog = await import('../../src/shared/api-call-log');
-  apiCallLog.clearApiCallLogs_ACU();
+  const apiCallLog = await import('../../src/ui-bridge');
+  apiCallLog.clearApiCallLogs();
 
-  const id1 = apiCallLog.startApiCallLog_ACU({
+  const id1 = apiCallLog.startApiCallLog({
     channel: 'tavern',
     kind: 'chat',
     source: '剧情推进',
@@ -42,7 +42,7 @@ async function mountAdvancedToolsWithApiLogs() {
     requestMessages: [{ role: 'user', content: '推进下一章剧情' }],
     requestBody: { model: 'gpt-4o', proxy_password: 'sk-tavern-secret-1234567890' },
   });
-  apiCallLog.finishApiCallLog_ACU(id1, {
+  apiCallLog.finishApiCallLog(id1, {
     status: 'success',
     httpStatus: 200,
     responseText: '下一章剧情大纲已生成',
@@ -50,7 +50,7 @@ async function mountAdvancedToolsWithApiLogs() {
     usage: { promptTokens: 500, completionTokens: 120 },
   });
 
-  const id2 = apiCallLog.startApiCallLog_ACU({
+  const id2 = apiCallLog.startApiCallLog({
     channel: 'direct',
     kind: 'chat',
     source: '填表',
@@ -69,7 +69,7 @@ async function mountAdvancedToolsWithApiLogs() {
     ],
     requestBody: { model: 'claude-sonnet-4-5', max_tokens: 2000 },
   });
-  apiCallLog.finishApiCallLog_ACU(id2, {
+  apiCallLog.finishApiCallLog(id2, {
     status: 'error',
     httpStatus: 401,
     responseRawText: '{"error":{"message":"invalid x-api-key"}}',
@@ -214,9 +214,9 @@ describe('AdvancedToolsPage API 调用日志', () => {
     persistSelect!.value = '1';
     persistSelect!.dispatchEvent(new Event('change', { bubbles: true }));
     await flush();
-    await apiCallLog.flushApiCallLogPersistence_ACU();
+    await apiCallLog.flushApiCallLogPersistence();
 
-    expect(apiCallLog.getApiCallLogPersistLimit_ACU()).toBe(1);
+    expect(apiCallLog.getApiCallLogPersistLimit()).toBe(1);
     expect(root.textContent).toContain('最近 1 条会持久保存');
     // 内存中原有 2 条仍完整保留
     expect(root.querySelectorAll('.ub-acl__item')).toHaveLength(2);

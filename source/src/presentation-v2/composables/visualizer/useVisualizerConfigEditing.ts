@@ -1,35 +1,21 @@
 import { computed } from 'vue';
 import {
-  appendDDLColumn_ACU,
-  getSheetColumnProjection_ACU,
-  validateDDLTextAgainstHeaders_ACU,
+  canonicalizeDisplayName,
+  resolvePhysicalTableName,
+} from '../../../core/sheet-identity';
+import {
+  generateFallbackDDL,
+  parseDDLColumnInfos,
   parseDDLColumnNames,
-  removeDDLColumnAtIndex_ACU,
-  updateDDLColumnComment,
-} from '../../../shared/ddl-utils';
-import { isSummaryOrOutlineTable_ACU } from '../../../shared/utils';
-import { canonicalizeDisplayName_ACU } from '../../../shared/sheet-identity';
-import { settings_ACU } from '../../../service/runtime/state-manager';
+} from '../../../core/sql-ddl';
+import type { PlacementConfig, TableSheet } from '../../../core/table-model';
 import {
-  applySummaryIndexSequenceToTable_ACU,
-  getSummaryIndexColumnIndex_ACU,
-} from '../../../service/runtime/helpers-remaining';
-import { saveSettings_ACU } from '../../../service/settings/settings-service';
-import { isSqliteMode } from '../../../service/table/storage-mode';
-import {
-  DEFAULT_ENTRY_PLACEMENT_ACU,
-  DEFAULT_EXTRA_INDEX_PLACEMENT_ACU,
-  buildDefaultGlobalInjectionConfig_ACU,
-  ensureExportConfigDefaults_ACU,
-  getFixedPlacementDefaultsForTable_ACU,
-  getGlobalInjectionConfigFromData_ACU,
-  isImportantPersonsTableName_ACU,
-  isOutlineTableName_ACU,
-  isSummaryTableName_ACU,
-  normalizeLorebookPosition_ACU,
-  normalizePlacementConfig_ACU,
-} from '../../../service/worldbook/injection-engine';
-import { assertVisualizerDataOpsEditable_ACU, recordVisualizerCellUpdate_ACU } from '../../../service/visualizer/visualizer-data-ops';
+  applySummaryIndexSequence,
+  getSummaryIndexColumnIndex,
+  isSummaryOrChronicleSheet,
+} from '../../../domain/table/summary-timeline';
+import { getUiBridge } from '../../../ui-bridge/runtime-context';
+import { getSheetColumnProjection } from '../../../ui-bridge/v3-facades';
 import { useToastStore } from '../../stores/toast-store';
 import { useVisualizerStore } from '../../stores/visualizer-store';
 import { persistedSheetNameForOverrides_ACU } from './table-api-preset-rename';
@@ -46,6 +32,18 @@ export interface VisualizerPlacementDraft {
   order: number;
 }
 
+const DEFAULT_PLACEMENT: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 2,
+  order: 10000,
+};
+
+const VALID_POSITIONS = new Set([
+  'at_depth_as_system',
+  'before_character_definition',
+  'after_character_definition',
+]);
+
 function intValue(value: unknown, fallback = -1): number {
   const parsed = Number.parseInt(String(value ?? ''), 10);
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -55,48 +53,74 @@ function stringValue(value: unknown): string {
   return String(value ?? '');
 }
 
-function ensureSheetContent(sheet: any): any[][] {
-  if (!Array.isArray(sheet.content)) sheet.content = [[null, '列1']];
-  if (!Array.isArray(sheet.content[0])) sheet.content[0] = [null, '列1'];
-  return sheet.content;
+function normalizePosition(value: unknown, fallback = 'at_depth_as_system'): string {
+  const raw = String(value ?? '').trim();
+  return VALID_POSITIONS.has(raw) ? raw : fallback;
 }
 
-function clonePlacement(value: any, fallback: any): VisualizerPlacementDraft {
-  const normalized = normalizePlacementConfig_ACU(value, fallback);
+function normalizePlacement(value: unknown, fallback: PlacementConfig = DEFAULT_PLACEMENT): VisualizerPlacementDraft {
+  const record = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
   return {
-    position: normalized.position,
-    depth: normalized.depth,
-    order: normalized.order,
+    position: normalizePosition(record.position, fallback.position),
+    depth: Number.isFinite(Number(record.depth)) ? Math.trunc(Number(record.depth)) : fallback.depth,
+    order: Number.isFinite(Number(record.order)) ? Math.trunc(Number(record.order)) : fallback.order,
   };
 }
 
-function getPlacementFallback(key: PlacementKey, tableName: string): VisualizerPlacementDraft {
-  const fixedDefaults = getFixedPlacementDefaultsForTable_ACU(tableName);
-  const fallback = key === 'extraIndexPlacement'
-    ? DEFAULT_EXTRA_INDEX_PLACEMENT_ACU
-    : key === 'fixedEntryPlacement'
-      ? fixedDefaults.entry
-      : key === 'fixedIndexPlacement'
-        ? fixedDefaults.index
-        : DEFAULT_ENTRY_PLACEMENT_ACU;
-  return clonePlacement(fallback, fallback);
+function ensureSheetContent(sheet: any): any[][] {
+  if (!Array.isArray(sheet.content)) sheet.content = [['row_id', '列1']];
+  if (!Array.isArray(sheet.content[0])) sheet.content[0] = ['row_id', '列1'];
+  return sheet.content;
 }
 
 function ensureEditableExportConfig(sheet: any): any {
   if (!sheet || typeof sheet !== 'object') return {};
   if (!sheet.exportConfig || typeof sheet.exportConfig !== 'object') sheet.exportConfig = {};
   const target = sheet.exportConfig;
-  const normalized = ensureExportConfigDefaults_ACU(target, sheet.name || sheet.uid || '');
-  Object.keys(normalized).forEach(key => {
-    target[key] = normalized[key];
-  });
+  if (typeof target.enabled !== 'boolean') target.enabled = false;
+  if (typeof target.splitByRow !== 'boolean') target.splitByRow = false;
+  if (typeof target.entryName !== 'string') target.entryName = stringValue(sheet.name || sheet.uid);
+  if (typeof target.entryType !== 'string') target.entryType = 'constant';
+  if (typeof target.keywords !== 'string') target.keywords = '';
+  if (typeof target.preventRecursion !== 'boolean') target.preventRecursion = true;
+  if (typeof target.injectionTemplate !== 'string') target.injectionTemplate = '';
+  if (typeof target.extraIndexEnabled !== 'boolean') target.extraIndexEnabled = false;
+  if (typeof target.extraIndexEntryName !== 'string') target.extraIndexEntryName = `${target.entryName}-索引`;
+  if (!Array.isArray(target.extraIndexColumns)) target.extraIndexColumns = [];
+  if (!target.extraIndexColumnModes || typeof target.extraIndexColumnModes !== 'object') target.extraIndexColumnModes = {};
+  if (typeof target.extraIndexInjectionTemplate !== 'string') target.extraIndexInjectionTemplate = '';
+  target.entryPlacement = normalizePlacement(target.entryPlacement);
+  target.extraIndexPlacement = normalizePlacement(target.extraIndexPlacement);
+  target.fixedEntryPlacement = normalizePlacement(target.fixedEntryPlacement);
+  target.fixedIndexPlacement = normalizePlacement(target.fixedIndexPlacement);
   return target;
 }
 
-/**
- * 额外索引列按表头名匹配（extraIndexColumns / extraIndexColumnModes），
- * 改列名时同步过去，否则该列从额外索引里静默消失。
- */
+function validateDdlAgainstHeaders(ddl: string, headers: readonly unknown[]): { valid: boolean; message: string } {
+  const trimmed = ddl.trim();
+  if (!trimmed) return { valid: false, message: 'DDL 为空。' };
+  const cols = parseDDLColumnInfos(trimmed);
+  if (cols.length === 0) return { valid: false, message: 'DDL 中未解析到列定义。' };
+  if (cols.length !== headers.length) {
+    return {
+      valid: false,
+      message: `DDL 列数（${cols.length}）与表头列数（${headers.length}）不一致。`,
+    };
+  }
+  return { valid: true, message: 'DDL 与表头匹配。' };
+}
+
+function rebuildDdlFromHeaders(sheet: any, sheetKey: string | null): string | null {
+  try {
+    const headers = ensureSheetContent(sheet)[0] as Array<string | number | null | undefined>;
+    const name = stringValue(sheet.name || sheetKey || 'table');
+    const physicalName = resolvePhysicalTableName(name, sheetKey || 'sheet_table');
+    return generateFallbackDDL(physicalName, headers, name);
+  } catch {
+    return null;
+  }
+}
+
 function renameExtraIndexColumn(sheet: any, previousName: string, nextName: string): void {
   const config = sheet?.exportConfig;
   if (!config || typeof config !== 'object' || !previousName || previousName === nextName) return;
@@ -113,49 +137,68 @@ function renameExtraIndexColumn(sheet: any, previousName: string, nextName: stri
   }
 }
 
+function isSummaryName(name: string): boolean {
+  return /纪要|总结|summary|chronicle/i.test(name);
+}
+
+function isOutlineName(name: string): boolean {
+  return /大纲|outline/i.test(name);
+}
+
+function isImportantPersonsName(name: string): boolean {
+  return /重要人物|人物|characters?/i.test(name);
+}
+
+function readTableApiOverrides(): Record<string, string> {
+  const bridge = getUiBridge();
+  if (!bridge) return {};
+  const raw = bridge.runtime.services.settings.getActiveProfile().sections.tableApiPresetOverridesByName;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  return raw as Record<string, string>;
+}
+
 export function useVisualizerConfigEditing() {
   const visualizer = useVisualizerStore();
   const toastStore = useToastStore();
 
-  const isSQLite = computed(() => isSqliteMode());
+  const isSQLite = computed(() => Boolean(getUiBridge()?.runtime.services.table.isSqlReadReady()));
   const currentSheet = computed(() => visualizer.currentSheet);
   const headers = computed<string[]>(() => {
     const headerRow = Array.isArray(currentSheet.value?.content?.[0])
       ? currentSheet.value.content[0]
       : [];
-    return headerRow.slice(1).map((item: any, index: number) => stringValue(item || `字段 ${index + 1}`));
+    return headerRow.slice(1).map((item: unknown, index: number) => stringValue(item || `字段 ${index + 1}`));
   });
   const visibleColumnEntries = computed(() => {
     const sheet = currentSheet.value;
     if (!sheet) return [];
-    return getSheetColumnProjection_ACU(sheet).visibleColumns
-      .filter(column => column.sourceIndex > 0)
-      .map(column => ({ header: column.header, columnIndex: column.sourceIndex - 1 }));
+    try {
+      return getSheetColumnProjection(sheet as TableSheet).visibleColumns
+        .filter(column => column.sourceIndex > 0)
+        .map(column => ({ header: column.header, columnIndex: column.sourceIndex - 1 }));
+    } catch {
+      return headers.value.map((header, columnIndex) => ({ header, columnIndex }));
+    }
   });
 
   const exportConfig = computed(() =>
-    currentSheet.value
-      ? ensureExportConfigDefaults_ACU(
-        currentSheet.value.exportConfig,
-        currentSheet.value.name || currentSheet.value.uid || '',
-      )
-      : null,
+    currentSheet.value ? ensureEditableExportConfig(currentSheet.value) : null,
   );
 
   const fixedConfigEnabled = computed(() => {
     const name = stringValue(currentSheet.value?.name).trim();
-    return isSummaryTableName_ACU(name) || isOutlineTableName_ACU(name) || isImportantPersonsTableName_ACU(name);
+    return isSummaryName(name) || isOutlineName(name) || isImportantPersonsName(name);
   });
 
   const importantPersonsFixedIndexEnabled = computed(() =>
-    isImportantPersonsTableName_ACU(stringValue(currentSheet.value?.name)),
+    isImportantPersonsName(stringValue(currentSheet.value?.name)),
   );
 
   const specialIndex = computed(() => {
-    const sheet = currentSheet.value;
+    const sheet = currentSheet.value as TableSheet | null;
     const key = visualizer.currentSheetKey;
-    const enabled = !!sheet?.name && isSummaryOrOutlineTable_ACU(stringValue(sheet.name));
-    const index = enabled ? getSummaryIndexColumnIndex_ACU(sheet) : -1;
+    const enabled = Boolean(sheet && isSummaryOrChronicleSheet(sheet));
+    const index = enabled && sheet ? Math.max(-1, getSummaryIndexColumnIndex(sheet) - 1) : -1;
     return {
       enabled,
       index,
@@ -164,26 +207,34 @@ export function useVisualizerConfigEditing() {
     };
   });
 
-  const apiPresetOptions = computed(() => [
-    { value: '', label: '使用填表整体 API 配置' },
-    ...(Array.isArray(settings_ACU.apiPresets) ? settings_ACU.apiPresets : [])
-      .map((preset: any) => stringValue(preset?.name).trim())
-      .filter(Boolean)
-      .map((name: string) => ({ value: name, label: name })),
-  ]);
-
-  const currentTableApiPreset = computed(() => {
-    // 覆盖按已保存的表名读写，草稿改名在模板保存成功后才迁移
-    const sheetName = persistedSheetNameForOverrides_ACU(visualizer.templateBaseData, visualizer.currentSheetKey, currentSheet.value?.name);
-    if (!sheetName || !settings_ACU.tableApiPresetOverridesByName) return '';
-    return stringValue(settings_ACU.tableApiPresetOverridesByName[sheetName]).trim();
+  const apiPresetOptions = computed(() => {
+    const bridge = getUiBridge();
+    const presets = bridge ? bridge.runtime.services.settings.listApiPresets() : [];
+    return [
+      { value: '', label: '使用填表整体 API 配置' },
+      ...presets.map(preset => ({ value: preset.name, label: preset.name })),
+    ];
   });
 
-  const globalConfig = computed(() =>
-    visualizer.tempData
-      ? getGlobalInjectionConfigFromData_ACU(visualizer.tempData, { ensureWriteBack: true })
-      : getGlobalInjectionConfigFromData_ACU({}, { ensureWriteBack: false }),
-  );
+  const currentTableApiPreset = computed(() => {
+    const sheetName = persistedSheetNameForOverrides_ACU(
+      visualizer.templateBaseData,
+      visualizer.currentSheetKey,
+      currentSheet.value?.name,
+    );
+    if (!sheetName) return '';
+    return stringValue(readTableApiOverrides()[sheetName]).trim();
+  });
+
+  const globalConfig = computed(() => {
+    const mate = visualizer.tempData?.mate;
+    const raw = mate && typeof mate === 'object' ? (mate as Record<string, unknown>).globalInjectionConfig : null;
+    const cfg = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    return {
+      readableEntryPlacement: normalizePlacement(cfg.readableEntryPlacement),
+      wrapperPlacement: normalizePlacement(cfg.wrapperPlacement),
+    };
+  });
 
   const placementOptions = [
     { value: 'at_depth_as_system', label: '系统深度' },
@@ -208,7 +259,7 @@ export function useVisualizerConfigEditing() {
   function withSheet(mutator: (sheet: any) => void): void {
     const sheet = currentSheet.value;
     if (!sheet) return;
-    assertVisualizerDataOpsEditable_ACU(visualizer);
+    if (visualizer.isSaving) throw new Error('正在保存，请稍后再编辑。');
     mutator(sheet);
     markDirty();
   }
@@ -223,14 +274,13 @@ export function useVisualizerConfigEditing() {
   function renameSheet(value: string | number): void {
     const nextName = stringValue(value).trim();
     if (!nextName) return;
-    // 与新增表同款查重：改成另一张表的现有名会被放行提交，之后协调器按「表名规范化重复」拦死一切模板操作。
-    const nextCanonicalForCheck = canonicalizeDisplayName_ACU(nextName);
+    const nextCanonicalForCheck = canonicalizeDisplayName(nextName);
     const currentKey = visualizer.currentSheetKey;
     const collides = Object.entries(visualizer.tempData || {}).some(([key, other]: [string, any]) => (
       key !== currentKey
       && key.startsWith('sheet_')
       && !!other
-      && canonicalizeDisplayName_ACU(stringValue(other.name)) === nextCanonicalForCheck
+      && canonicalizeDisplayName(stringValue(other.name)) === nextCanonicalForCheck
     ));
     if (collides) {
       toastStore.warning(`表名「${nextName}」与现有表重复，已拒绝改名。`, { muteable: false });
@@ -239,12 +289,8 @@ export function useVisualizerConfigEditing() {
     withSheet(sheet => {
       const previousName = stringValue(sheet.name).trim();
       sheet.name = nextName;
-      // 表身份靠规范化显示名 + tableAliases 匹配：改名时自动把旧名累积进
-      // 别名链，后续切模板（含切回仍用原名的模板）能按别名认回同一张表，数据继承。
-      // 规则与协调器 accumulateTableAliases_ACU 一致：canonical 去重、剔除新当前名
-      // （当前名本身参与精确匹配，自指别名无意义）、结果为空则删字段。
-      const previousCanonical = canonicalizeDisplayName_ACU(previousName);
-      const nextCanonical = canonicalizeDisplayName_ACU(nextName);
+      const previousCanonical = canonicalizeDisplayName(previousName);
+      const nextCanonical = canonicalizeDisplayName(nextName);
       if (previousCanonical && previousCanonical !== nextCanonical) {
         if (!sheet.sourceData || typeof sheet.sourceData !== 'object' || Array.isArray(sheet.sourceData)) {
           sheet.sourceData = {};
@@ -253,7 +299,7 @@ export function useVisualizerConfigEditing() {
         const seen = new Set<string>();
         const merged = [...existingAliases.map((alias: unknown) => String(alias ?? '').trim()), previousName]
           .filter(alias => {
-            const canonical = canonicalizeDisplayName_ACU(alias);
+            const canonical = canonicalizeDisplayName(alias);
             if (!canonical || canonical === nextCanonical || seen.has(canonical)) return false;
             seen.add(canonical);
             return true;
@@ -275,13 +321,14 @@ export function useVisualizerConfigEditing() {
       const headerIndex = Math.trunc(index) + 1;
       if (headerIndex < 1) return;
       const previousHeader = stringValue(content[0][headerIndex]);
-      content[0][headerIndex] = stringValue(value);
-      renameExtraIndexColumn(sheet, previousHeader, stringValue(value));
+      const nextHeader = stringValue(value);
+      content[0][headerIndex] = nextHeader;
+      renameExtraIndexColumn(sheet, previousHeader, nextHeader);
       if (String(sheet.sourceData?.ddl || '').trim()) {
         const ddlColumns = parseDDLColumnNames(sheet.sourceData.ddl);
-        const ddlColumn = ddlColumns[headerIndex];
-        if (ddlColumn && ddlColumn.toLowerCase() !== 'row_id') {
-          sheet.sourceData.ddl = updateDDLColumnComment(sheet.sourceData.ddl, ddlColumn, stringValue(value));
+        if (ddlColumns[headerIndex]) {
+          const rebuilt = rebuildDdlFromHeaders(sheet, visualizer.currentSheetKey);
+          if (rebuilt) sheet.sourceData.ddl = rebuilt;
         }
       }
     });
@@ -292,64 +339,34 @@ export function useVisualizerConfigEditing() {
     if (!normalizedName) return;
     const sheet = currentSheet.value;
     if (!sheet) return;
-    // 与删除列同规格：有 DDL 时原子追加列定义，DDL 与表头不一致就不能保存模板
-    let nextDDL: string | null = null;
-    if (String(sheet.sourceData?.ddl || '').trim()) {
-      const headers = ensureSheetContent(sheet)[0];
-      const currentValidation = validateDDLTextAgainstHeaders_ACU(sheet.sourceData.ddl, headers);
-      if (!currentValidation.valid) {
-        toastStore.error(`新增列已拒绝：当前 DDL 与表头不一致：${currentValidation.message}`, { muteable: false });
-        return;
-      }
-      try {
-        nextDDL = appendDDLColumn_ACU(sheet.sourceData.ddl, normalizedName);
-      } catch (error: any) {
-        toastStore.error(`新增列已拒绝：${error?.message || String(error)}`, { muteable: false });
-        return;
-      }
-    }
     withSheet(current => {
       const content = ensureSheetContent(current);
-      if (nextDDL !== null) current.sourceData.ddl = nextDDL;
       content[0].push(normalizedName);
-      content.slice(1).forEach((row: any) => {
+      content.slice(1).forEach((row: unknown) => {
         if (Array.isArray(row)) row.push(null);
       });
+      if (String(current.sourceData?.ddl || '').trim()) {
+        const rebuilt = rebuildDdlFromHeaders(current, visualizer.currentSheetKey);
+        if (rebuilt) current.sourceData.ddl = rebuilt;
+      }
     });
   }
 
   function deleteColumn(index: number): void {
     const sheet = currentSheet.value;
     if (!sheet) return;
-    assertVisualizerDataOpsEditable_ACU(visualizer);
     const content = ensureSheetContent(sheet);
     const targetIndex = Math.trunc(index) + 1;
     if (targetIndex < 1 || targetIndex >= content[0].length) return;
-
-    let nextDDL: string | null = null;
-    if (String(sheet.sourceData?.ddl || '').trim()) {
-      const currentValidation = validateDDLTextAgainstHeaders_ACU(sheet.sourceData.ddl, content[0]);
-      if (!currentValidation.valid) {
-        toastStore.error(`删除列已拒绝：当前 DDL 与表头不一致：${currentValidation.message}`, { muteable: false });
-        return;
-      }
-      try {
-        nextDDL = removeDDLColumnAtIndex_ACU(sheet.sourceData.ddl, targetIndex);
-      } catch (error: any) {
-        toastStore.error(`删除列已拒绝：${error?.message || String(error)}`, { muteable: false });
-        return;
-      }
-    }
-
     withSheet(current => {
       const currentContent = ensureSheetContent(current);
-      if (nextDDL !== null) {
-        if (!current.sourceData || typeof current.sourceData !== 'object') current.sourceData = {};
-        current.sourceData.ddl = nextDDL;
-      }
-      currentContent.forEach((row: any) => {
+      currentContent.forEach((row: unknown) => {
         if (Array.isArray(row)) row.splice(targetIndex, 1);
       });
+      if (String(current.sourceData?.ddl || '').trim()) {
+        const rebuilt = rebuildDdlFromHeaders(current, visualizer.currentSheetKey);
+        if (rebuilt) current.sourceData.ddl = rebuilt;
+      }
     });
     visualizer.shiftLockDraftAfterDelete(visualizer.currentSheetKey, 'col', targetIndex - 1);
   }
@@ -371,10 +388,8 @@ export function useVisualizerConfigEditing() {
 
   function validateDDL(): { valid: boolean; message: string } {
     const sheet = currentSheet.value;
-    // 统一契约：validator 只接受完整表头（首列为 row_id/行号/null 占位）；
-    // headers.value 是 slice(1) 业务表头，不能直接传入。
     const headerRow = Array.isArray(sheet?.content?.[0]) ? sheet.content[0] : [];
-    return validateDDLTextAgainstHeaders_ACU(stringValue(sheet?.sourceData?.ddl), headerRow);
+    return validateDdlAgainstHeaders(stringValue(sheet?.sourceData?.ddl), headerRow);
   }
 
   function setSpecialIndexLock(enabled: boolean): void {
@@ -382,35 +397,39 @@ export function useVisualizerConfigEditing() {
     const info = specialIndex.value;
     if (!key || !info.enabled) return;
     visualizer.applyLockChangesToDraft([{ sheetKey: key, specialIndexLocked: enabled === true }]);
-    if (enabled === true && currentSheet.value && info.index >= 0) {
-      const sheet = currentSheet.value;
-      const content: Array<Array<string | null>> = sheet.content;
-      const columnIndex = info.index + 1;
-      const columnName = content[0]?.[columnIndex];
-      const previousCodes = content.slice(1).map(row => row?.[columnIndex]);
-      applySummaryIndexSequenceToTable_ACU(sheet, info.index);
-      content.slice(1).forEach((row, index) => {
-        if (row && row[columnIndex] !== previousCodes[index]) {
-          recordVisualizerCellUpdate_ACU(visualizer, key, row[0], columnName, row[columnIndex]);
-        }
-      });
+    if (enabled === true && currentSheet.value) {
+      const result = applySummaryIndexSequence(currentSheet.value as TableSheet, { locked: true });
+      if (result.reassignedCount > 0) {
+        currentSheet.value.content = result.sheet.content;
+        markDirty();
+      }
     }
   }
 
   function setTableApiPreset(value: string): void {
-    assertVisualizerDataOpsEditable_ACU(visualizer);
-    const sheetName = persistedSheetNameForOverrides_ACU(visualizer.templateBaseData, visualizer.currentSheetKey, currentSheet.value?.name);
+    const bridge = getUiBridge();
+    if (!bridge) return;
+    if (visualizer.isSaving) throw new Error('正在保存，请稍后再编辑。');
+    const sheetName = persistedSheetNameForOverrides_ACU(
+      visualizer.templateBaseData,
+      visualizer.currentSheetKey,
+      currentSheet.value?.name,
+    );
     if (!sheetName) return;
-    if (!settings_ACU.tableApiPresetOverridesByName || typeof settings_ACU.tableApiPresetOverridesByName !== 'object') {
-      settings_ACU.tableApiPresetOverridesByName = {};
-    }
+    const settings = bridge.runtime.services.settings;
+    const activeCode = settings.getActiveIsolationCode();
     const preset = stringValue(value).trim();
-    if (preset) settings_ACU.tableApiPresetOverridesByName[sheetName] = preset;
-    else delete settings_ACU.tableApiPresetOverridesByName[sheetName];
-    const result = saveSettings_ACU();
-    if (!result.saved && result.warning) {
-      toastStore.warning(result.warning, { muteable: false });
-    }
+    void settings.withWrite(draft => {
+      const profile = draft.profiles[activeCode];
+      if (!profile) return;
+      const raw = profile.sections.tableApiPresetOverridesByName;
+      const next = raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? { ...(raw as Record<string, string>) }
+        : {};
+      if (preset) next[sheetName] = preset;
+      else delete next[sheetName];
+      profile.sections.tableApiPresetOverridesByName = next;
+    });
   }
 
   function updateExportConfig(key: string, value: unknown): void {
@@ -421,21 +440,18 @@ export function useVisualizerConfigEditing() {
 
   function getPlacement(key: PlacementKey): VisualizerPlacementDraft {
     const config = exportConfig.value || {};
-    const sheetName = stringValue(currentSheet.value?.name);
-    const fallback = getPlacementFallback(key, sheetName);
-    return clonePlacement(config[key], fallback);
+    return normalizePlacement(config[key]);
   }
 
   function updatePlacement(key: PlacementKey, field: keyof VisualizerPlacementDraft, value: string | number): void {
-    withExportConfig((config, sheet) => {
-      const current = clonePlacement(config[key], getPlacementFallback(key, stringValue(sheet.name)));
-      const next = {
+    withExportConfig(config => {
+      const current = normalizePlacement(config[key]);
+      config[key] = normalizePlacement({
         ...current,
         [field]: field === 'position'
-          ? normalizeLorebookPosition_ACU(value, current.position)
+          ? normalizePosition(value, current.position)
           : intValue(value, current[field]),
-      };
-      config[key] = normalizePlacementConfig_ACU(next, current);
+      }, current);
     });
   }
 
@@ -475,26 +491,32 @@ export function useVisualizerConfigEditing() {
   }
 
   function getGlobalPlacement(key: GlobalPlacementKey): VisualizerPlacementDraft {
-    const fallback = buildDefaultGlobalInjectionConfig_ACU()[key];
-    return clonePlacement((globalConfig.value as any)?.[key], fallback);
+    return normalizePlacement(globalConfig.value[key]);
   }
 
-  function updateGlobalPlacement(key: GlobalPlacementKey, field: keyof VisualizerPlacementDraft, value: string | number): void {
+  function updateGlobalPlacement(
+    key: GlobalPlacementKey,
+    field: keyof VisualizerPlacementDraft,
+    value: string | number,
+  ): void {
     if (!visualizer.tempData) return;
-    assertVisualizerDataOpsEditable_ACU(visualizer);
-    const cfg = getGlobalInjectionConfigFromData_ACU(visualizer.tempData, { ensureWriteBack: true });
+    if (visualizer.isSaving) throw new Error('正在保存，请稍后再编辑。');
     const current = getGlobalPlacement(key);
-    const next = {
+    const next = normalizePlacement({
       ...current,
       [field]: field === 'position'
-        ? normalizeLorebookPosition_ACU(value, current.position)
+        ? normalizePosition(value, current.position)
         : intValue(value, current[field]),
-    };
-    cfg[key] = normalizePlacementConfig_ACU(next, current);
+    }, current);
     if (!visualizer.tempData.mate || typeof visualizer.tempData.mate !== 'object') {
       visualizer.tempData.mate = { type: 'chatSheets', version: 1 };
     }
-    visualizer.tempData.mate.globalInjectionConfig = cfg;
+    const mate = visualizer.tempData.mate as Record<string, unknown>;
+    const existing = mate.globalInjectionConfig && typeof mate.globalInjectionConfig === 'object'
+      ? { ...(mate.globalInjectionConfig as Record<string, unknown>) }
+      : { readableEntryPlacement: { ...DEFAULT_PLACEMENT }, wrapperPlacement: { ...DEFAULT_PLACEMENT } };
+    existing[key] = next;
+    mate.globalInjectionConfig = existing;
     markDirty();
   }
 

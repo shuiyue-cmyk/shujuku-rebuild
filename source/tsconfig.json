@@ -17,10 +17,16 @@
     "resolveJsonModule": true,
     "ignoreDeprecations": "5.0",
     "paths": {
-      "@shared/*": ["./src/shared/*"],
-      "@data/*": ["./src/data/*"],
-      "@service/*": ["./src/service/*"],
-      "@presentation/*": ["./src/presentation/*"],
+      "@core": ["./src/core/index.ts"],
+      "@core/*": ["./src/core/*"],
+      "@infra": ["./src/infra/index.ts"],
+      "@infra/*": ["./src/infra/*"],
+      "@domain": ["./src/domain/index.ts"],
+      "@domain/*": ["./src/domain/*"],
+      "@app": ["./src/app/index.ts"],
+      "@app/*": ["./src/app/*"],
+      "@ui-bridge": ["./src/ui-bridge/index.ts"],
+      "@ui-bridge/*": ["./src/ui-bridge/*"],
       "@presentation-v2/*": ["./src/presentation-v2/*"]
     },
     "types": ["function", "iframe", "jquery", "sql-js", "vue-shim"],
@@ -36,7 +42,6 @@
     "node_modules",
     "dist",
     "scripts",
-    "backups",
-    "src/data/models/defaults.ts"
+    "backups"
   ]
 }

@@ -47,42 +47,22 @@ async function mountContentReplacePage() {
   document.head.innerHTML = '';
 
   const settings = createSettings();
-  const saveSettings = vi.fn(() => ({ saved: true, storageType: 'memory' }));
   const performOptimization = vi.fn(async () => ({
-    success: true,
-    optimizations: [{ original: '旧句子', optimized: '新句子', plan: '更顺' }],
-    optimizedContent: '新句子',
-    summary: '完成',
+    status: 'ok' as const,
+    originalContent: '旧句子',
+    candidates: ['新句子'],
+    selectedContent: '新句子',
   }));
 
-  vi.doMock('../../src/service/runtime/state-manager', () => ({
-    settings_ACU: settings,
-    currentChatFileIdentifier_ACU: 'chat-content-replace',
-  }));
-  vi.doMock('../../src/service/settings/settings-service', () => ({
-    saveSettings_ACU: saveSettings,
-  }));
-  vi.doMock('../../src/service/ai/ai-service', () => ({
-    getConnectionManagerProfiles_ACU: () => [],
-    fetchAvailableModels_ACU: vi.fn(async () => ({ success: true, models: [] })),
-  }));
-  vi.doMock('../../src/service/optimization/content-optimization', () => ({
-    performContentOptimization_ACU: performOptimization,
-  }));
-  vi.doMock('../../src/service/chat/chat-service', () => ({
-    getOriginalContent_ACU: vi.fn(() => '旧句子'),
-    replaceChatMessage_ACU: vi.fn(async () => true),
-  }));
-  vi.doMock('../../src/service/plot/plot-logic', () => ({
-    getLastOptimizedMessageIndex_ACU: vi.fn(() => 3),
-  }));
-  vi.doMock('../../src/presentation-v2/composables/useChatChangedListener', async () => {
-    const vue = await vi.importActual<typeof import('vue')>('vue');
-    return {
-      useChatChangedTick: () => vue.ref(0),
-      watchChatChanged_ACU: () => {},
-    };
+  const freshBridge = await import('../../src/ui-bridge');
+  const { createV3TestRuntime } = await import('./v3-harness');
+  const runtimeHandle = await createV3TestRuntime({
+    settings,
+    chatId: 'chat-content-replace',
+    uiBridge: freshBridge,
   });
+  vi.spyOn(runtimeHandle.runtime.services.optimization, 'optimizeContent').mockImplementation(performOptimization);
+  vi.spyOn(runtimeHandle.runtime.services.optimization, 'getCachedOriginal').mockReturnValue('旧句子');
 
   const vue = await import('vue');
   const pinia = await import('pinia');
@@ -97,7 +77,23 @@ async function mountContentReplacePage() {
   app.mount(root);
   await new Promise(r => setTimeout(r, 0));
 
-  return { app, settings, saveSettings, performOptimization };
+  const wrappedApp = Object.assign(app, {
+    unmount: (() => {
+      const orig = app.unmount.bind(app);
+      return () => {
+        orig();
+        void runtimeHandle.dispose();
+      };
+    })(),
+  });
+
+  return {
+    app: wrappedApp,
+    runtime: runtimeHandle.runtime,
+    settings: runtimeHandle.settings,
+    saveSettings: runtimeHandle.saveSettings,
+    performOptimization,
+  };
 }
 
 beforeEach(() => {
@@ -201,7 +197,7 @@ describe('ContentReplacePage', () => {
     const { useContentReplaceStore } = await import('../../src/presentation-v2/stores/content-replace-store');
     const store = useContentReplaceStore();
     let release!: () => void;
-    performOptimization.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ success: true, optimizations: [], optimizedContent: '', summary: '' } as any); }));
+    performOptimization.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ status: 'ok', originalContent: '', candidates: [], selectedContent: null }); }));
     store.enabled = true;
     store.setString('testInput', '这是一段足够长的测试正文内容。');
 
@@ -252,7 +248,11 @@ describe('ContentReplacePage', () => {
     await tick();
     btn('执行优化测试')!.click();
     await tick();
-    expect(performOptimization).toHaveBeenCalledWith('这是一段足够长的测试正文。', { currentLoop: 1, userMessage: '' });
+    expect(performOptimization).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: '__content_replace_test__',
+      content: '这是一段足够长的测试正文。',
+      bypassGate: true,
+    }));
     expect(document.querySelector('.ub-cr__output')?.textContent || '').toContain('优化完成：1 处建议');
     app.unmount();
   });

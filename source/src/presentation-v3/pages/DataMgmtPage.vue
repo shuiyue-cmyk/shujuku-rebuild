@@ -169,7 +169,7 @@ import {
 import { dataMgmtCopy as copy } from '../../presentation-v2/copy/data-mgmt-copy';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
-import type { MixedStorageCommitAction_ACU } from '../../shared/models/mixed-storage-commit-action';
+import type { MixedStorageCommitAction as MixedStorageCommitAction_ACU } from '../../ui-bridge';
 import DormantDataSection from '../parts/DormantDataSection.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';

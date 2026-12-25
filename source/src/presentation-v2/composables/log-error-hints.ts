@@ -1,11 +1,14 @@
 /**
  * log-error-hints — 把运行日志里的报错翻译成「大概是什么问题 + 可以怎么处理」。
  *
- * 规则按顺序匹配：越靠前越具体（明确短语、HTTP 状态码），越靠后越宽泛（按功能模块兜底），
- * 最后一条是通用兜底，保证每条 error 级日志都有一份处理建议。
  * 只做字符串匹配，不依赖 DOM 与 Vue，方便单测。
  */
-import type { LogEntry } from '../../shared/log-buffer';
+
+export interface LogErrorHintEntry {
+  level: string;
+  tag?: string;
+  message: string;
+}
 
 export interface LogErrorHint {
   /** 规则 ID，便于测试与后续针对性调整文案。 */
@@ -24,11 +27,10 @@ interface HintRule {
   steps: string[];
 }
 
-/**
- * 有可信状态码时只按状态码判定；没有时才用关键词兜底（跟上游 0d9cc1a5）。
- * 此前裸 `\b404\b` 一类正则会把楼层号、行号、条数当成状态码，正文关键词也会把真实状态码盖掉。
- */
-function httpRule(statusTest: (status: number) => boolean, fallback: RegExp): (haystack: string, status: number | null) => boolean {
+function httpRule(
+  statusTest: (status: number) => boolean,
+  fallback: RegExp,
+): (haystack: string, status: number | null) => boolean {
   return (haystack, status) => (status !== null ? statusTest(status) : fallback.test(haystack));
 }
 
@@ -81,7 +83,7 @@ const RULES: HintRule[] = [
     ],
   },
 
-  // ─── 宿主侧 API 配置（多为旧版本 / 其他脚本留下的历史报错） ───
+  // ─── 宿主侧 API 配置 ───
   {
     id: 'tavern-profile',
     test: /未选择酒馆连接预设|无法找到id为|没有配置api|没有选择预设|连接预设.*(不存在|无效|失败)|connection profile/,
@@ -146,8 +148,6 @@ const RULES: HintRule[] = [
   },
   {
     id: 'http-429',
-    // 裸 `quota` 只在**不**是「字段名带 quota、值为 false」形态时才命中：中转站错误体常把
-    // `quota_error:false` / `"quota_error": false` 原样回显，此前会把 HTTP 400 误报成限流/余额不足。
     test: httpRule(status => status === 429 || status === 402, /rate[ _-]?limit|too many requests|quota(?![\w-]*["']?\s*[:=]\s*false)|insufficient (balance|funds)|exceeded your current|resource[ _-]?exhausted|请求过于频繁|限流|额度不足|余额不足|欠费|配额/),
     summary: '请求过于频繁被限流，或账户额度 / 余额已用完（429）。',
     steps: [
@@ -183,7 +183,7 @@ const RULES: HintRule[] = [
     summary: '服务商认为请求内容有问题（400）：通常是模型名或某个参数不被支持。',
     steps: [
       '到「API」页确认模型名拼写正确，最好通过「拉取模型列表」选择。',
-      '如果调整过 temperature / top_p 等高级参数，先恢复默认再试（「严格 JSON」开关已移除，无需寻找）。',
+      '如果调整过 temperature / top_p 等高级参数，先恢复默认再试。',
       '换一个模型试试：部分模型不支持 system 角色或某些字段。',
     ],
   },
@@ -233,9 +233,7 @@ const RULES: HintRule[] = [
     ],
   },
 
-  // ─── V2 历史回放 / 恢复 ───
-  // 必须排在 sql-constraint 之前：这类错误正文里会原样带着「UNIQUE constraint failed」，
-  // 但根因不是这次 SQL，而是聊天历史只能宽容回放；「重试让模型重新生成」修不好它。
+  // ─── 历史回放 / 恢复 ───
   {
     id: 'v2-write-guard',
     test: /写入时基底与回放基底不一致|不可严格回放的历史/,
@@ -249,11 +247,9 @@ const RULES: HintRule[] = [
   {
     id: 'v2-compat-readonly',
     test: /兼容宽容回放读出|仅可经兼容|compat_tolerant_replay|v2 恢复收敛|固化为过渡根|兼容过渡根/,
-    summary: '聊天里的表格历史只能以兼容（宽容）模式读出：某条历史增量在严格回放时失败（常见是重复插入同一 row_id）。读取仍然正常，但写入、追平和模板提交会被拒绝。',
+    summary: '聊天里的表格历史只能以兼容（宽容）模式读出：某条历史增量在严格回放时失败。读取仍然正常，但写入、追平和模板提交会被拒绝。',
     steps: [
       '这不是本次 AI 输出的问题，重试生成不会修复历史，所以插件不会自动重试。',
-      // 与真实行为对齐——不存在「固化兼容回放为过渡根」按钮；无身份归并的历史
-      // 由加载路径在后台自动固化，含身份归并的当前版本无法自助修复。
       '没有手动固化按钮：不含 sheetKey 身份归并的历史会在重新加载聊天时由后台自动固化为过渡根，之后写入与追平恢复正常；重载聊天或稍候再重试即可。',
       '到「数据管理」→「备份与恢复」，点「历史恢复诊断」下的「诊断」查看收敛状态；自动固化不会改写任何原始 storage frame，如需人工核对，用诊断分节里的「导出已保存的原始 frame 备份」。',
       '若历史含 sheetKey 身份归并则不会自动固化，当前版本无法自助修复：请导出日志与原始 frame 备份反馈作者。',
@@ -390,7 +386,6 @@ const RULES: HintRule[] = [
   // ─── JSON / 解析 ───
   {
     id: 'json-import',
-    // 第二组限定「文件导入」语境：TemplateAssistant 这类 AI 草稿解析失败不算导入问题。
     test: haystack => /json|parse|解析|unexpected token|unexpected end/.test(haystack)
       && /导入|import|\[模板|模板文件|template (file|json)|预设|preset|主题|theme|合并配置/.test(haystack),
     summary: '导入的文件不是合法 JSON，或结构与本插件要求的不一致。',
@@ -407,7 +402,7 @@ const RULES: HintRule[] = [
     steps: [
       '这通常是模型偶发抖动，直接重试一次。',
       '频繁出现时换用指令遵循更好的模型（更大参数、或官方渠道）。',
-      '填表可到「填表规则」降低 temperature 或精简自定义提示词；「严格 JSON」开关已移除，无需寻找。',
+      '填表可到「填表规则」降低 temperature 或精简自定义提示词。',
     ],
   },
   {
@@ -480,7 +475,7 @@ const RULES: HintRule[] = [
     test: /must be (an? )?(array|object|non-empty|integer)|is required\.?|invalid (params|input|rowindex|preset name|context settings)|received invalid input|参数无效|参数不合法/,
     summary: '外部脚本调用本插件接口时传入的参数不合法。',
     steps: [
-      '这类调用通常来自角色卡脚本或其他扩展，本插件数据不受影响。',
+      '这类调用通常来自角色卡脚本或其他扩展，本插件数据未受影响。',
       '如果是你写的脚本，按提示修正参数类型（例如 rowIndex 必须是从 1 开始的整数）。',
       '否则联系脚本作者处理。',
     ],
@@ -589,21 +584,8 @@ const RULES: HintRule[] = [
   },
 ];
 
-/**
- * V8 栈帧行：`    at fn (file:line:col)` / `    at file:line:col` / `    at fn (native)`。
- * 位置段要求「先有路径样式的 `./\\` 再跟 `:行:列`」，且允许路径含空格/CJK（`at Foo (/x/my app/a.js:1:1)`）：
- * 收紧过头会让真栈帧漏剥、函数名继续误触发关键词规则；放宽过头则会把 `at 12:34:56` 这类正文行也吃掉。
- * 已知漏剥（都无插件函数名，不影响本规则要修的那类误报）：`at <anonymous>:1:1`、`at eval (eval:1:1)`、
- * 以及 Chromium 合并 eval 帧（形如 `at eval (eval at <anonymous> (url:1:1), <anonymous>:1:1)`，括号嵌套）。
- */
 const STACK_FRAME_LINE_RE = /^\s*at\s+(?:async\s+)?(?:.*?\s+\()?(?:[^()]*[./\\][^()]*:\d+:\d+|native)\)?\s*$/;
 
-/**
- * 去掉 Error 合并进来的栈帧行（`    at foo (url:1:2)`）。
- * 日志缓冲会把 Error 的 stack 并进 message（见 shared/log-buffer 的 Error 分支），而栈帧里的
- * **函数名**会误触发关键词规则：实证一次普通填表失败因栈内 `collectManualRefillSummaryVectorCleanup_ACU`
- * 命中 `/vector/`，被提示成「交火/Embedding 排查」。只按栈帧形态过滤，不改正文文本。
- */
 function stripStackFrameLines(message: string): string {
   return String(message ?? '')
     .split('\n')
@@ -611,10 +593,6 @@ function stripStackFrameLines(message: string): string {
     .join('\n');
 }
 
-/**
- * 从报错文本中取出 HTTP 状态码：只认紧跟在「HTTP / status / 状态码 / 失败 / 错误」之后的 4xx / 5xx
- * （跟上游 0d9cc1a5；`status` 后的分隔符可省，兼容 `failed with status 502`）。多处命中取最靠前的一个。
- */
 const HTTP_STATUS_PATTERNS_ACU: readonly RegExp[] = [
   /\bhttp(?:\s*状态码?)?\s*[:：=/]?\s*([1-5]\d\d)\b/g,
   /\bstatus(?:[ _]?code)?["'\s]*[:：=]?\s*([1-5]\d\d)\b/g,
@@ -637,11 +615,11 @@ export function extractLogHttpStatus(text: string): number | null {
 }
 
 /**
- * 为一条日志匹配处理建议。只对 error 级日志给建议；warn / debug 返回 null。
+ * 为一条日志匹配处理建议。只对 error 级日志给建议；warn / debug / info 返回 null。
  */
-export function resolveLogErrorHint(entry: Pick<LogEntry, 'level' | 'tag' | 'message'>): LogErrorHint | null {
+export function resolveLogErrorHint(entry: LogErrorHintEntry): LogErrorHint | null {
   if (entry.level !== 'error') return null;
-  const haystack = `${entry.tag} ${stripStackFrameLines(entry.message)}`.toLowerCase();
+  const haystack = `${entry.tag ?? ''} ${stripStackFrameLines(entry.message)}`.toLowerCase();
   const status = extractLogHttpStatus(haystack);
   for (const rule of RULES) {
     const matched = typeof rule.test === 'function' ? rule.test(haystack, status) : rule.test.test(haystack);

@@ -1,15 +1,15 @@
 /**
  * usePlotWorldbookConfig — 剧情推进世界书配置（D23.1）
  *
- * settings_ACU.plotSettings.plotWorldbookConfig 形如：
- *   { source: 'character'|'manual', manualSelection: string[], enabledEntries: {...} }
- *
- * 手动模式支持多本世界书，按 manualSelection 的数组顺序持久化。
+ * Backed by `src/` (`services.settings` + `services.host`).
+ * Zero legacy imports.
  */
 import { computed, ref } from 'vue';
-import { settings_ACU } from '../../service/runtime/state-manager';
-import { saveSettings_ACU } from '../../service/settings/settings-service';
-import { getCurrentCharacterWorldbookBinding_ACU } from '../../service/worldbook/worldbook-service';
+import {
+  getUiBridge,
+  readSectionFromSettings,
+  writeSectionToSettings,
+} from '../../ui-bridge/runtime-context';
 
 export type PlotWorldbookSource = 'character' | 'manual';
 
@@ -19,19 +19,10 @@ interface PlotWorldbookConfigShape {
   enabledEntries?: Record<string, unknown>;
 }
 
-function ensureConfig(): PlotWorldbookConfigShape {
-  if (!settings_ACU.plotSettings || typeof settings_ACU.plotSettings !== 'object') {
-    settings_ACU.plotSettings = {} as Record<string, unknown>;
-  }
-  const plot = settings_ACU.plotSettings as Record<string, any>;
-  if (!plot.plotWorldbookConfig || typeof plot.plotWorldbookConfig !== 'object') {
-    plot.plotWorldbookConfig = { source: 'character', manualSelection: [], enabledEntries: {} };
-  }
-  const cfg = plot.plotWorldbookConfig as PlotWorldbookConfigShape;
-  if (cfg.source !== 'manual') cfg.source = 'character';
-  if (!Array.isArray(cfg.manualSelection)) cfg.manualSelection = [];
-  if (!cfg.enabledEntries || typeof cfg.enabledEntries !== 'object') cfg.enabledEntries = {};
-  return cfg;
+const PLOT_SETTINGS_SECTION_KEY = 'plotSettings';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function normalizeSelection(names: unknown): string[] {
@@ -44,34 +35,62 @@ function normalizeSelection(names: unknown): string[] {
   return result;
 }
 
+function readPlotWorldbookConfig(): PlotWorldbookConfigShape {
+  const plot = readSectionFromSettings<unknown>(PLOT_SETTINGS_SECTION_KEY, null);
+  const rawCfg = isPlainRecord(plot) && isPlainRecord(plot.plotWorldbookConfig)
+    ? plot.plotWorldbookConfig
+    : null;
+  const source: PlotWorldbookSource = rawCfg?.source === 'manual' ? 'manual' : 'character';
+  const manualSelection = normalizeSelection(rawCfg?.manualSelection);
+  const enabledEntries = isPlainRecord(rawCfg?.enabledEntries) ? { ...rawCfg.enabledEntries } : {};
+  return { source, manualSelection, enabledEntries };
+}
+
+function persistPlotWorldbookConfig(
+  updater: (current: PlotWorldbookConfigShape) => PlotWorldbookConfigShape,
+): void {
+  void writeSectionToSettings<Record<string, unknown>>(
+    PLOT_SETTINGS_SECTION_KEY,
+    (currentPlot) => {
+      const plot = isPlainRecord(currentPlot) ? { ...currentPlot } : {};
+      const rawCfg = isPlainRecord(plot.plotWorldbookConfig) ? plot.plotWorldbookConfig : {};
+      const current: PlotWorldbookConfigShape = {
+        source: rawCfg.source === 'manual' ? 'manual' : 'character',
+        manualSelection: normalizeSelection(rawCfg.manualSelection),
+        enabledEntries: isPlainRecord(rawCfg.enabledEntries) ? { ...rawCfg.enabledEntries } : {},
+      };
+      plot.plotWorldbookConfig = updater(current);
+      return plot;
+    },
+    {},
+  );
+}
+
 export function usePlotWorldbookConfig() {
-  // 用 ref 复制响应式快照（settings_ACU 不是 Vue reactive）
   const source = ref<PlotWorldbookSource>('character');
   const manualSelection = ref<string[]>([]);
   const manualBook = computed<string>(() => manualSelection.value[0] || '');
 
   function refreshFromSettings(): void {
-    const cfg = ensureConfig();
-    cfg.manualSelection = normalizeSelection(cfg.manualSelection);
+    const cfg = readPlotWorldbookConfig();
     source.value = cfg.source;
     manualSelection.value = [...cfg.manualSelection];
   }
 
   function setSource(next: PlotWorldbookSource): void {
-    const cfg = ensureConfig();
-    cfg.source = next;
     source.value = next;
-    saveSettings_ACU();
+    persistPlotWorldbookConfig(current => ({ ...current, source: next }));
   }
 
   function setManualSelection(names: string[]): void {
-    const cfg = ensureConfig();
     const next = normalizeSelection(names);
-    cfg.source = 'manual';
-    cfg.manualSelection = next;
     source.value = 'manual';
     manualSelection.value = [...next];
-    saveSettings_ACU();
+    persistPlotWorldbookConfig(current => ({
+      ...current,
+      source: 'manual',
+      manualSelection: next,
+    }));
   }
 
   function toggleManualBook(name: string, checked: boolean): void {
@@ -85,12 +104,26 @@ export function usePlotWorldbookConfig() {
   }
 
   async function resolveBookNames(): Promise<string[]> {
-    const cfg = ensureConfig();
+    const cfg = readPlotWorldbookConfig();
     if (cfg.source === 'manual') {
       return normalizeSelection(cfg.manualSelection);
     }
-    const binding = await getCurrentCharacterWorldbookBinding_ACU();
-    return binding.orderedNames;
+    const bridge = getUiBridge();
+    if (!bridge) return [];
+    const host = bridge.runtime.services.host;
+    if (!host.isWorldbookAvailable()) return [];
+    try {
+      const binding = await host.getCharacterWorldbookBinding();
+      const ordered: string[] = [];
+      if (binding.primary) ordered.push(binding.primary);
+      for (const extra of binding.additional) {
+        const trimmed = extra.trim();
+        if (trimmed && !ordered.includes(trimmed)) ordered.push(trimmed);
+      }
+      return ordered;
+    } catch {
+      return [];
+    }
   }
 
   return {

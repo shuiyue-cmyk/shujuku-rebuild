@@ -396,13 +396,13 @@ import { useContinuationMaterials } from '../../presentation-v2/composables/useC
 import { CONTINUATION_MATERIAL_MODULE_LABELS_ACU } from '../../presentation-v2/continuation/material-module-labels';
 import { buildContinuationPendingFixCards_ACU } from '../../presentation-v2/continuation/pending-fix-cards';
 import { buildMaterialCompletionCards_ACU } from '../../presentation-v2/material-completion-status';
-import type { AgentWritableModule_ACU } from '../../service/continuation/agent/agent-model';
 import type {
-  ContinuationStage_ACU,
-  ContinuationTask_ACU,
-  StageOutline_ACU,
-  StageRevision_ACU,
-} from '../../service/continuation/model';
+  AgentWritableModule as AgentWritableModule_ACU,
+  ContinuationStage as ContinuationStage_ACU,
+  ContinuationTask as ContinuationTask_ACU,
+  StageOutline as StageOutline_ACU,
+  StageRevision as StageRevision_ACU,
+} from '../../ui-bridge';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCheck from '../ui/UbCheck.vue';

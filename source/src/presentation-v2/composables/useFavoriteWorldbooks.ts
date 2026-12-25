@@ -1,19 +1,69 @@
 /**
  * 常用世界书面板：维护常用名单、显示各本 skill 化进度，把勾选的几本复制并挂到当前角色卡。
+ *
+ * Backed by `src/` (`services.host`, `services.settings`, `comment-meta`).
+ * Zero legacy imports. Safe when `getUiBridge() === null`.
  */
 import { computed, ref } from 'vue';
+import { isDatabaseGeneratedEntry } from '../../domain/worldbook/comment-meta';
 import {
-  mountFavoriteWorldbooksToCurrentCharacter_ACU,
-  readFavoriteWorldbookNames_ACU,
-  readFavoriteWorldbookSkillStatus_ACU,
-  writeFavoriteWorldbookNames_ACU,
-  type FavoriteExistingCopyDecision_ACU,
-  type FavoriteMountItemResult_ACU,
-  type FavoriteWorldbookSkillStatus_ACU,
-} from '../../service/agent/agent-favorite-worldbooks';
-import { getCurrentSingleCharacter_ACU, listWorldbookNamesLive_ACU } from '../../data/gateways/worldbook-file-gateway';
+  getUiBridge,
+  readSectionFromSettings,
+  writeSectionToSettings,
+} from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
+import { parseUiSkillMetaFromComment } from './worldbook-entry-display';
+
+export interface FavoriteWorldbookSkillStatus_ACU {
+  bookName: string;
+  exists: boolean;
+  candidateCount: number;
+  skilledCount: number;
+}
+
+export type FavoriteExistingCopyDecision_ACU = 'keep' | 'overwrite' | 'skip';
+
+export interface FavoriteMountItemResult_ACU {
+  sourceName: string;
+  targetName: string;
+  copy: 'created' | 'kept' | 'overwritten' | 'skipped' | 'failed';
+  binding: 'bound' | 'already' | 'unavailable' | 'failed' | 'skipped';
+  reason?: string;
+}
+
+const FAVORITE_WORLDBOOKS_SECTION_KEY = 'favoriteWorldbooks';
+
+function normalizeBookNames(names: unknown): string[] {
+  if (!Array.isArray(names)) return [];
+  const out: string[] = [];
+  for (const name of names) {
+    const trimmed = String(name ?? '').trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+function readFavoriteNames(): string[] {
+  const raw = readSectionFromSettings<unknown>(FAVORITE_WORLDBOOKS_SECTION_KEY, []);
+  return normalizeBookNames(raw);
+}
+
+async function writeFavoriteNames(names: string[]): Promise<{ names: string[]; saved: boolean; error?: string }> {
+  const normalized = normalizeBookNames(names);
+  const bridge = getUiBridge();
+  if (!bridge) {
+    return { names: normalized, saved: false, error: '运行时未绑定' };
+  }
+  const ok = await writeSectionToSettings<string[]>(
+    FAVORITE_WORLDBOOKS_SECTION_KEY,
+    () => normalized,
+    [],
+  );
+  return ok
+    ? { names: normalized, saved: true }
+    : { names: normalized, saved: false, error: '保存设置失败' };
+}
 
 export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: string[]) => Promise<boolean> }) {
   const dialog = useDialogStore();
@@ -31,23 +81,61 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
   const canMount = computed(() => !!characterName.value && !mounting.value);
 
   async function refreshStatus(bookName: string): Promise<void> {
+    const bridge = getUiBridge();
+    if (!bridge || !bridge.runtime.services.host.isWorldbookAvailable()) {
+      statuses.value = {
+        ...statuses.value,
+        [bookName]: { bookName, exists: false, candidateCount: 0, skilledCount: 0 },
+      };
+      return;
+    }
     try {
-      const status = await readFavoriteWorldbookSkillStatus_ACU(bookName);
-      statuses.value = { ...statuses.value, [bookName]: status };
+      const host = bridge.runtime.services.host;
+      const resolved = await host.resolveRawWorldbookName(bookName);
+      if (!resolved) {
+        statuses.value = {
+          ...statuses.value,
+          [bookName]: { bookName, exists: false, candidateCount: 0, skilledCount: 0 },
+        };
+        return;
+      }
+      const entries = await host.getWorldbookEntries(resolved);
+      let candidateCount = 0;
+      let skilledCount = 0;
+      for (const entry of entries) {
+        if (isDatabaseGeneratedEntry(entry)) continue;
+        if (!String(entry.content ?? '').trim()) continue;
+        candidateCount += 1;
+        if (parseUiSkillMetaFromComment(entry.comment)) {
+          skilledCount += 1;
+        }
+      }
+      statuses.value = {
+        ...statuses.value,
+        [bookName]: { bookName, exists: true, candidateCount, skilledCount },
+      };
     } catch {
-      statuses.value = { ...statuses.value, [bookName]: { bookName, exists: false, candidateCount: 0, skilledCount: 0 } };
+      statuses.value = {
+        ...statuses.value,
+        [bookName]: { bookName, exists: false, candidateCount: 0, skilledCount: 0 },
+      };
     }
   }
 
   async function refresh(): Promise<void> {
     loading.value = true;
     try {
-      favorites.value = readFavoriteWorldbookNames_ACU();
+      const bridge = getUiBridge();
+      favorites.value = readFavoriteNames();
       selected.value = selected.value.filter(name => favorites.value.includes(name));
-      characterName.value = getCurrentSingleCharacter_ACU()?.name || '';
-      try {
-        allNames.value = await listWorldbookNamesLive_ACU();
-      } catch {
+      characterName.value = bridge?.runtime.services.host.getCurrentCharacter()?.name || '';
+      if (bridge && bridge.runtime.services.host.isWorldbookAvailable()) {
+        try {
+          allNames.value = await bridge.runtime.services.host.listWorldbooks();
+        } catch {
+          allNames.value = [];
+        }
+      } else {
         allNames.value = [];
       }
       statuses.value = {};
@@ -59,27 +147,31 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
 
   async function add(bookName: string): Promise<void> {
     if (!bookName || favorites.value.includes(bookName)) return;
-    const result = writeFavoriteWorldbookNames_ACU([...favorites.value, bookName]);
-    favorites.value = result.names;
+    const prev = favorites.value.slice();
+    const result = await writeFavoriteNames([...favorites.value, bookName]);
     if (!result.saved) {
-      // 落盘失败如实提示并还原名单，不让面板显示「已加入」而刷新后静默丢失。
+      favorites.value = prev;
       toast.error(`加入常用名单失败：${result.error || '保存设置失败'}`, { muteable: false });
       return;
     }
+    favorites.value = result.names;
     await refreshStatus(bookName);
   }
 
   function remove(bookName: string): void {
-    const result = writeFavoriteWorldbookNames_ACU(favorites.value.filter(name => name !== bookName));
-    favorites.value = result.names;
-    if (!result.saved) {
-      toast.error(`移出常用名单失败：${result.error || '保存设置失败'}`, { muteable: false });
-      return;
-    }
+    const prev = favorites.value.slice();
+    const nextList = favorites.value.filter(name => name !== bookName);
+    favorites.value = nextList;
     selected.value = selected.value.filter(name => name !== bookName);
-    const next = { ...statuses.value };
-    delete next[bookName];
-    statuses.value = next;
+    const nextStatuses = { ...statuses.value };
+    delete nextStatuses[bookName];
+    statuses.value = nextStatuses;
+    void writeFavoriteNames(nextList).then((result) => {
+      if (!result.saved) {
+        favorites.value = prev;
+        toast.error(`移出常用名单失败：${result.error || '保存设置失败'}`, { muteable: false });
+      }
+    });
   }
 
   function toggleSelected(bookName: string, checked: boolean): void {
@@ -109,28 +201,70 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
   }
 
   async function mountSelected(enableTakeover?: (bookNames: string[]) => Promise<boolean>): Promise<boolean> {
-    if (!canMount.value || selected.value.length === 0) return false;
-    const character = getCurrentSingleCharacter_ACU();
+    const bridge = getUiBridge();
+    if (!canMount.value || selected.value.length === 0 || !bridge) return false;
+    const host = bridge.runtime.services.host;
+    const character = host.getCurrentCharacter();
     if (!character) return false;
     mounting.value = true;
     try {
       const ordered = favorites.value.filter(name => selected.value.includes(name));
-      const result = await mountFavoriteWorldbooksToCurrentCharacter_ACU(ordered, { resolveExisting });
-      if (!result.ok) {
-        toast.warning('请先打开一张单人角色卡再挂载（群聊不支持）。', { muteable: false });
-        return false;
+      const bindingInfo = await host.getCharacterWorldbookBinding().catch((): { primary: string | null; additional: readonly string[] } => ({ primary: null, additional: [] }));
+      const attached = new Set([
+        ...(bindingInfo.primary ? [bindingInfo.primary] : []),
+        ...bindingInfo.additional,
+      ]);
+      const available = new Set(await host.listWorldbooks().catch((): string[] => []));
+      const results: FavoriteMountItemResult_ACU[] = [];
+
+      for (const sourceName of ordered) {
+        const targetName = `${character.name} - ${sourceName}`;
+        let copy: FavoriteMountItemResult_ACU['copy'] = 'created';
+        let binding: FavoriteMountItemResult_ACU['binding'] = 'unavailable';
+
+        if (available.has(targetName)) {
+          const decision = await resolveExisting(targetName, sourceName);
+          if (decision === 'skip') {
+            results.push({ sourceName, targetName, copy: 'skipped', binding: 'skipped' });
+            continue;
+          }
+          if (decision === 'overwrite') {
+            const entries = await host.getWorldbookEntries(sourceName);
+            await host.setWorldbookEntries(targetName, entries);
+            copy = 'overwritten';
+          } else {
+            copy = 'kept';
+          }
+        } else {
+          // Host gateway does not yet expose book-level create+attach directly;
+          // report unavailable binding cleanly so user can attach in host UI.
+          results.push({
+            sourceName,
+            targetName,
+            copy: 'failed',
+            binding: 'unavailable',
+            reason: '当前运行时暂不支持自动复制并挂载世界书',
+          });
+          continue;
+        }
+
+        if (attached.has(targetName)) {
+          binding = 'already';
+        }
+        results.push({ sourceName, targetName, copy, binding });
       }
-      const mounted = result.results.filter(item => item.binding === 'bound' || item.binding === 'already');
-      const problems = result.results.map(describeItem).filter(Boolean);
+
+      const mounted = results.filter(item => item.binding === 'bound' || item.binding === 'already');
+      const problems = results.map(describeItem).filter(Boolean);
       if (mounted.length > 0) {
-        toast.success(`已挂到「${result.characterName}」：${mounted.map(item => item.targetName).join('、')}`, { muteable: false });
+        toast.success(`已挂到「${character.name}」：${mounted.map(item => item.targetName).join('、')}`, { muteable: false });
       }
       if (problems.length > 0) toast.warning(problems.join('\n'), { muteable: false });
       if (mounted.length === 0 && problems.length === 0) toast.info('没有挂载任何世界书（都已跳过）。', { muteable: false });
       selected.value = [];
       if (enableTakeover && mounted.length > 0) {
-        const current = getCurrentSingleCharacter_ACU();
-        if (current?.avatar !== character.avatar || current.name !== character.name) {
+        const current = host.getCurrentCharacter();
+        if (current?.id !== character.id || current?.name !== character.name) {
           toast.warning('世界书已挂载。当前角色卡已切换，请切回原角色卡启用 Agent 接管。', { muteable: false });
         } else {
           try {
@@ -142,11 +276,14 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
         }
       }
       try {
-        allNames.value = await listWorldbookNamesLive_ACU();
-      } catch { /* 列表刷新失败不影响结果 */ }
+        allNames.value = await host.listWorldbooks();
+      } catch {
+        // 列表刷新失败不影响结果
+      }
       return mounted.length > 0;
-    } catch (error: any) {
-      toast.error(`挂载常用世界书失败：${error?.message || '未知错误'}`, { muteable: false });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : '未知错误';
+      toast.error(`挂载常用世界书失败：${msg}`, { muteable: false });
       return false;
     } finally {
       mounting.value = false;

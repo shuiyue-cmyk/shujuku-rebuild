@@ -122,7 +122,7 @@ import type {
 import { plotCopy } from '../../presentation-v2/copy/plot-copy';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
-import type { PromptSegment_ACU } from '../../shared/models/agent-worldbook-model';
+import type { PromptSegment as PromptSegment_ACU } from '../../ui-bridge';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
 import UbInput from '../ui/UbInput.vue';

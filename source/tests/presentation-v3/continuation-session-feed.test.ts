@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { type App, createApp, defineComponent, h, nextTick, ref, type Ref } from 'vue';
 import ContinuationSessionFeed from '../../src/presentation-v3/parts/ContinuationSessionFeed.vue';
-import type { AgentSessionEntry_ACU } from '../../src/service/continuation/agent/agent-session-log';
+import type { AgentSessionEntry as AgentSessionEntry_ACU } from '../../src/ui-bridge';
 
 interface Mounted {
   app: App<Element>;

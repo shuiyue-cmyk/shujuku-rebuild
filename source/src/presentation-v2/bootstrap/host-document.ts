@@ -12,7 +12,7 @@
  * 3. 否则（顶层窗口或跨域不可访问）→ 当前 window/document
  * 4. 全程 try/catch；跨域抛错时降级到当前文档并打印可检索 warning
  */
-import { logWarn_ACU } from '../../shared/utils';
+import { getUiLogger } from '../../ui-bridge';
 
 const PARENT_PROBE_MARKER = '[ACU-V2] host-document parent probe';
 
@@ -41,7 +41,7 @@ function probeOutermostAccessibleHost(): ResolvedHost | null {
       if (!parent || parent === current) break;
       current = parent as Window;
     } catch (err) {
-      logWarn_ACU(`${PARENT_PROBE_MARKER}: parent inaccessible (likely cross-origin), falling back. ${(err as Error)?.message ?? err}`);
+      getUiLogger().warn(`${PARENT_PROBE_MARKER}: parent inaccessible (likely cross-origin), falling back. ${(err as Error)?.message ?? err}`);
       break;
     }
   }

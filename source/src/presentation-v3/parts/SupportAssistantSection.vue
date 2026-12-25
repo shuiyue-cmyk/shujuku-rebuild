@@ -304,7 +304,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
-import { SUPPORT_CUSTOM_API_FORMAT_OPTIONS_ACU } from '../../service/support-assistant/support-settings';
+import { SUPPORT_CUSTOM_API_FORMAT_OPTIONS as SUPPORT_CUSTOM_API_FORMAT_OPTIONS_ACU } from '../../ui-bridge';
 import { useApiPresetSelectOptions } from '../../presentation-v2/composables/useApiPresetSelectOptions';
 import { useRouterStore } from '../../presentation-v2/stores/router-store';
 import { useSupportAssistantStore } from '../../presentation-v2/stores/support-assistant-store';

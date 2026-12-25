@@ -133,29 +133,28 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { listWorldbookNamesLive_ACU, loadWorldbookFile_ACU, replaceWorldbookContentsIfUnchanged_ACU } from '../../data/gateways/worldbook-file-gateway';
 import {
-  listChronicleCompressionItems_ACU,
-  replaceChronicleContentsIfUnchanged_ACU,
-} from '../../presentation/bootstrap/api-groups/table-crud-api';
+  listWorldbookNamesLive as listWorldbookNamesLive_ACU,
+  loadWorldbookFile as loadWorldbookFile_ACU,
+  replaceWorldbookContentsIfUnchanged as replaceWorldbookContentsIfUnchanged_ACU,
+  listChronicleCompressionItems as listChronicleCompressionItems_ACU,
+  replaceChronicleContentsIfUnchanged as replaceChronicleContentsIfUnchanged_ACU,
+  getWorldbookCompressionBlock as getWorldbookCompressionBlock_ACU,
+  previewTokenSavingsBatch as previewTokenSavingsBatch_ACU,
+  resolveTokenSavingsPresets as resolveTokenSavingsPresets_ACU,
+  readTokenSavingsSettingsLive as readTokenSavingsSettings_ACU,
+  isDatabaseGeneratedLorebookEntry as isDatabaseGeneratedLorebookEntry_ACU,
+  parseExternalCustomTableExportMarker as parseExternalCustomTableExportMarker_ACU,
+  type TokenSavingsCandidate as TokenSavingsCandidate_ACU,
+  type TokenSavingsItem as TokenSavingsItem_ACU,
+  type TokenSavingsPreview as TokenSavingsPreview_ACU,
+  type TokenSavingsSettings as TokenSavingsSettings_ACU,
+} from '../../ui-bridge';
 import { captureChatActionScope_ACU, isChatActionScopeCurrent_ACU } from '../../presentation-v2/composables/chat-action-scope';
 import { useApiPresetSelectOptions } from '../../presentation-v2/composables/useApiPresetSelectOptions';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
-import {
-  getWorldbookCompressionBlock_ACU,
-  previewTokenSavingsBatch_ACU,
-  resolveTokenSavingsPresets_ACU,
-  type TokenSavingsCandidate_ACU,
-  type TokenSavingsItem_ACU,
-  type TokenSavingsPreview_ACU,
-} from '../../service/optimization/token-savings';
-import { readTokenSavingsSettings_ACU, type TokenSavingsSettings_ACU } from '../../service/optimization/token-savings-settings';
-import {
-  isDatabaseGeneratedLorebookEntry_ACU,
-  parseExternalCustomTableExportMarker_ACU,
-} from '../../service/worldbook/worldbook-placeholder-classification';
 import { updateTokenSavingsSettings_UB } from '../composables/token-savings-settings';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';

@@ -191,13 +191,15 @@ import { useAgentWorldbookEntries } from '../../presentation-v2/composables/useA
 import { useApiPresetSelectOptions } from '../../presentation-v2/composables/useApiPresetSelectOptions';
 import { useApiPresetStaleness } from '../../presentation-v2/composables/useApiPresetStaleness';
 import { useFavoriteWorldbooks } from '../../presentation-v2/composables/useFavoriteWorldbooks';
-import type { FavoriteWorldbookSkillStatus_ACU } from '../../service/agent/agent-favorite-worldbooks';
+import type {
+  AgentWorldbookControlMode as AgentWorldbookControlMode_ACU,
+  FavoriteWorldbookSkillStatus as FavoriteWorldbookSkillStatus_ACU,
+} from '../../ui-bridge';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import { usePlotWorldbookAgentControl } from '../../presentation-v2/composables/usePlotWorldbookAgentControl';
 import { useWorldbookSelector } from '../../presentation-v2/composables/useWorldbookSelector';
 import { plotCopy } from '../../presentation-v2/copy/plot-copy';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
-import type { AgentWorldbookControlMode_ACU } from '../../shared/models/agent-worldbook-model';
 import AgentAdvancedSheet from '../parts/AgentAdvancedSheet.vue';
 import WorldbookEntries from '../parts/WorldbookEntries.vue';
 import WorldbookSourcePicker from '../parts/WorldbookSourcePicker.vue';

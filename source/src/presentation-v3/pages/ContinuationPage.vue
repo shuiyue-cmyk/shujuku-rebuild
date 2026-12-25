@@ -313,10 +313,14 @@ import {
 } from '../../presentation-v2/composables/useContinuationRuntime';
 import { useContinuationSession } from '../../presentation-v2/composables/useContinuationSession';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
-import type { AgentWritableModule_ACU } from '../../service/continuation/agent/agent-model';
-import type { ContinuationPromptSegment_ACU, ContinuationSettings_ACU, StageOutline_ACU } from '../../service/continuation/model';
-import type { ContinuationPromptKind_ACU } from '../../service/continuation/prompt-template';
-import { currentChatFileIdentifier_ACU } from '../../service/runtime/state-manager';
+import {
+  getCurrentChatId,
+  type AgentWritableModule as AgentWritableModule_ACU,
+  type ContinuationPromptKind as ContinuationPromptKind_ACU,
+  type ContinuationPromptSegment as ContinuationPromptSegment_ACU,
+  type ContinuationSettings as ContinuationSettings_ACU,
+  type StageOutline as StageOutline_ACU,
+} from '../../ui-bridge';
 import ContinuationChat from '../parts/ContinuationChat.vue';
 import ContinuationMaterials from '../parts/ContinuationMaterials.vue';
 import UbButton from '../ui/UbButton.vue';
@@ -411,7 +415,7 @@ const { apiStore, followActiveApiLabel, apiPresetSelectOptions: continuationApiP
 const maxConsecutivePressureTurnsMax = CONTINUATION_MAX_CONSECUTIVE_PRESSURE_TURNS_MAX_UI_ACU;
 
 const settingsDraft = ref<ContinuationSettings_ACU | null>(null);
-const draftChatIdentity = ref(String(currentChatFileIdentifier_ACU || ''));
+const draftChatIdentity = ref(String(getCurrentChatId() || ''));
 const outlineDraft = ref('');
 const messageDraft = ref('');
 const messageSending = ref(false);
@@ -624,7 +628,7 @@ async function confirmFirstSendRpmWarning(): Promise<boolean> {
 }
 
 function currentDraftChatIdentity(): string {
-  return String(currentChatFileIdentifier_ACU || '');
+  return String(getCurrentChatId() || '');
 }
 
 function ensureCurrentDraftChat(): boolean {

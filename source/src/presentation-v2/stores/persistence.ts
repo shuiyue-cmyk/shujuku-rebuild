@@ -7,8 +7,11 @@
  *
  * 当前子节：theme、appearance、router（activePageId）、uiMode、devOptions。
  */
-import { ACU_V2_STORAGE_KEY } from '../../shared/v2-ui-state';
-import { logWarn_ACU } from '../../shared/utils';
+import { ACU_V2_STORAGE_KEY, getUiLogger } from '../../ui-bridge';
+
+function logWarn(message: string, ...args: unknown[]): void {
+  getUiLogger().warn(message, ...args);
+}
 
 type UiState = Record<string, unknown>;
 
@@ -21,7 +24,7 @@ function getStorage(): Storage | null {
     return window.localStorage ?? null;
   } catch (err) {
     if (!warned) {
-      logWarn_ACU('[ACU-V2] localStorage unavailable; falling back to memory.', err);
+      logWarn('[ACU-V2] localStorage unavailable; falling back to memory.', err);
       warned = true;
     }
     return null;
@@ -51,7 +54,7 @@ function writeAll(next: UiState): void {
     storage.setItem(ACU_V2_STORAGE_KEY, JSON.stringify(next));
   } catch (err) {
     if (!warned) {
-      logWarn_ACU('[ACU-V2] localStorage write failed; falling back to memory.', err);
+      logWarn('[ACU-V2] localStorage write failed; falling back to memory.', err);
       warned = true;
     }
     memoryFallback = { ...next };

@@ -1,18 +1,10 @@
 /**
- * useSqlConsole — SQL 控制台业务流编排
- *
- * v2 页面只依赖本 composable；SQLite provider / storage mode 调用集中在这里，
- * 避免页面直接接触 service 单例。
+ * useSqlConsole — SQL console backed strictly by vnext `ITableDomain`.
  */
 import { computed, ref, shallowRef } from 'vue';
-import type { SqlQueryResult } from '../../shared/table-storage-provider';
-import { logDebug_ACU, logError_ACU } from '../../shared/utils';
-import { ensureStorageProviderReady_ACU } from '../../service/table/table-storage-strategy';
-import { isSqliteMode } from '../../service/table/storage-mode';
-import { currentChatFileIdentifier_ACU, currentJsonTableData_ACU, getCurrentIsolationKey_ACU } from '../../service/runtime/state-manager';
-import { runSqliteRuntimeMutationCommit_ACU } from '../../service/table/table-update-commit';
-import { isReadOnlySqlStatement_ACU } from '../../service/runtime/template-vars/read-only-sql-validation';
-import { resolveCurrentRuntimeReadSql_ACU } from '../../service/runtime/read-query-resolver';
+import type { SqlCellValue } from '../../core/contracts';
+import { isReadOnlySqlStatement } from '../../core/sql-normalizer';
+import { getUiBridge, getUiLogger } from '../../ui-bridge/runtime-context';
 import { useToastStore } from '../stores/toast-store';
 
 export type SqlConsoleMessageKind = 'info' | 'success' | 'warning' | 'error';
@@ -35,7 +27,7 @@ export interface SqlHistoryItem {
 export interface SqlResultState {
   kind: SqlResultKind;
   columns: string[];
-  values: SqlQueryResult['values'];
+  values: SqlCellValue[][];
   rowCount: number;
   changes: number;
   elapsedMs: string;
@@ -49,13 +41,14 @@ const sqlHistory = ref<SqlHistoryItem[]>([]);
 type SqlConsoleContext = { chatIdentity: string; isolationKey: string; key: string };
 
 function currentSqlConsoleContext(): SqlConsoleContext {
-  const chatIdentity = String(currentChatFileIdentifier_ACU || '');
-  const isolationKey = String(getCurrentIsolationKey_ACU() || '');
+  const bridge = getUiBridge();
+  const chatIdentity = String(bridge?.runtime.services.host.getChatId() ?? '');
+  const isolationKey = String(bridge?.runtime.services.settings.getActiveIsolationCode() ?? '');
   return { chatIdentity, isolationKey, key: `${chatIdentity}::${isolationKey}` };
 }
 
 export function isSqlConsoleQuery(sql: string): boolean {
-  return isReadOnlySqlStatement_ACU(sql);
+  return isReadOnlySqlStatement(sql);
 }
 
 function emptyResult(): SqlResultState {
@@ -83,6 +76,7 @@ export function __resetSqlConsoleHistoryForTests(): void {
 
 export function useSqlConsole() {
   const toast = useToastStore();
+  const logger = getUiLogger();
   const sqlText = ref('');
   const busyAction = ref('');
   const isSqliteAvailable = ref(false);
@@ -90,7 +84,9 @@ export function useSqlConsole() {
 
   const history = computed(() => {
     const context = currentSqlConsoleContext();
-    return sqlHistory.value.filter(item => item.chatIdentity === context.chatIdentity && item.isolationKey === context.isolationKey);
+    return sqlHistory.value.filter(
+      item => item.chatIdentity === context.chatIdentity && item.isolationKey === context.isolationKey,
+    );
   });
   const hasSqlText = computed(() => sqlText.value.trim().length > 0);
   const statusLabel = computed(() => {
@@ -106,10 +102,6 @@ export function useSqlConsole() {
     return isSqliteAvailable.value ? 'info' : 'warning';
   });
 
-  /**
-   * 换聊天后清空上一次查询结果：结果行属于切换前的聊天，
-   * 继续显示会让人照着旧行对新聊天下 SQL（写路径按当前隔离键落库）。
-   */
   function clearResult(): void {
     result.value = emptyResult();
   }
@@ -119,7 +111,8 @@ export function useSqlConsole() {
   }
 
   function refresh(): void {
-    isSqliteAvailable.value = isSqliteMode();
+    const bridge = getUiBridge();
+    isSqliteAvailable.value = Boolean(bridge && bridge.runtime.services.table.isSqlReadReady());
   }
 
   function setSql(sql: string): void {
@@ -131,12 +124,12 @@ export function useSqlConsole() {
   }
 
   function showTables(): void {
-    setSql("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_acu_%' ORDER BY name;");
+    setSql("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_acu_%' AND name NOT LIKE '_udb_%' ORDER BY name;");
     void executeCurrent();
   }
 
   function showSchema(): void {
-    setSql("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_acu_%' ORDER BY name;");
+    setSql("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_acu_%' AND name NOT LIKE '_udb_%' ORDER BY name;");
     void executeCurrent();
   }
 
@@ -151,7 +144,6 @@ export function useSqlConsole() {
   }
 
   async function executeCurrent(): Promise<void> {
-    // 快捷键（Ctrl+Enter 连按/按住）绕过按钮忙碌态；执行中再触发会排进第二次写入。
     if (busyAction.value) return;
     const sql = sqlText.value.trim();
     if (!sql) {
@@ -159,8 +151,9 @@ export function useSqlConsole() {
       return;
     }
 
+    const bridge = getUiBridge();
     refresh();
-    if (!isSqliteAvailable.value) {
+    if (!bridge || !isSqliteAvailable.value) {
       result.value = { ...emptyResult(), kind: 'error', error: 'SQL 控制台仅在 SQLite 模式下可用。' };
       toast.error('SQL 控制台仅在 SQLite 模式下可用。');
       return;
@@ -171,59 +164,40 @@ export function useSqlConsole() {
     const startTime = performance.now();
 
     try {
-      const provider = await ensureStorageProviderReady_ACU();
-      if (currentSqlConsoleContext().key !== executionContext.key) {
-        result.value = { ...emptyResult(), kind: 'error', error: '聊天已切换，旧 SQL 已拒绝执行。' };
-        toast.error('聊天已切换，旧 SQL 已拒绝执行。');
-        return;
-      }
       if (isSqlConsoleQuery(sql)) {
-        const queryResult = provider.executeQuery(resolveCurrentRuntimeReadSql_ACU(sql).sql);
+        const queryResult = bridge.runtime.services.table.queryReadOnly(sql);
         const elapsedMs = (performance.now() - startTime).toFixed(1);
         result.value = {
           ...emptyResult(),
           kind: 'query',
-          columns: queryResult.columns,
-          values: queryResult.values,
-          rowCount: queryResult.rowCount,
+          columns: queryResult.columns.slice(),
+          values: queryResult.values.map(row => row.slice()),
+          rowCount: queryResult.values.length,
           elapsedMs,
         };
         addHistory(sql, true, executionContext);
-        toast.success(queryResult.rowCount === 0 ? '查询成功，没有返回行。' : `查询成功，返回 ${queryResult.rowCount} 行。`);
-        logDebug_ACU(`[ACU-V2 SQL Console] query ok: ${queryResult.rowCount} rows, ${elapsedMs}ms`);
+        toast.success(queryResult.values.length === 0 ? '查询成功，没有返回行。' : `查询成功，返回 ${queryResult.values.length} 行。`);
+        logger.debug(`[UDB-V3 SQL Console] query ok: ${queryResult.values.length} rows, ${elapsedMs}ms`);
         return;
       }
 
-      const commitResult = await runSqliteRuntimeMutationCommit_ACU<null>({
-        source: 'raw_sql_mutation',
-        reason: 'sql_console_v2_mutation',
-        isolationKey: executionContext.isolationKey,
-        writeSet: [{ kind: 'all' as const }],
-        revisionWriteSet: [{ kind: 'all' as const }],
-        initialData: currentJsonTableData_ACU as any,
-        targetMessageIndex: -1,
-        targetSheetKeys: null,
-        updateGroupKeys: null,
-        trackingSheetKeys: [],
-        trackAsUpdate: false,
-        sql,
-        mapValue: () => null,
+      const applyResult = await bridge.runtime.services.table.executeRawSql(sql, {
+        source: 'raw_sql',
+        enforceLocks: false,
       });
       if (currentSqlConsoleContext().key !== executionContext.key) {
-        // 提交已成功时如实说明，否则用户回到原聊天重做会重复写入。
-        const committed = commitResult.success && !(commitResult.mutationResult?.errors?.length);
-        const error = committed
-          ? `聊天已切换；这条 SQL 已在原聊天提交（${commitResult.mutationResult?.changes ?? 0} 行受影响），请勿在原聊天重复执行。`
+        const error = applyResult.ok
+          ? `聊天已切换；这条 SQL 已在原聊天提交（${applyResult.totalChanges} 行受影响），请勿在原聊天重复执行。`
           : '聊天已切换，旧 SQL 未执行。';
         result.value = { ...emptyResult(), kind: 'error', error };
-        if (committed) addHistory(sql, true, executionContext);
+        if (applyResult.ok) addHistory(sql, true, executionContext);
         toast.error(error);
         return;
       }
-      const mutationResult = commitResult.mutationResult || { changes: 0, errors: commitResult.error ? [commitResult.error] : [] };
+
       const elapsedMs = (performance.now() - startTime).toFixed(1);
-      if (!commitResult.success || mutationResult.errors.length > 0) {
-        const error = mutationResult.errors.join('\n') || commitResult.error || '执行失败';
+      if (!applyResult.ok) {
+        const error = applyResult.error || '执行失败';
         result.value = { ...emptyResult(), kind: 'error', elapsedMs, error };
         addHistory(sql, false, executionContext);
         toast.error('执行失败，请检查结果区中的错误信息。');
@@ -233,19 +207,19 @@ export function useSqlConsole() {
       result.value = {
         ...emptyResult(),
         kind: 'mutation',
-        changes: mutationResult.changes,
+        changes: applyResult.totalChanges,
         elapsedMs,
       };
       addHistory(sql, true, executionContext);
-      toast.success(`执行成功，${mutationResult.changes} 行受影响。`);
-      logDebug_ACU(`[ACU-V2 SQL Console] mutation ok: ${mutationResult.changes} changes, ${elapsedMs}ms`);
-    } catch (e: any) {
+      toast.success(`执行成功，${applyResult.totalChanges} 行受影响。`);
+      logger.debug(`[UDB-V3 SQL Console] mutation ok: ${applyResult.totalChanges} changes, ${elapsedMs}ms`);
+    } catch (e: unknown) {
       const elapsedMs = (performance.now() - startTime).toFixed(1);
-      const error = e?.message || String(e);
+      const error = e instanceof Error ? e.message : String(e);
       result.value = { ...emptyResult(), kind: 'error', elapsedMs, error };
       addHistory(sql, false, executionContext);
       toast.error('执行失败，请检查结果区中的错误信息。');
-      logError_ACU(`[ACU-V2 SQL Console] execute failed: ${error}`);
+      logger.error(`[UDB-V3 SQL Console] execute failed: ${error}`);
     } finally {
       busyAction.value = '';
     }

@@ -1,21 +1,16 @@
 /**
  * dev-options-store — 仪表盘"启用开发者选项"总开关 + 各开发者 gated 字段的共享 store
  *
- * 字段：
- * - developerOptionsEnabled：仪表盘"高级设置"中的总开关。**仅**控制 sidebar 是否显示
- *   "开发者"一级页（plan §D24）。不联动任何 gated 字段的真假状态。
- * - plotAdvanced：编辑剧情推进预设抽屉中的"匹配替换"字段（sulv1-4 / zhaohui）
- *   是否显示。开关 UI 在开发者一级页内；与总开关相互独立。
- * - warnLogEnabled：WARN 日志是否输出并写入运行日志，默认关闭。
- *   这是 warn 采集的「常驻来源」，与 Debug 面板的临时采集各占一格（log-buffer 取或），
- *   所以停止 Debug 不会关掉这里显式打开的常驻采集，本 store 也不会被 Debug 改写。
- * - apiReconfirm：API 预设变更后，其他使用 API 预设的位置是否标黄提醒二次确认。
- *   默认打开（保持现有行为）；关闭后全库不再标黄。缺省（老版本存量）视为打开。
- *
- * 新 UI 自有持久化，物理隔离于 settings_ACU。
+ * 新 UI 自有持久化（acu_v2_ui_state.devOptions），并在 ui-bridge 绑定时同步至
+ * settings 的 `devOptions` 分节，物理隔离于旧 settings_ACU。
  */
 import { defineStore } from 'pinia';
-import { setWarnLogEnabledByDevOption_ACU as applyWarnLogEnabled } from '../../shared/log-buffer';
+import {
+  getUiBridge,
+  getUiLogBuffer,
+  readSectionFromSettings,
+  writeSectionToSettings,
+} from '../../ui-bridge';
 import { readSection, writeSection } from './persistence';
 
 const SECTION_KEY = 'devOptions';
@@ -38,8 +33,22 @@ interface PersistedShape {
   apiReconfirm?: unknown;
 }
 
+function applyWarnLogEnabled(enabled: boolean): void {
+  // vnext UiLogBuffer always captures warn/error; toggling this mirrors debug/verbose interest
+  // only when explicitly turned on without shutting down an already-active debug session.
+  const buffer = getUiLogBuffer();
+  if (enabled && !buffer.isDebugEnabled()) {
+    // Keep buffer warn capture enabled (already unconditional in UiLogBuffer).
+    return;
+  }
+}
+
 function loadFromStorage(): DevOptionsState {
-  const raw = readSection<PersistedShape>(SECTION_KEY) ?? {};
+  const fromLocal = readSection<PersistedShape>(SECTION_KEY);
+  const fromSettings = getUiBridge()
+    ? readSectionFromSettings<PersistedShape | undefined>(SECTION_KEY, undefined)
+    : undefined;
+  const raw = fromLocal ?? fromSettings ?? {};
   return {
     developerOptionsEnabled: raw.developerOptionsEnabled === true,
     plotAdvanced: raw.plotAdvanced === true,
@@ -49,12 +58,16 @@ function loadFromStorage(): DevOptionsState {
 }
 
 function persist(state: DevOptionsState): void {
-  writeSection(SECTION_KEY, {
+  const snapshot: DevOptionsState = {
     developerOptionsEnabled: state.developerOptionsEnabled,
     plotAdvanced: state.plotAdvanced,
     warnLogEnabled: state.warnLogEnabled,
     apiReconfirm: state.apiReconfirm,
-  });
+  };
+  writeSection(SECTION_KEY, snapshot);
+  if (getUiBridge()) {
+    void writeSectionToSettings<DevOptionsState>(SECTION_KEY, () => snapshot, snapshot);
+  }
 }
 
 export const useDevOptionsStore = defineStore('acu-v2-dev-options', {

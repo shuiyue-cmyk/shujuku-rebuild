@@ -5,32 +5,42 @@
  *   - 'character'（写入角色卡主世界书；默认）
  *   - 一个具体的世界书名（写入指定世界书）
  *
- * 这个 target 是写入侧（填好的表内容会写到这本书的条目里），
- * 与 Component B 的 source/enabledEntries（提示词附带条目）相互独立。
+ * Backed by `src/` (`services.worldbook`, `services.host`, `services.table`).
+ * Zero legacy imports.
  */
 import { computed, ref } from 'vue';
 import {
-  currentChatFileIdentifier_ACU,
-  currentJsonTableData_ACU,
-} from '../../service/runtime/state-manager';
-import { getCurrentWorldbookConfig_ACU } from '../../service/settings/settings-readers';
-import { saveSettings_ACU } from '../../service/settings/settings-service';
-import {
-  deleteAllGeneratedEntries_ACU,
-  updateReadableLorebookEntry_ACU,
-} from '../../service/worldbook/pipeline';
-import {
-  getCharLorebooks_ACU,
-  getCurrentCharPrimaryLorebook_ACU,
-} from '../../service/worldbook/worldbook-service';
-import { logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
+  getCurrentChatId,
+  getUiBridge,
+  getUiLogger,
+  readSectionFromSettings,
+  writeSectionToSettings,
+} from '../../ui-bridge/runtime-context';
 import { useToastStore } from '../stores/toast-store';
 
 const CLEANUP_SETTLE_DELAY_MS = 300;
+const WORLDBOOK_CONFIG_SECTION_KEY = 'worldbookConfig';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function normalizeTarget(value: unknown): string {
   const trimmed = String(value || '').trim();
   return trimmed || 'character';
+}
+
+function readInjectionTarget(): string {
+  const cfg = readSectionFromSettings<unknown>(WORLDBOOK_CONFIG_SECTION_KEY, null);
+  return isPlainRecord(cfg) ? normalizeTarget(cfg.injectionTarget) : 'character';
+}
+
+async function persistInjectionTarget(nextTarget: string): Promise<void> {
+  await writeSectionToSettings<Record<string, unknown>>(
+    WORLDBOOK_CONFIG_SECTION_KEY,
+    current => ({ ...(isPlainRecord(current) ? current : {}), injectionTarget: nextTarget }),
+    { injectionTarget: 'character' },
+  );
 }
 
 async function waitForCleanupSettle(): Promise<void> {
@@ -39,7 +49,14 @@ async function waitForCleanupSettle(): Promise<void> {
 
 async function resolveLorebookName(targetSetting: string): Promise<string | null> {
   if (targetSetting === 'character') {
-    return await getCurrentCharPrimaryLorebook_ACU();
+    const bridge = getUiBridge();
+    if (!bridge || !bridge.runtime.services.host.isWorldbookAvailable()) return null;
+    try {
+      const binding = await bridge.runtime.services.host.getCharacterWorldbookBinding();
+      return binding.primary ?? null;
+    } catch {
+      return null;
+    }
   }
   return targetSetting || null;
 }
@@ -50,55 +67,68 @@ export function useFormFillInjectionTarget() {
   const toast = useToastStore();
 
   function refreshFromSettings(): void {
-    const cfg = getCurrentWorldbookConfig_ACU();
-    target.value = normalizeTarget(cfg?.injectionTarget);
+    target.value = readInjectionTarget();
   }
 
   function setTarget(value: string): void {
-    const cfg = getCurrentWorldbookConfig_ACU();
-    cfg.injectionTarget = normalizeTarget(value);
-    target.value = cfg.injectionTarget;
-    saveSettings_ACU();
+    const next = normalizeTarget(value);
+    target.value = next;
+    void persistInjectionTarget(next);
   }
 
   async function switchTarget(value: string): Promise<void> {
-    const cfg = getCurrentWorldbookConfig_ACU();
-    const oldTargetSetting = normalizeTarget(cfg.injectionTarget);
+    const oldTargetSetting = readInjectionTarget();
     const newTargetSetting = normalizeTarget(value);
     if (oldTargetSetting === newTargetSetting) return;
 
+    const bridge = getUiBridge();
+    const logger = getUiLogger();
     switching.value = true;
     try {
       const oldLorebookName = await resolveLorebookName(oldTargetSetting);
       // 旧书清理失败不阻断切换，但必须如实告知旧条目可能残留
       let cleanupFailedBook = '';
-      if (oldLorebookName) {
+      if (oldLorebookName && bridge) {
         toast.info(`正在从旧目标 [${oldLorebookName}] 中清除条目...`, { muteable: false });
         try {
-          await deleteAllGeneratedEntries_ACU(oldLorebookName);
+          const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
+          await bridge.runtime.services.worldbook.deleteAllGeneratedEntries(oldLorebookName, isolationKey);
           await waitForCleanupSettle();
         } catch (e) {
-          logError_ACU(`Failed to clean up old target ${oldLorebookName}:`, e);
+          logger.error(`Failed to clean up old target ${oldLorebookName}:`, e);
           cleanupFailedBook = oldLorebookName;
         }
       } else {
-        logWarn_ACU('Old lorebook name could not be determined, skipping cleanup.');
+        logger.warn('Old lorebook name could not be determined, skipping cleanup.');
       }
 
-      cfg.injectionTarget = newTargetSetting;
       target.value = newTargetSetting;
-      saveSettings_ACU();
-      logDebug_ACU(
-        `Injection target changed from "${oldTargetSetting}" to "${newTargetSetting}" for char ${currentChatFileIdentifier_ACU}.`,
+      await persistInjectionTarget(newTargetSetting);
+      logger.debug(
+        `Injection target changed from "${oldTargetSetting}" to "${newTargetSetting}" for char ${getCurrentChatId()}.`,
       );
 
-      if (currentJsonTableData_ACU) {
+      const catalog = bridge?.runtime.services.table.getCatalog() ?? null;
+      if (catalog && bridge) {
         toast.info('正在向新目标注入条目...', { muteable: false });
         try {
-          await updateReadableLorebookEntry_ACU(true);
-        } catch (e: any) {
-          logError_ACU('Failed to inject entries into new target:', e);
-          toast.error(`数据注入目标已更新，但向新目标写入条目失败：${e?.message || '未知错误'}。下次填表时会重新写入。`, { muteable: false });
+          const newLorebookName = await resolveLorebookName(newTargetSetting);
+          if (!newLorebookName) {
+            throw new Error('未能解析到目标世界书');
+          }
+          const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
+          const syncResult = await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
+            catalog,
+            newLorebookName,
+            { isolationKey },
+          );
+          if (!syncResult.ok) {
+            throw new Error(syncResult.skippedReason || '同步条目失败');
+          }
+        } catch (e: unknown) {
+          const msg = e instanceof Error ? e.message : '未知错误';
+          logger.error('Failed to inject entries into new target:', e);
+          toast.error(`数据注入目标已更新，但向新目标写入条目失败：${msg}。下次填表时会重新写入。`, { muteable: false });
           return;
         }
         if (cleanupFailedBook) {
@@ -126,10 +156,14 @@ export function useFormFillInjectionTarget() {
   /** 文案：当前注入目标的人类可读名。 */
   async function describeTarget(): Promise<string> {
     if (target.value === 'character') {
+      const bridge = getUiBridge();
+      if (!bridge || !bridge.runtime.services.host.isWorldbookAvailable()) {
+        return '角色卡绑定世界书（当前未解析到角色卡）';
+      }
       try {
-        const charLorebooks = await getCharLorebooks_ACU({ type: 'all' });
-        return charLorebooks.primary
-          ? `角色卡绑定世界书 · ${charLorebooks.primary}`
+        const binding = await bridge.runtime.services.host.getCharacterWorldbookBinding();
+        return binding.primary
+          ? `角色卡绑定世界书 · ${binding.primary}`
           : '角色卡绑定世界书（当前未解析到角色卡）';
       } catch {
         return '角色卡绑定世界书';

@@ -293,20 +293,18 @@ import { useUiCloseGuard } from '../../presentation-v2/composables/useUiCloseGua
 import { useApiPresetStore } from '../../presentation-v2/stores/api-preset-store';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
-import type { ApiConnectionTestResult_ACU } from '../../service/ai/ai-service';
-import { opencodeGoUsageUrl_ACU } from '../../service/ai/opencode-go-usage';
 import {
-  DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU,
-  isValidUniqueSessionHeaderName_ACU,
-  normalizeContextLimitTokens_ACU,
-} from '../../service/settings/api-preset-service';
-import {
-  EXTRA_PROMPT_KIND_KEYS_ACU,
-  SCOPE_GUARD_TARGET_KEYS_ACU,
-  type ExtraPromptKind_ACU,
-  type ScopeGuardTarget_ACU,
-} from '../../service/ai/scope-guard-prompt';
-import { assertSafeHttpEndpoint_ACU } from '../../shared/utils';
+  opencodeGoUsageUrl as opencodeGoUsageUrl_ACU,
+  DEFAULT_UNIQUE_SESSION_HEADER_NAME as DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU,
+  isValidUniqueSessionHeaderName as isValidUniqueSessionHeaderName_ACU,
+  normalizeContextLimitTokens as normalizeContextLimitTokens_ACU,
+  EXTRA_PROMPT_KIND_KEYS as EXTRA_PROMPT_KIND_KEYS_ACU,
+  SCOPE_GUARD_TARGET_KEYS as SCOPE_GUARD_TARGET_KEYS_ACU,
+  assertSafeHttpEndpoint as assertSafeHttpEndpoint_ACU,
+  type ApiConnectionTestResult as ApiConnectionTestResult_ACU,
+  type ExtraPromptKind as ExtraPromptKind_ACU,
+  type ScopeGuardTarget as ScopeGuardTarget_ACU,
+} from '../../ui-bridge';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
 import UbIconButton from '../ui/UbIconButton.vue';

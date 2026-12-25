@@ -1,0 +1,482 @@
+/**
+ * domain/settings/template-preset-manager.ts — Pure template preset helpers and
+ * combined settings export/import with default API key redaction.
+ */
+
+import type {
+  ApiPresetConfig,
+  AutoFillSettings,
+  FeaturePresetRole,
+  MutableSettingsDraft,
+  SettingsSnapshot,
+  TableLockBucket,
+  TemplatePresetRecord,
+} from '../contracts';
+import {
+  isFeaturePresetRole,
+  normalizeApiPreset,
+  upsertApiPresetInProfile,
+} from './api-preset-manager';
+import {
+  createDefaultAutoFillSettings,
+  createDefaultProfileSettings,
+  deepCloneValue,
+  isPlainRecord,
+  isReservedIsolationCode,
+  normalizeIsolationCode,
+} from './defaults';
+
+export const COMBINED_SETTINGS_BUNDLE_FORMAT = 'udb_v3_combined_settings';
+
+export interface ExportCombinedSettingsOptions {
+  readonly includeApiKeys?: boolean;
+}
+
+export interface ImportCombinedSettingsResult {
+  readonly importedPresets: number;
+  readonly importedTemplates: number;
+  readonly warnings: string[];
+}
+
+function readFiniteNonNegativeInt(value: unknown, fallback: number): number {
+  const num = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.trunc(num));
+}
+
+function readAutoFillFromRecord(raw: unknown, fallback: AutoFillSettings): AutoFillSettings {
+  if (!isPlainRecord(raw)) {
+    return { ...fallback };
+  }
+  return {
+    enabled:
+      typeof raw['enabled'] === 'boolean'
+        ? raw['enabled']
+        : typeof raw['autoUpdateEnabled'] === 'boolean'
+          ? raw['autoUpdateEnabled']
+          : fallback.enabled,
+    updateFrequency: readFiniteNonNegativeInt(raw['updateFrequency'], fallback.updateFrequency),
+    floorThreshold: readFiniteNonNegativeInt(
+      raw['floorThreshold'] ?? raw['autoUpdateThreshold'],
+      fallback.floorThreshold,
+    ),
+    tokenThreshold: readFiniteNonNegativeInt(
+      raw['tokenThreshold'] ?? raw['autoUpdateTokenThreshold'],
+      fallback.tokenThreshold,
+    ),
+    minResponseLength: readFiniteNonNegativeInt(raw['minResponseLength'], fallback.minResponseLength),
+    skipFloors: readFiniteNonNegativeInt(raw['skipFloors'], fallback.skipFloors),
+    batchSize: Math.max(1, readFiniteNonNegativeInt(raw['batchSize'], fallback.batchSize)),
+  };
+}
+
+function normalizeTableLockBucket(raw: unknown): TableLockBucket | null {
+  if (!isPlainRecord(raw)) return null;
+  const rowIds = Array.isArray(raw['rowIds'])
+    ? raw['rowIds'].filter((item): item is string => typeof item === 'string')
+    : [];
+  const colNames = Array.isArray(raw['colNames'])
+    ? raw['colNames'].filter((item): item is string => typeof item === 'string')
+    : [];
+  const cells: [string, string][] = [];
+  if (Array.isArray(raw['cells'])) {
+    for (const pair of raw['cells']) {
+      if (
+        Array.isArray(pair) &&
+        pair.length >= 2 &&
+        typeof pair[0] === 'string' &&
+        typeof pair[1] === 'string'
+      ) {
+        cells.push([pair[0], pair[1]]);
+      }
+    }
+  }
+  return { v: 2, rowIds, colNames, cells };
+}
+
+function createMutableProfileDraft(): MutableSettingsDraft['profiles'][string] {
+  const base = createDefaultProfileSettings();
+  return {
+    version: base.version,
+    apiPresets: [],
+    activeApiPresetId: '',
+    featurePresetIds: {},
+    autoFill: { ...createDefaultAutoFillSettings() },
+    activeTemplatePresetName: '',
+    tableUpdateLocks: {},
+    specialIndexLocks: {},
+    sections: {},
+  };
+}
+
+function redactApiPreset(preset: ApiPresetConfig, includeApiKeys: boolean): ApiPresetConfig {
+  return {
+    ...preset,
+    apiKey: includeApiKeys ? preset.apiKey : '',
+    customHeaders: { ...preset.customHeaders },
+    extraPrompts: {
+      scopeGuardTargets: [...preset.extraPrompts.scopeGuardTargets],
+      safetyReviewTargets: [...preset.extraPrompts.safetyReviewTargets],
+    },
+  };
+}
+
+/**
+ * Normalizes a template preset from either a `TemplatePresetRecord` object,
+ * a legacy template preset object, or a raw template JSON string paired with
+ * `fallbackName`.
+ */
+export function normalizeTemplatePreset(
+  raw: unknown,
+  fallbackName?: string,
+): TemplatePresetRecord | null {
+  const trimmedFallback = typeof fallbackName === 'string' ? fallbackName.trim() : '';
+
+  if (typeof raw === 'string') {
+    if (!trimmedFallback || !raw.trim()) {
+      return null;
+    }
+    return {
+      name: trimmedFallback,
+      templateJson: raw,
+      updatedAt: 0,
+    };
+  }
+
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+
+  const name =
+    typeof raw['name'] === 'string' && raw['name'].trim()
+      ? raw['name'].trim()
+      : trimmedFallback;
+  if (!name) {
+    return null;
+  }
+
+  let templateJson = '';
+  if (typeof raw['templateJson'] === 'string') {
+    templateJson = raw['templateJson'];
+  } else if (typeof raw['template'] === 'string') {
+    templateJson = raw['template'];
+  } else if (typeof raw['content'] === 'string') {
+    templateJson = raw['content'];
+  } else if (isPlainRecord(raw['templateJson'])) {
+    templateJson = JSON.stringify(raw['templateJson']);
+  } else if (isPlainRecord(raw['template'])) {
+    templateJson = JSON.stringify(raw['template']);
+  } else if (typeof raw['templateStr'] === 'string') {
+    templateJson = raw['templateStr'];
+  }
+
+  if (!templateJson.trim()) {
+    return null;
+  }
+
+  const rawUpdatedAt = raw['updatedAt'] ?? raw['updated_at'];
+  const parsedUpdatedAt = typeof rawUpdatedAt === 'number' ? rawUpdatedAt : Number(rawUpdatedAt);
+  const updatedAt =
+    Number.isFinite(parsedUpdatedAt) && parsedUpdatedAt >= 0 ? Math.trunc(parsedUpdatedAt) : 0;
+
+  const description =
+    typeof raw['description'] === 'string' && raw['description'].trim()
+      ? raw['description'].trim()
+      : undefined;
+
+  const record: TemplatePresetRecord = {
+    name,
+    templateJson,
+    updatedAt,
+  };
+
+  if (description) {
+    return { ...record, description };
+  }
+  return record;
+}
+
+/**
+ * Resolves the active template JSON string using strict priority:
+ * 1. Chat-scoped template override (when non-empty)
+ * 2. Active template preset from `snapshot.templatePresets`
+ * 3. Active profile's `customTemplates[snapshot.activeIsolationCode]`
+ * 4. Default empty string `''`
+ */
+export function resolveActiveTemplateJson(
+  snapshot: SettingsSnapshot,
+  chatScopedTemplateJson?: string | null,
+): string {
+  if (typeof chatScopedTemplateJson === 'string' && chatScopedTemplateJson.trim().length > 0) {
+    return chatScopedTemplateJson;
+  }
+
+  const activePresetName = snapshot.profile.activeTemplatePresetName.trim();
+  if (
+    activePresetName &&
+    Object.prototype.hasOwnProperty.call(snapshot.templatePresets, activePresetName)
+  ) {
+    const preset = snapshot.templatePresets[activePresetName];
+    if (preset && preset.templateJson.trim().length > 0) {
+      return preset.templateJson;
+    }
+  }
+
+  const profileCustomTemplate = snapshot.customTemplates[snapshot.activeIsolationCode];
+  if (typeof profileCustomTemplate === 'string' && profileCustomTemplate.trim().length > 0) {
+    return profileCustomTemplate;
+  }
+
+  return '';
+}
+
+/**
+ * Exports a detached, JSON-safe combined settings bundle.
+ * API keys are redacted (`''`) by default unless `options.includeApiKeys === true`.
+ */
+export function exportCombinedSettingsBundle(
+  snapshot: SettingsSnapshot,
+  options?: ExportCombinedSettingsOptions,
+): Record<string, unknown> {
+  const includeApiKeys = options?.includeApiKeys === true;
+
+  const profilesOut: Record<string, unknown> = {};
+  for (const [code, profile] of Object.entries(snapshot.profiles)) {
+    profilesOut[code] = {
+      version: profile.version,
+      apiPresets: profile.apiPresets.map(preset => redactApiPreset(preset, includeApiKeys)),
+      activeApiPresetId: profile.activeApiPresetId,
+      featurePresetIds: { ...profile.featurePresetIds },
+      autoFill: { ...profile.autoFill },
+      activeTemplatePresetName: profile.activeTemplatePresetName,
+      tableUpdateLocks: deepCloneValue(profile.tableUpdateLocks),
+      specialIndexLocks: { ...profile.specialIndexLocks },
+      sections: deepCloneValue(profile.sections),
+    };
+  }
+
+  const templatePresetsOut: Record<string, TemplatePresetRecord> = {};
+  for (const [name, preset] of Object.entries(snapshot.templatePresets)) {
+    templatePresetsOut[name] = { ...preset };
+  }
+
+  return {
+    format: COMBINED_SETTINGS_BUNDLE_FORMAT,
+    version: snapshot.version,
+    activeIsolationCode: snapshot.activeIsolationCode,
+    apiKeysIncluded: includeApiKeys,
+    globalMeta: deepCloneValue(snapshot.globalMeta),
+    profiles: profilesOut,
+    customTemplates: { ...snapshot.customTemplates },
+    templatePresets: templatePresetsOut,
+  };
+}
+
+function importProfilePresetsAndFields(
+  target: MutableSettingsDraft['profiles'][string],
+  rawProfile: Readonly<Record<string, unknown>>,
+  bundleRedacted: boolean,
+  warnings: string[],
+  label: string,
+): number {
+  let importedPresets = 0;
+
+  if (Array.isArray(rawProfile['apiPresets'])) {
+    const existingKeysById = new Map<string, string>();
+    for (const existing of target.apiPresets) {
+      if (existing.apiKey) {
+        existingKeysById.set(existing.id, existing.apiKey);
+      }
+    }
+
+    for (let i = 0; i < rawProfile['apiPresets'].length; i += 1) {
+      const rawPreset = rawProfile['apiPresets'][i];
+      if (!isPlainRecord(rawPreset)) {
+        warnings.push(`Skipped invalid API preset at ${label}.apiPresets[${i}].`);
+        continue;
+      }
+      let normalized = normalizeApiPreset(rawPreset);
+      if (bundleRedacted && !normalized.apiKey && existingKeysById.has(normalized.id)) {
+        normalized = {
+          ...normalized,
+          apiKey: existingKeysById.get(normalized.id)!,
+        };
+      }
+      upsertApiPresetInProfile(target, normalized);
+      importedPresets += 1;
+    }
+  }
+
+  if (typeof rawProfile['activeApiPresetId'] === 'string') {
+    const candidate = rawProfile['activeApiPresetId'].trim();
+    if (!candidate || target.apiPresets.some(p => p.id === candidate)) {
+      target.activeApiPresetId = candidate;
+    } else {
+      warnings.push(`Ignored unknown activeApiPresetId "${candidate}" in ${label}.`);
+    }
+  }
+
+  if (isPlainRecord(rawProfile['featurePresetIds'])) {
+    for (const [role, id] of Object.entries(rawProfile['featurePresetIds'])) {
+      if (!isFeaturePresetRole(role)) continue;
+      if (typeof id === 'string' && id.trim()) {
+        target.featurePresetIds[role as FeaturePresetRole] = id.trim();
+      }
+    }
+  }
+
+  if (isPlainRecord(rawProfile['autoFill'])) {
+    target.autoFill = readAutoFillFromRecord(rawProfile['autoFill'], target.autoFill);
+  }
+
+  if (typeof rawProfile['activeTemplatePresetName'] === 'string') {
+    target.activeTemplatePresetName = rawProfile['activeTemplatePresetName'].trim();
+  }
+
+  if (isPlainRecord(rawProfile['tableUpdateLocks'])) {
+    const nextLocks: Record<string, Record<string, TableLockBucket>> = deepCloneValue(
+      target.tableUpdateLocks,
+    );
+    for (const [scopeKey, sheetMap] of Object.entries(rawProfile['tableUpdateLocks'])) {
+      if (!isPlainRecord(sheetMap)) continue;
+      const normalizedSheetMap = nextLocks[scopeKey] ?? {};
+      for (const [sheetKey, rawBucket] of Object.entries(sheetMap)) {
+        const bucket = normalizeTableLockBucket(rawBucket);
+        if (bucket) {
+          normalizedSheetMap[sheetKey] = bucket;
+        }
+      }
+      nextLocks[scopeKey] = normalizedSheetMap;
+    }
+    target.tableUpdateLocks = nextLocks;
+  }
+
+  if (isPlainRecord(rawProfile['specialIndexLocks'])) {
+    for (const [key, value] of Object.entries(rawProfile['specialIndexLocks'])) {
+      if (typeof value === 'boolean') {
+        target.specialIndexLocks[key] = value;
+      }
+    }
+  }
+
+  if (isPlainRecord(rawProfile['sections'])) {
+    for (const [key, value] of Object.entries(rawProfile['sections'])) {
+      target.sections[key] = deepCloneValue(value);
+    }
+  }
+
+  return importedPresets;
+}
+
+/**
+ * Imports a combined settings bundle into a mutable settings draft, reporting
+ * imported counts and non-fatal warnings.
+ */
+export function importCombinedSettingsBundle(
+  draft: MutableSettingsDraft,
+  bundle: unknown,
+): ImportCombinedSettingsResult {
+  const warnings: string[] = [];
+  if (!isPlainRecord(bundle)) {
+    warnings.push('Settings bundle must be a plain object.');
+    return { importedPresets: 0, importedTemplates: 0, warnings };
+  }
+
+  const bundleRedacted = bundle['apiKeysIncluded'] === false;
+  let importedPresets = 0;
+  let importedTemplates = 0;
+
+  if (isPlainRecord(bundle['globalMeta'])) {
+    const gm = bundle['globalMeta'];
+    if (typeof gm['summaryVectorIndexModeGlobal'] === 'boolean') {
+      draft.globalMeta.summaryVectorIndexModeGlobal = gm['summaryVectorIndexModeGlobal'];
+    }
+    if (typeof gm['plotEnabledGlobal'] === 'boolean') {
+      draft.globalMeta.plotEnabledGlobal = gm['plotEnabledGlobal'];
+    }
+    if (gm['vectorMemoryConfigGlobal'] === null) {
+      draft.globalMeta.vectorMemoryConfigGlobal = null;
+    } else if (isPlainRecord(gm['vectorMemoryConfigGlobal'])) {
+      draft.globalMeta.vectorMemoryConfigGlobal = deepCloneValue(gm['vectorMemoryConfigGlobal']);
+    }
+    if (Array.isArray(gm['isolationCodeList'])) {
+      const merged = new Set<string>(draft.globalMeta.isolationCodeList);
+      for (const rawCode of gm['isolationCodeList']) {
+        const normalized = normalizeIsolationCode(rawCode);
+        if (!normalized) continue;
+        if (isReservedIsolationCode(normalized)) {
+          warnings.push(`Skipped reserved isolation code "${normalized}" in globalMeta.isolationCodeList.`);
+          continue;
+        }
+        merged.add(normalized);
+      }
+      draft.globalMeta.isolationCodeList = Array.from(merged);
+    }
+  }
+
+  if (isPlainRecord(bundle['profiles'])) {
+    for (const [rawCode, rawProfile] of Object.entries(bundle['profiles'])) {
+      const code = normalizeIsolationCode(rawCode);
+      if (isReservedIsolationCode(code)) {
+        warnings.push(`Skipped reserved profile isolation code "${code}".`);
+        continue;
+      }
+      if (!isPlainRecord(rawProfile)) {
+        warnings.push(`Skipped invalid profile payload for isolation code "${code || '__default__'}".`);
+        continue;
+      }
+      if (!draft.profiles[code]) {
+        draft.profiles[code] = createMutableProfileDraft();
+      }
+      importedPresets += importProfilePresetsAndFields(
+        draft.profiles[code]!,
+        rawProfile,
+        bundleRedacted,
+        warnings,
+        `profiles["${code}"]`,
+      );
+    }
+  } else if (Array.isArray(bundle['apiPresets'])) {
+    const activeCode = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
+    const targetCode = isReservedIsolationCode(activeCode) ? '' : activeCode;
+    if (!draft.profiles[targetCode]) {
+      draft.profiles[targetCode] = createMutableProfileDraft();
+    }
+    importedPresets += importProfilePresetsAndFields(
+      draft.profiles[targetCode]!,
+      bundle,
+      bundleRedacted,
+      warnings,
+      'root',
+    );
+  }
+
+  if (isPlainRecord(bundle['templatePresets'])) {
+    for (const [key, rawPreset] of Object.entries(bundle['templatePresets'])) {
+      const normalized = normalizeTemplatePreset(rawPreset, key);
+      if (!normalized) {
+        warnings.push(`Skipped invalid template preset "${key}".`);
+        continue;
+      }
+      draft.templatePresets[normalized.name] = normalized;
+      importedTemplates += 1;
+    }
+  }
+
+  if (isPlainRecord(bundle['customTemplates'])) {
+    for (const [rawCode, rawTemplate] of Object.entries(bundle['customTemplates'])) {
+      const code = normalizeIsolationCode(rawCode);
+      if (isReservedIsolationCode(code)) {
+        warnings.push(`Skipped reserved customTemplates slot "${code}".`);
+        continue;
+      }
+      if (typeof rawTemplate !== 'string') {
+        warnings.push(`Skipped non-string custom template for slot "${code || '__default__'}".`);
+        continue;
+      }
+      draft.customTemplates[code] = rawTemplate;
+    }
+  }
+
+  return { importedPresets, importedTemplates, warnings };
+}

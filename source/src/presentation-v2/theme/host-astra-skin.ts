@@ -1,4 +1,4 @@
-import { ACU_HOST_SURFACE_CLASS_ACU } from '../../shared/constants';
+import { ACU_HOST_SURFACE_CLASS as ACU_HOST_SURFACE_CLASS_ACU } from '../../ui-bridge';
 import { setHostSkinCss } from './host-skin-node';
 import type { AcuV2ColorScheme } from './theme-types';
 

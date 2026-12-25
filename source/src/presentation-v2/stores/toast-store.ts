@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { settings_ACU } from "../../service/runtime/state-manager";
+import { readSectionFromSettings } from "../../ui-bridge";
 import { acuClearTimeout, acuSetTimeout, type AcuTimerHandle } from "../bootstrap/host-env";
 
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -49,7 +49,11 @@ function makeToastId(): string {
 
 function isToastMuteEnabled(): boolean {
   try {
-    return settings_ACU?.toastMuteEnabled === true;
+    const uiPrefs = readSectionFromSettings<Record<string, unknown> | null>("uiPreferences", null);
+    if (uiPrefs && typeof uiPrefs === "object" && "toastMuteEnabled" in uiPrefs) {
+      return uiPrefs.toastMuteEnabled === true;
+    }
+    return readSectionFromSettings<boolean>("toastMuteEnabled", false) === true;
   } catch {
     return false;
   }

@@ -1,4 +1,4 @@
-import { validateCurrentChatTableRecovery_ACU } from '../../service/table/storage-frame-v2-replay';
+import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 
 export type TemplateRecoveryGuardAction_ACU = 'save-template' | 'switch-template';
@@ -15,20 +15,33 @@ function buildTemplateRecoveryConfirmMessage_ACU(action: TemplateRecoveryGuardAc
 }
 
 /**
- * 保存或切换模板前检查当前聊天历史能否安全恢复。失败时仅提示。
+ * 保存或切换模板前检查当前聊天历史能否安全恢复。
+ * 在 udb_v3 运行时下通过 `services.table.getSessionState()` 核验会话状态。
  */
 export async function ensureTemplateRecoveryReady_ACU(
   action: TemplateRecoveryGuardAction_ACU,
 ): Promise<TemplateRecoveryGuardResult_ACU> {
-  const validation = await validateCurrentChatTableRecovery_ACU();
-  if (validation.success) return { success: true, dataWasReset: false };
+  const bridge = getUiBridge();
+  if (!bridge) {
+    return { success: true, dataWasReset: false };
+  }
+
+  const session = bridge.runtime.services.table.getSessionState();
+  const blockingWarning = session.warnings.find(warning =>
+    /replay_requires_checkpoint_convergence|history_indeterminate|corrupt/i.test(warning),
+  );
+  if (!blockingWarning) {
+    return { success: true, dataWasReset: false };
+  }
 
   const dialogStore = useDialogStore();
-  const requiresConvergence = 'diagnosticCode' in validation && validation.diagnosticCode === 'replay_requires_checkpoint_convergence';
+  const requiresConvergence = /replay_requires_checkpoint_convergence/i.test(blockingWarning);
   await dialogStore.confirm({
     title: requiresConvergence ? '当前 V2 历史需要恢复收敛' : '当前聊天历史恢复失败',
-    message: buildTemplateRecoveryConfirmMessage_ACU(action, 'error' in validation ? validation.error : undefined),
-    dangerMessage: requiresConvergence ? '当前标识本地数据未被删除；完成 V2 恢复收敛前不会保存或切换模板。' : '当前标识本地数据未被删除；请先备份或导出后再处理。',
+    message: buildTemplateRecoveryConfirmMessage_ACU(action, blockingWarning),
+    dangerMessage: requiresConvergence
+      ? '当前标识本地数据未被删除；完成 V2 恢复收敛前不会保存或切换模板。'
+      : '当前标识本地数据未被删除；请先备份或导出后再处理。',
     confirmLabel: '知道了',
     cancelLabel: '关闭',
     confirmVariant: 'primary',

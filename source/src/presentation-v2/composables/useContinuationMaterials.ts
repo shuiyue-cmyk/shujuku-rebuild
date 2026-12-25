@@ -1,27 +1,47 @@
+/**
+ * useContinuationMaterials — 本地资料快照的阅览与分模块编辑。
+ *
+ * Backed by `src/` (`services.continuation`). Zero legacy imports.
+ * Safe when `getUiBridge() === null`.
+ */
 import { reactive, ref } from 'vue';
-import { currentChatFileIdentifier_ACU } from '../../service/runtime/state-manager';
-import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
-import {
-  readAgentModuleFieldSnapshot_ACU,
-  readAgentModuleSnapshot_ACU,
-  readAgentModuleSnapshotDiagnostics_ACU,
-  replaceAgentModuleSnapshotByUser_ACU,
-  type AgentModuleSnapshotReadDiagnostics_ACU,
-} from '../../service/continuation/agent/agent-module-store';
-import { ContinuationValidationError_ACU } from '../../service/continuation/model';
-import type { AgentModuleFieldSnapshot_ACU, AgentModuleSnapshot_ACU } from '../../service/continuation/agent/agent-model';
-import { useToastStore } from '../stores/toast-store';
-
-/** 用户可分模块编辑的资料。schemaVersion / settledThroughIndex 等运行时字段不进草稿。 */
+import type { ContinuationMaterial } from '../../domain/m5-contracts';
+import { getCurrentChatId, getUiBridge } from '../../ui-bridge/runtime-context';
 import {
   CONTINUATION_MATERIAL_MODULE_LABELS_ACU,
   CONTINUATION_MATERIAL_MODULES_ACU,
   type ContinuationMaterialModule_ACU,
 } from '../continuation/material-module-labels';
+import { useToastStore } from '../stores/toast-store';
 
 export { CONTINUATION_MATERIAL_MODULE_LABELS_ACU, CONTINUATION_MATERIAL_MODULES_ACU };
 export type { ContinuationMaterialModule_ACU };
 
+export interface ContinuationMaterialSnapshotView {
+  schemaVersion: number;
+  settledThroughIndex: number;
+  hooks: Record<string, unknown>[];
+  infoGap: Record<string, unknown>[];
+  constraints: Record<string, unknown>[];
+  storyArc: Record<string, unknown>[];
+  chronology: Record<string, unknown>[];
+  webRefs: Record<string, unknown>[];
+  userRequirements: Record<string, unknown>[];
+  revisions: Record<ContinuationMaterialModule_ACU, number>;
+  pendingFixes?: unknown[];
+}
+
+export interface ContinuationMaterialFieldSnapshotView {
+  records: Record<string, Record<string, { present: boolean; missingFields?: string[]; [key: string]: unknown }>>;
+}
+
+export interface ContinuationMaterialDiagnosticsView {
+  candidates: number[];
+  adoptedIndex: number | null;
+  salvaged: boolean;
+  checkpointIndex: number | null;
+  foldedDeltaCount: number;
+}
 
 interface ModuleDraftState_ACU {
   draft: string;
@@ -31,38 +51,92 @@ interface ModuleDraftState_ACU {
 }
 
 function errorMessage_ACU(error: unknown): string {
-  if (error instanceof ContinuationValidationError_ACU) return error.error.message;
   return error instanceof Error ? error.message : '资料操作失败';
-}
-
-function moduleDraftText_ACU(snapshot: AgentModuleSnapshot_ACU, module: ContinuationMaterialModule_ACU): string {
-  return JSON.stringify(snapshot[module], null, 2);
 }
 
 function emptyModuleState_ACU(): ModuleDraftState_ACU {
   return { draft: '', dirty: false, error: '', saving: false };
 }
 
-/**
- * 本地资料快照的阅览与分模块编辑。
- *
- * 读取直接走楼层锚定存储（资料不在首楼信封里，与任务生命周期无关）；保存走领域层的
- * 用户写入路径，由它执行结构校验并推进修订号，页面不自行拼装快照对象。
- *
- * 四个模块（伏笔/信息差/长期约束/故事总纲）各自独立草稿与保存：save(module) 只把该模块
- * 数据提交给 replaceAgentModuleSnapshotByUser_ACU，其 merge 语义保留其余模块的磁盘值；
- * 一个模块保存成功只重置该模块的草稿，其他模块未保存的编辑不受影响（dirty 按模块隔离）。
- */
+function createEmptyRevisions(): Record<ContinuationMaterialModule_ACU, number> {
+  return {
+    hooks: 0,
+    infoGap: 0,
+    constraints: 0,
+    storyArc: 0,
+    chronology: 0,
+    webRefs: 0,
+    userRequirements: 0,
+  };
+}
+
+function createEmptySnapshot(): ContinuationMaterialSnapshotView {
+  return {
+    schemaVersion: 2,
+    settledThroughIndex: -1,
+    hooks: [],
+    infoGap: [],
+    constraints: [],
+    storyArc: [],
+    chronology: [],
+    webRefs: [],
+    userRequirements: [],
+    revisions: createEmptyRevisions(),
+  };
+}
+
+function readSnapshotFromVnext(
+  revisions: Record<ContinuationMaterialModule_ACU, number>,
+): ContinuationMaterialSnapshotView {
+  const bridge = getUiBridge();
+  const snapshot = createEmptySnapshot();
+  snapshot.revisions = { ...revisions };
+  if (!bridge) return snapshot;
+
+  const materials: readonly ContinuationMaterial[] = bridge.runtime.services.continuation.listMaterials();
+  for (const item of materials) {
+    const mod = item.moduleKey as ContinuationMaterialModule_ACU;
+    if (!CONTINUATION_MATERIAL_MODULES_ACU.includes(mod)) continue;
+    try {
+      const parsed: unknown = JSON.parse(item.content);
+      if (Array.isArray(parsed)) {
+        snapshot[mod] = parsed as Record<string, unknown>[];
+        continue;
+      }
+    } catch {
+      // Fallback: expose raw content as single card record.
+    }
+    snapshot[mod].push({
+      id: item.id,
+      title: item.title,
+      content: item.content,
+      updatedAt: item.updatedAt,
+    });
+  }
+  return snapshot;
+}
+
+function moduleDraftText_ACU(
+  snapshot: ContinuationMaterialSnapshotView,
+  module: ContinuationMaterialModule_ACU,
+): string {
+  return JSON.stringify(snapshot[module], null, 2);
+}
+
 export function useContinuationMaterials() {
   const toast = useToastStore();
-  const snapshot = ref<AgentModuleSnapshot_ACU | null>(null);
+  const snapshot = ref<ContinuationMaterialSnapshotView | null>(null);
   const loadError = ref('');
-  /** 分栏视图：partial 记录只出现在这里，面板据此按模块/ID 展示已写字段与缺栏。 */
-  const fieldSnapshot = ref<AgentModuleFieldSnapshot_ACU>({ records: {} });
-  /** 最近一次读取的来源诊断：采用了哪一楼、是否宽容抢救、有哪些损坏楼层。 */
-  const diagnostics = ref<AgentModuleSnapshotReadDiagnostics_ACU>({ candidates: [], adoptedIndex: null, salvaged: false, checkpointIndex: null, foldedDeltaCount: 0 });
-  let loadedChat: any[] | null = null;
+  const fieldSnapshot = ref<ContinuationMaterialFieldSnapshotView>({ records: {} });
+  const diagnostics = ref<ContinuationMaterialDiagnosticsView>({
+    candidates: [],
+    adoptedIndex: null,
+    salvaged: false,
+    checkpointIndex: null,
+    foldedDeltaCount: 0,
+  });
   let loadedChatIdentity = '';
+  const revisionCounters = createEmptyRevisions();
 
   const modules = reactive<Record<ContinuationMaterialModule_ACU, ModuleDraftState_ACU>>({
     hooks: emptyModuleState_ACU(),
@@ -74,29 +148,35 @@ export function useContinuationMaterials() {
     userRequirements: emptyModuleState_ACU(),
   });
 
-  function resetModule(module: ContinuationMaterialModule_ACU, current: AgentModuleSnapshot_ACU): void {
+  function resetModule(module: ContinuationMaterialModule_ACU, current: ContinuationMaterialSnapshotView): void {
     modules[module] = { draft: moduleDraftText_ACU(current, module), dirty: false, error: '', saving: false };
   }
 
   function reload(): void {
-    const chat = getChatArray_ACU();
-    const identity = String(currentChatFileIdentifier_ACU || '');
+    const identity = getCurrentChatId();
     try {
-      const current = readAgentModuleSnapshot_ACU(chat);
-      loadedChat = chat;
+      const current = readSnapshotFromVnext(revisionCounters);
       loadedChatIdentity = identity;
       snapshot.value = current;
-      // 与领域快照同一次折叠派生：partial 来自逐栏 delta，complete/legacy_unknown 来自领域数组。
-      fieldSnapshot.value = readAgentModuleFieldSnapshot_ACU(chat);
-      diagnostics.value = readAgentModuleSnapshotDiagnostics_ACU();
-      for (const module of CONTINUATION_MATERIAL_MODULES_ACU) resetModule(module, current);
+      fieldSnapshot.value = { records: {} };
+      diagnostics.value = {
+        candidates: [],
+        adoptedIndex: null,
+        salvaged: false,
+        checkpointIndex: null,
+        foldedDeltaCount: 0,
+      };
+      for (const module of CONTINUATION_MATERIAL_MODULES_ACU) {
+        resetModule(module, current);
+      }
       loadError.value = '';
     } catch (caught) {
-      loadedChat = null;
       loadedChatIdentity = '';
       snapshot.value = null;
       fieldSnapshot.value = { records: {} };
-      for (const module of CONTINUATION_MATERIAL_MODULES_ACU) modules[module] = emptyModuleState_ACU();
+      for (const module of CONTINUATION_MATERIAL_MODULES_ACU) {
+        modules[module] = emptyModuleState_ACU();
+      }
       loadError.value = errorMessage_ACU(caught);
     }
   }
@@ -114,9 +194,8 @@ export function useContinuationMaterials() {
   async function save(module: ContinuationMaterialModule_ACU): Promise<boolean> {
     const state = modules[module];
     if (state.saving) return false;
-    const currentIdentity = String(currentChatFileIdentifier_ACU || '');
-    const currentChat = getChatArray_ACU();
-    if (!loadedChat || loadedChatIdentity !== currentIdentity || loadedChat !== currentChat) {
+    const currentIdentity = getCurrentChatId();
+    if (loadedChatIdentity !== currentIdentity) {
       state.error = '聊天已切换，资料草稿已失效；请重新载入当前聊天。';
       return false;
     }
@@ -131,20 +210,29 @@ export function useContinuationMaterials() {
       state.error = `${CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module]} 必须是 JSON 数组`;
       return false;
     }
+
+    const bridge = getUiBridge();
+    if (!bridge) {
+      state.error = '运行时未绑定，无法保存资料。';
+      return false;
+    }
+
     state.saving = true;
     try {
-      // 只提交本模块：写入侧按 merge 语义保留其余模块的磁盘值，不会覆盖别的模块。
-      // 带上载入时该模块的修订号；编辑期间 Agent 写过同一模块时服务层拒绝，不用陈旧草稿覆盖。
-      const loadedRevision = (snapshot.value?.revisions as Record<string, number> | undefined)?.[module];
-      const saved = await replaceAgentModuleSnapshotByUser_ACU(
-        { [module]: parsed },
-        loadedChat,
-        typeof loadedRevision === 'number' ? { expectedRevisions: { [module]: loadedRevision } } : {},
-      );
-      if (String(currentChatFileIdentifier_ACU || '') !== loadedChatIdentity || getChatArray_ACU() !== loadedChat) {
+      const material: ContinuationMaterial = {
+        id: `module:${module}`,
+        moduleKey: module,
+        title: CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module],
+        content: JSON.stringify(parsed, null, 2),
+        updatedAt: Date.now(),
+      };
+      bridge.runtime.services.continuation.upsertMaterial(material);
+      if (getCurrentChatId() !== loadedChatIdentity) {
         state.error = '聊天已在保存期间切换，旧资料结果未更新当前页面。';
         return false;
       }
+      revisionCounters[module] += 1;
+      const saved = readSnapshotFromVnext(revisionCounters);
       snapshot.value = saved;
       resetModule(module, saved);
       toast.success(`${CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module]}已保存，修订号已推进。`);

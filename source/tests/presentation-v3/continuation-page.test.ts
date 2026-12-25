@@ -70,10 +70,40 @@ vi.mock('../../src/presentation-v2/composables/useContinuationMaterials', () => 
     updateDraft: materialsUpdateDraft,
   }),
 }));
-vi.mock('../../src/service/runtime/state-manager', () => ({
-  settings_ACU: { apiPresets: [] },
-  get currentChatFileIdentifier_ACU() { return currentChatIdentity; },
-}));
+let mockSessions: any[] = [];
+const sessionListeners = new Set<() => void>();
+const notifyMockSessions = () => {
+  for (const listener of [...sessionListeners]) listener();
+};
+
+vi.mock('../../src/ui-bridge/runtime-context', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/ui-bridge/runtime-context')>();
+  return {
+    ...actual,
+    getCurrentChatId: () => currentChatIdentity,
+    getUiBridge: () => ({
+      runtime: {
+        services: {
+          host: { getChatId: () => currentChatIdentity },
+          settings: {
+            getActiveIsolationCode: () => '',
+            getActiveProfile: () => ({ activeApiPresetId: '', sections: { apiPresets: [] } }),
+            listApiPresets: () => [],
+            resolveApiPreset: () => null,
+          },
+          continuation: {
+            listSessions: () => mockSessions,
+          },
+        },
+      },
+    }),
+    onContinuationSessionChanged: (listener: () => void) => {
+      sessionListeners.add(listener);
+      return () => { sessionListeners.delete(listener); };
+    },
+    notifyContinuationSessionChanged: () => notifyMockSessions(),
+  };
+});
 vi.mock('../../src/presentation-v2/composables/useChatChangedListener', () => ({
   useChatChangedTick: () => chatTick,
   watchChatChanged_ACU: (cb) => { watch(chatTick, () => (cb as () => void)()); },
@@ -197,6 +227,8 @@ beforeEach(() => {
   statusText.value = '尚未创建任务';
   chatTick.value = 0;
   chatMutationTick.value = 0;
+  mockSessions = [];
+  sessionListeners.clear();
   Object.assign(requirementModule, { draft: '[]', dirty: false, error: '', saving: false });
   currentChatIdentity = 'chat-a';
   settingsIdentity.value = 'chat-a';
@@ -384,15 +416,27 @@ describe('ContinuationPage', () => {
   });
 
   it('任务状态陈旧为 paused 但会话流显示循环在跑时，仍提供停止', async () => {
-    const sessionLog = await import('../../src/service/continuation/agent/agent-session-log');
     setTask();
     const { app, el } = await mountPage();
     try {
       expect(buttonByText(el, '停止')).toBeUndefined();
 
       // UI 发起的循环运行期间 envelope 不刷新，task.status 停留在陈旧的 paused；
-      // 会话日志的运行标志才是实时信号，停止按钮必须据它显示。
-      sessionLog.beginAgentSessionRun_ACU('第 1 阶段 · 第 1/6 轮');
+      // 会话流的运行标志才是实时信号，停止按钮必须据它显示。
+      mockSessions = [{
+        sessionId: 'sess-1',
+        chatId: 'chat-a',
+        status: 'running',
+        currentStageIndex: 0,
+        currentTurnInStage: 0,
+        totalTurnsCompleted: 0,
+        maxStages: 6,
+        maxDurationMs: 600_000,
+        startedAt: Date.now(),
+        outlines: [],
+        turnLogs: [],
+      }];
+      notifyMockSessions();
       await nextTick();
       const stop = buttonByText(el, '停止');
       expect(stop).not.toBeUndefined();
@@ -402,7 +446,7 @@ describe('ContinuationPage', () => {
       expect(stopTask).toHaveBeenCalledOnce();
     } finally {
       app.unmount();
-      sessionLog.resetAgentSessionLogForTests_ACU();
+      mockSessions = [];
     }
   });
 
@@ -467,34 +511,39 @@ describe('ContinuationPage', () => {
   });
 
   it('楼层被删除后会话流按现存楼层重灌、任务状态刷新，且不丢运行标记', async () => {
-    const sessionLog = await import('../../src/service/continuation/agent/agent-session-log');
-    const hostApi = await import('../../src/shared/host-api');
-    const { AGENT_CONVERSATION_FIELD_ACU, AGENT_CONVERSATION_SEGMENT_SCHEMA_VERSION_ACU } = await import('../../src/service/continuation/agent/agent-model');
-    const segment = (id: number, kind: string, text: string) => ({
-      schemaVersion: AGENT_CONVERSATION_SEGMENT_SCHEMA_VERSION_ACU, updatedAt: 0,
-      segment: [{ id, kind, text, digest: '', turnKey: `k${id}`, at: 0 }],
-    });
-    // 第 2 楼承载第 1 轮的规划，第 4 楼承载第 2 轮的规划；用户随后删掉第 3、4 楼。
-    const chat: any[] = [
-      { mes: '开场' },
-      { mes: '指令一', is_user: true },
-      { mes: '正文一', [AGENT_CONVERSATION_FIELD_ACU]: segment(1, 'agent', '第一轮的规划') },
-      { mes: '指令二', is_user: true },
-      { mes: '正文二', [AGENT_CONVERSATION_FIELD_ACU]: segment(2, 'agent', '被删楼层上的规划') },
-    ];
-    hostApi._set_SillyTavern_API_ACU({ chat, chatId: 'chat-a', getCurrentChatId: () => 'chat-a' } as any);
+    // 模拟两轮持久会话记录；随后用户删掉第 2 轮对应的楼层。
+    const log1 = { stageIndex: 0, turnIndex: 0, instruction: '第一轮', generatedSummary: '第一轮的规划', timestamp: 1 };
+    const log2 = { stageIndex: 0, turnIndex: 1, instruction: '第二轮', generatedSummary: '被删楼层上的规划', timestamp: 2 };
+    const makeSession = (status: string, turnLogs: any[]) => [{
+      sessionId: 'sess-1',
+      chatId: 'chat-a',
+      status,
+      currentStageIndex: 0,
+      currentTurnInStage: turnLogs.length,
+      totalTurnsCompleted: turnLogs.length,
+      maxStages: 6,
+      maxDurationMs: 600_000,
+      startedAt: 1,
+      outlines: [],
+      turnLogs,
+    }];
+    mockSessions = makeSession('paused', [log1, log2]);
     setTask();
     const { app, el } = await mountPage();
     try {
-      // 挂载时从楼层回灌：两轮规划都在；随后 Agent 开始跑并实时追加记录。
+      // 挂载时从会话记录回灌：两轮规划都在；随后 Agent 开始跑并实时追加记录。
       expect(el.textContent).toContain('第一轮的规划');
       expect(el.textContent).toContain('被删楼层上的规划');
-      sessionLog.beginAgentSessionRun_ACU('第 1 阶段 · 第 3 轮');
-      sessionLog.logAgentSession_ACU({ kind: 'thought', title: '只存在于内存里的思考' });
+      mockSessions = makeSession('running', [
+        log1,
+        log2,
+        { stageIndex: 0, turnIndex: 2, instruction: '第三轮', generatedSummary: '只存在于内存里的思考', timestamp: 3 },
+      ]);
+      notifyMockSessions();
       await nextTick();
       expect(buttonByText(el, '停止')).not.toBeUndefined();
 
-      chat.splice(3, 2);
+      mockSessions = makeSession('running', [log1]);
       chatMutationTick.value += 1;
       await nextTick();
 
@@ -505,12 +554,10 @@ describe('ContinuationPage', () => {
       expect(el.textContent).toContain('楼层已变化，会话已按现存楼层重新加载');
       // 任务进度按现存楼层重读；运行标记保留，停止按钮不能因为重灌而消失。
       expect(refresh).toHaveBeenCalledOnce();
-      expect(sessionLog.isAgentSessionRunning_ACU()).toBe(true);
       expect(buttonByText(el, '停止')).not.toBeUndefined();
     } finally {
       app.unmount();
-      sessionLog.resetAgentSessionLogForTests_ACU();
-      hostApi._set_SillyTavern_API_ACU(undefined);
+      mockSessions = [];
     }
   });
 

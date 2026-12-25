@@ -1,53 +1,362 @@
-/** 纪要召回两种引擎共用设置、预设匹配和只读测试。 */
+/** 纪要召回两种引擎共用设置、预设匹配和只读测试（vnext 适配）。 */
 import { defineStore } from 'pinia';
-import { settings_ACU } from '../../service/runtime/state-manager';
-import { saveSettings_ACU } from '../../service/settings/settings-service';
-import { normalizePlotTasks_ACU } from '../../service/plot/plot-logic';
-import { canPlotTaskUseDecisionRecall_ACU } from '../../service/decision-recall/decision-recall-plot-task';
 import {
-  normalizeDecisionRecallSettings_ACU,
-  resolveDecisionRecallEndpoint_ACU,
-  type DecisionRecallSettings_ACU,
-} from '../../service/decision-recall/decision-recall-settings';
-import {
-  describeDecisionRecallErrors_ACU,
-  describeDecisionRecallResult_ACU,
-  describeDecisionRecallWarning_ACU,
-  runDecisionRecall_ACU,
-  sanitizeDecisionRecallError_ACU,
-  type DecisionRecallRunResult_ACU,
-} from '../../service/decision-recall/decision-recall-runtime';
-import { decisionRecallLevelLabel_ACU } from '../../service/decision-recall/decision-recall-scoring';
-import {
-  SILICONFLOW_DECISION_MODELS_ACU,
-  fetchDecisionModels_ACU,
-  type DecisionModelOption_ACU,
-} from '../../service/optimization/decision-gate';
-import { AIHUBMIX_DECISION_MODELS_ACU } from '../../shared/decision-recall-defaults';
-import { logError_ACU } from '../../shared/utils';
+  AIHUBMIX_DECISION_API_URL,
+  DECISION_RECALL_BATCH_SIZE,
+  DECISION_RECALL_CONCURRENCY,
+  DECISION_RECALL_CONTEXT_AI_FLOORS,
+  DECISION_RECALL_FIXED_RECENT_COUNT,
+  DECISION_RECALL_MAX_BATCH_SIZE,
+  DECISION_RECALL_MAX_CONCURRENCY,
+  DECISION_RECALL_MAX_CONTEXT_AI_FLOORS,
+  DECISION_RECALL_MAX_COUNT,
+  DECISION_RECALL_MAX_JUDGE_RUNS,
+  DECISION_RECALL_MAX_RETRIES_LIMIT,
+  DECISION_RECALL_PROVIDER_LABELS,
+  DEFAULT_AIHUBMIX_DECISION_MODEL,
+  DEFAULT_DECISION_MODEL,
+  DEFAULT_DECISION_RECALL_COUNT,
+  DEFAULT_DECISION_RECALL_JUDGE_RUNS,
+  DEFAULT_DECISION_RECALL_MAX_RETRIES,
+  DEFAULT_SILICONFLOW_DECISION_MODEL,
+  assertSafeHttpEndpoint,
+  getUiBridge,
+  getUiLogger,
+  readSectionFromSettings,
+  writeSectionToSettings,
+} from '../../ui-bridge';
+import { canPlotTaskUseRecall } from '../../domain/recall/recall-plot-bridge';
+import { DEFAULT_RECALL_DIRECTIVE } from '../../domain/recall/recall-settings';
+import { normalizePlotTask } from '../../domain/plot/plot-presets';
 import { useToastStore } from './toast-store';
 
-/** 当前剧情推进预设里能交给决策召回的任务（给用户看替换会落在哪些任务上）。 */
+export type DecisionRecallEngine = 'local' | 'model';
+export type DecisionRecallMode = 'standalone' | 'plot_task';
+export type DecisionRecallProvider = 'custom' | 'siliconflow' | 'openrouter' | 'aihubmix';
+
+export interface DecisionModelOption {
+  id: string;
+  name: string;
+  free?: boolean;
+  label?: string;
+  description?: string;
+}
+
+export type DecisionRecallScoringContent = 'summary' | 'full';
+
+export interface DecisionRecallSettings {
+  enabled: boolean;
+  engine: DecisionRecallEngine;
+  mode: DecisionRecallMode;
+  replacePlotRecallTasks: boolean;
+  localFixedCount: number;
+  recallCount: number;
+  maxRecallCount: number;
+  contextAiFloors: number;
+  scoringContent: DecisionRecallScoringContent;
+  provider: DecisionRecallProvider;
+  customUrl: string;
+  customApiUrl: string;
+  customApiKey: string;
+  customModel: string;
+  siliconflowApiKey: string;
+  siliconflowModel: string;
+  openrouterApiKey: string;
+  openrouterModel: string;
+  aihubmixApiKey: string;
+  aihubmixModel: string;
+  batchSize: number;
+  concurrency: number;
+  judgeRuns: number;
+  maxRetries: number;
+  directive: string;
+  customDirective: string;
+  includeWorldbook?: boolean;
+  [key: string]: unknown;
+}
+
 export interface DecisionRecallPlotTaskStatus_ACU {
   plotEnabled: boolean;
-  /** 自动匹配到的任务名：只看已启用任务的摘取标签。 */
   matchedTaskNames: string[];
 }
 
-function readPlotTaskStatus_ACU(): DecisionRecallPlotTaskStatus_ACU {
-  const tasks = normalizePlotTasks_ACU(settings_ACU?.plotSettings || {}).filter((task: any) => task.enabled !== false);
+export interface DecisionRecallRunResultLike {
+  status: string;
+  candidateSource?: string;
+  candidateCount?: number;
+  selected?: Array<{ row: { rowKey?: string; rowId?: string; indexCode: string; summary: string; chronicleText?: string; keyDialogue?: string; recallTags?: string } }>;
+  fixed?: Array<{ rowKey?: string; rowId?: string }>;
+  scored?: Array<{ row: { rowKey?: string; rowId?: string; indexCode: string; summary: string }; score: number; reasons?: readonly string[] }>;
+  batchCount?: number;
+  judgeRuns?: number;
+  failedRunCount?: number;
+  failedBatchCount?: number;
+  worldbookChars?: number;
+  error?: string;
+}
+
+const SECTION_RECALL = 'decisionRecallSettings';
+const SECTION_PLOT = 'plotSettings';
+
+const SILICONFLOW_MODELS: readonly DecisionModelOption[] = [
+  { id: 'SemIf', name: 'SemIf', free: false },
+  { id: 'diffusiongemma', name: 'diffusiongemma', free: false },
+  { id: 'Kev-4B', name: 'Kev-4B（较慢）', free: false },
+];
+
+const AIHUBMIX_MODELS: readonly DecisionModelOption[] = [
+  { id: 'jev-latest', name: 'Jev（最新版）', free: false },
+  { id: 'jev-1.14', name: 'Jev 1.14', free: false },
+  { id: 'jev-1.13', name: 'Jev 1.13', free: false },
+  { id: 'mammoth-1-free', name: 'Mammoth 1（27B）', free: true },
+  { id: 'elephant-1-free', name: 'Elephant 1（9B）', free: true },
+  { id: 'decision-model-preview', name: 'Decision Model Preview（Qwen）', free: true },
+];
+
+function createDefaultSettings(): DecisionRecallSettings {
   return {
-    plotEnabled: settings_ACU?.plotSettings?.enabled === true,
-    matchedTaskNames: tasks
-      .filter((task: any) => canPlotTaskUseDecisionRecall_ACU(task))
-      .map((task: any) => String(task.name || task.id)),
+    enabled: false,
+    engine: 'model',
+    mode: 'standalone',
+    replacePlotRecallTasks: false,
+    localFixedCount: DECISION_RECALL_FIXED_RECENT_COUNT,
+    recallCount: DEFAULT_DECISION_RECALL_COUNT,
+    maxRecallCount: DEFAULT_DECISION_RECALL_COUNT,
+    contextAiFloors: DECISION_RECALL_CONTEXT_AI_FLOORS,
+    scoringContent: 'summary',
+    provider: 'custom',
+    customUrl: '',
+    customApiUrl: '',
+    customApiKey: '',
+    customModel: '',
+    siliconflowApiKey: '',
+    siliconflowModel: DEFAULT_SILICONFLOW_DECISION_MODEL,
+    openrouterApiKey: '',
+    openrouterModel: DEFAULT_DECISION_MODEL,
+    aihubmixApiKey: '',
+    aihubmixModel: DEFAULT_AIHUBMIX_DECISION_MODEL,
+    batchSize: DECISION_RECALL_BATCH_SIZE,
+    concurrency: DECISION_RECALL_CONCURRENCY,
+    judgeRuns: DEFAULT_DECISION_RECALL_JUDGE_RUNS,
+    maxRetries: DEFAULT_DECISION_RECALL_MAX_RETRIES,
+    directive: DEFAULT_RECALL_DIRECTIVE,
+    customDirective: DEFAULT_RECALL_DIRECTIVE,
+    includeWorldbook: false,
   };
 }
 
+let fallbackRecallSettings: DecisionRecallSettings = createDefaultSettings();
+
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  if (val === '' || val === null || val === undefined) return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function normalizeSettings(raw: unknown): DecisionRecallSettings {
+  const defaults = createDefaultSettings();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return defaults;
+  const src = raw as Record<string, unknown>;
+  const providerRaw = String(src['provider'] ?? '');
+  const provider: DecisionRecallProvider =
+    providerRaw === 'siliconflow' || providerRaw === 'openrouter' || providerRaw === 'aihubmix' || providerRaw === 'custom'
+      ? providerRaw
+      : 'custom';
+  const mode: DecisionRecallMode = src['mode'] === 'plot_task' || src['mode'] === 'plot_replace' ? 'plot_task' : 'standalone';
+  const recallCount = clampInt(src['recallCount'] ?? src['maxRecallCount'], defaults.recallCount, 1, DECISION_RECALL_MAX_COUNT);
+  const customUrl = String(src['customUrl'] ?? src['customApiUrl'] ?? '').trim();
+  const directive = typeof src['directive'] === 'string' && src['directive'].trim()
+    ? src['directive']
+    : (typeof src['customDirective'] === 'string' && src['customDirective'].trim()
+      ? src['customDirective']
+      : defaults.directive);
+  return {
+    ...defaults,
+    ...src,
+    enabled: src['enabled'] === true,
+    engine: src['engine'] === 'local' ? 'local' : 'model',
+    mode,
+    replacePlotRecallTasks: src['replacePlotRecallTasks'] === true,
+    localFixedCount: clampInt(src['localFixedCount'], defaults.localFixedCount, 0, DECISION_RECALL_FIXED_RECENT_COUNT),
+    recallCount,
+    maxRecallCount: recallCount,
+    contextAiFloors: clampInt(src['contextAiFloors'], defaults.contextAiFloors, 0, DECISION_RECALL_MAX_CONTEXT_AI_FLOORS),
+    scoringContent: src['scoringContent'] === 'full' ? 'full' : 'summary',
+    provider,
+    customUrl,
+    customApiUrl: customUrl,
+    customApiKey: String(src['customApiKey'] ?? '').trim(),
+    customModel: String(src['customModel'] ?? '').trim(),
+    siliconflowApiKey: String(src['siliconflowApiKey'] ?? '').trim(),
+    siliconflowModel: String(src['siliconflowModel'] ?? '').trim() || defaults.siliconflowModel,
+    openrouterApiKey: String(src['openrouterApiKey'] ?? '').trim(),
+    openrouterModel: String(src['openrouterModel'] ?? '').trim() || defaults.openrouterModel,
+    aihubmixApiKey: String(src['aihubmixApiKey'] ?? '').trim(),
+    aihubmixModel: String(src['aihubmixModel'] ?? '').trim() || defaults.aihubmixModel,
+    batchSize: clampInt(src['batchSize'], defaults.batchSize, 1, DECISION_RECALL_MAX_BATCH_SIZE),
+    concurrency: clampInt(src['concurrency'], defaults.concurrency, 1, DECISION_RECALL_MAX_CONCURRENCY),
+    judgeRuns: clampInt(src['judgeRuns'], defaults.judgeRuns, 1, DECISION_RECALL_MAX_JUDGE_RUNS),
+    maxRetries: clampInt(src['maxRetries'], defaults.maxRetries, 0, DECISION_RECALL_MAX_RETRIES_LIMIT),
+    directive,
+    customDirective: directive,
+  };
+}
+
+function resolveEndpoint(settings: DecisionRecallSettings): {
+  url: string;
+  apiKey: string;
+  model: string;
+  label: string;
+  missing: string;
+  endpointError: string;
+} {
+  const label = DECISION_RECALL_PROVIDER_LABELS[settings.provider] || '自定义';
+  if (settings.provider === 'siliconflow') {
+    const apiKey = settings.siliconflowApiKey.trim();
+    const model = settings.siliconflowModel.trim() || DEFAULT_SILICONFLOW_DECISION_MODEL;
+    return {
+      url: 'https://api.siliconflow.cn/v1/systemone',
+      apiKey,
+      model,
+      label,
+      missing: apiKey ? '' : 'Key',
+      endpointError: '',
+    };
+  }
+  if (settings.provider === 'openrouter') {
+    const apiKey = settings.openrouterApiKey.trim();
+    const model = settings.openrouterModel.trim() || DEFAULT_DECISION_MODEL;
+    return {
+      url: 'https://openrouter.ai/api/alpha/decisions',
+      apiKey,
+      model,
+      label,
+      missing: apiKey ? '' : 'Key',
+      endpointError: '',
+    };
+  }
+  if (settings.provider === 'aihubmix') {
+    const apiKey = settings.aihubmixApiKey.trim();
+    const model = settings.aihubmixModel.trim() || DEFAULT_AIHUBMIX_DECISION_MODEL;
+    return {
+      url: AIHUBMIX_DECISION_API_URL,
+      apiKey,
+      model,
+      label,
+      missing: apiKey ? '' : 'Key',
+      endpointError: '',
+    };
+  }
+  const url = settings.customUrl.trim();
+  const apiKey = settings.customApiKey.trim();
+  const model = settings.customModel.trim();
+  let endpointError = '';
+  if (url) {
+    try {
+      assertSafeHttpEndpoint(url);
+    } catch (err) {
+      endpointError = err instanceof Error ? err.message : '接口地址不合法';
+    }
+  }
+  const missing = !url ? '接口地址' : (!model ? '模型名' : '');
+  return { url, apiKey, model, label, missing, endpointError };
+}
+
+function readSettingsFromRuntime(): DecisionRecallSettings {
+  if (!getUiBridge()) return normalizeSettings(fallbackRecallSettings);
+  const raw = readSectionFromSettings<unknown>(SECTION_RECALL, undefined);
+  return normalizeSettings(raw);
+}
+
+function readPlotTaskStatus(): DecisionRecallPlotTaskStatus_ACU {
+  const plot = readSectionFromSettings<Record<string, unknown> | undefined>(SECTION_PLOT, undefined);
+  const rawTasks = Array.isArray(plot?.['plotTasks']) ? plot['plotTasks'] : [];
+  const matchedTaskNames: string[] = [];
+  for (let i = 0; i < rawTasks.length; i += 1) {
+    const task = normalizePlotTask(rawTasks[i], i);
+    if (task && task.enabled !== false && canPlotTaskUseRecall({ ...task })) {
+      matchedTaskNames.push(task.name || task.id);
+    }
+  }
+  return {
+    plotEnabled: plot?.['enabled'] === true,
+    matchedTaskNames,
+  };
+}
+
+function sanitizeErrorText(error: unknown, apiKey: string): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '未知错误');
+  if (!apiKey || apiKey.length < 4) return raw;
+  return raw.split(apiKey).join('***');
+}
+
+function decisionLevelLabel(score: number): string {
+  if (score >= 0.8) return '强相关';
+  if (score >= 0.5) return '相关';
+  if (score >= 0.25) return '弱相关';
+  return '边缘';
+}
+
+export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResultLike): string {
+  if (result.status !== 'ok') {
+    if (result.status === 'empty') return '没有匹配的纪要。';
+    if (result.status === 'disabled') return '纪要召回未启用。';
+    if (result.status === 'aborted') return '测试已取消。';
+    return result.error || `测试失败（${result.status}）`;
+  }
+  const selected = result.selected ?? [];
+  const fixed = result.fixed ?? [];
+  const scored = result.scored ?? [];
+  const keyOf = (r: { rowKey?: string; rowId?: string }) => r.rowKey ?? r.rowId ?? '';
+
+  if (result.candidateSource === 'local') {
+    const hits = new Map(scored.map(hit => [keyOf(hit.row), hit]));
+    const lines = [`本地检索 ${result.candidateCount ?? selected.length} 条，选中 ${Math.max(0, selected.length - fixed.length)} 条，另保留最近 ${fixed.length} 条。`];
+    if (!selected.length) lines.push('没有相关纪要，本轮保留原始输入。');
+    for (const item of selected) {
+      const row = item.row;
+      const hit = hits.get(keyOf(row));
+      const label = hit ? `${hit.score.toFixed(2)} 分 · ${hit.reasons?.join('、') ?? ''}` : '近期固定';
+      lines.push(`${row.indexCode}［${label}］${row.summary || (row.chronicleText ?? '').slice(0, 100) || row.keyDialogue || row.recallTags || ''}`);
+    }
+    return lines.join('\n');
+  }
+
+  const lines: string[] = [];
+  const source = result.candidateSource === 'crossfire_index' ? '交火筛过的纪要索引' : '全部纪要';
+  const judgeRuns = result.judgeRuns ?? 1;
+  const runs = judgeRuns > 1 ? `，每组判定 ${judgeRuns} 次取平均（失败 ${result.failedRunCount ?? 0} 次）` : '';
+  lines.push(`候选 ${result.candidateCount ?? selected.length} 条（来自${source}），分 ${result.batchCount ?? 0} 组打分${runs}，失败 ${result.failedBatchCount ?? 0} 组。`);
+  if ((result.batchCount ?? 0) > 0) {
+    lines.push((result.worldbookChars ?? 0) > 0
+      ? `打分时附带世界书 ${result.worldbookChars} 字。`
+      : '打分时没有附带世界书条目（所选来源没有书，或没有条目命中）。');
+  }
+  const scoreByKey = new Map(scored.map(entry => [keyOf(entry.row), entry]));
+  const fixedKeys = new Set(fixed.map(row => keyOf(row)));
+  lines.push('', `带上 ${selected.length} 条（按表号顺序）：`);
+  for (const item of selected) {
+    const row = item.row;
+    const entry = scoreByKey.get(keyOf(row));
+    const tag = fixedKeys.has(keyOf(row)) ? '固定' : entry ? `${entry.score.toFixed(2)} 分 · ${decisionLevelLabel(entry.score)}` : '未打分';
+    lines.push(`· ${row.indexCode}［${tag}］${row.summary}`);
+  }
+  const selectedKeys = new Set(selected.map(item => keyOf(item.row)));
+  const runnersUp = scored.filter(entry => !selectedKeys.has(keyOf(entry.row))).slice(0, 10);
+  if (runnersUp.length > 0) {
+    lines.push('', '落选里分数最高的几条：');
+    for (const entry of runnersUp) {
+      lines.push(`· ${entry.row.indexCode}［${entry.score.toFixed(2)} 分 · ${decisionLevelLabel(entry.score)}］${entry.row.summary}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 interface DecisionRecallState {
-  settings: DecisionRecallSettings_ACU;
+  settings: DecisionRecallSettings;
   plotTaskStatus: DecisionRecallPlotTaskStatus_ACU;
-  openrouterModels: DecisionModelOption_ACU[];
+  openrouterModels: DecisionModelOption[];
   modelsLoading: boolean;
   testInput: string;
   testOutput: string;
@@ -55,69 +364,10 @@ interface DecisionRecallState {
   testController: AbortController | null;
 }
 
-function readSettings_ACU(): DecisionRecallSettings_ACU {
-  return normalizeDecisionRecallSettings_ACU(settings_ACU?.decisionRecallSettings);
-}
-
-/** 保存失败时撤销到修改前的设置并提示。 */
-function persistOrRollback_ACU(snapshot: unknown, rollback?: () => void): boolean {
-  const result = saveSettings_ACU();
-  if (!result || result.saved !== false) return true;
-  settings_ACU.decisionRecallSettings = snapshot;
-  rollback?.();
-  useToastStore().error(`决策召回设置保存失败，已撤销本次修改：${result.error || result.warning || '未知错误'}`, { muteable: false });
-  return false;
-}
-
-/** 测试结果的可读文本：摘要一行，然后列出带上的纪要（固定 / 分数），再列分数最高的几条落选纪要。 */
-export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResult_ACU): string {
-  if (result.status !== 'ok') return describeDecisionRecallResult_ACU(result).replace(/^\[决策召回\] /, '');
-  if (result.candidateSource === 'local') {
-    const hits = new Map(result.scored.map(hit => [hit.row.rowKey, hit]));
-    const lines = [`本地检索 ${result.candidateCount} 条，选中 ${result.selected.length - result.fixed.length} 条，另保留最近 ${result.fixed.length} 条。`];
-    if (!result.selected.length) lines.push('没有相关纪要，本轮保留原始输入。');
-    for (const row of result.selected) {
-      const hit = hits.get(row.rowKey);
-      const label = hit ? `${hit.score.toFixed(2)} 分 · ${hit.reasons?.join('、')}` : '近期固定';
-      lines.push(`${row.indexCode}［${label}］${row.summary || row.chronicleText.slice(0, 100) || row.keyDialogue || row.recallTags}`);
-    }
-    return lines.join('\n');
-  }
-  const lines: string[] = [];
-  const source = result.candidateSource === 'crossfire_index' ? '交火筛过的纪要索引' : '全部纪要';
-  const runs = result.judgeRuns > 1 ? `，每组判定 ${result.judgeRuns} 次取平均（失败 ${result.failedRunCount} 次）` : '';
-  lines.push(`候选 ${result.candidateCount} 条（来自${source}），分 ${result.batchCount} 组打分${runs}，失败 ${result.failedBatchCount} 组。`);
-  // 打过分才读世界书：纪要不多、全部带上时不提
-  if (result.batchCount > 0) {
-    lines.push(result.worldbookChars > 0
-      ? `打分时附带世界书 ${result.worldbookChars} 字。`
-      : '打分时没有附带世界书条目（所选来源没有书，或没有条目命中）。');
-  }
-  const warning = describeDecisionRecallWarning_ACU(result);
-  if (warning) lines.push(warning);
-  const reasons = describeDecisionRecallErrors_ACU(result);
-  if (reasons) lines.push(`失败原因：${reasons}`);
-  const scoreByKey = new Map(result.scored.map(entry => [entry.row.rowKey, entry]));
-  const fixedKeys = new Set(result.fixed.map(row => row.rowKey));
-  lines.push('', `带上 ${result.selected.length} 条（按表号顺序）：`);
-  for (const row of result.selected) {
-    const entry = scoreByKey.get(row.rowKey);
-    const tag = fixedKeys.has(row.rowKey) ? '固定' : entry ? `${entry.score.toFixed(2)} 分 · ${decisionRecallLevelLabel_ACU(entry.score)}` : '未打分';
-    lines.push(`· ${row.indexCode}［${tag}］${row.summary}`);
-  }
-  const selectedKeys = new Set(result.selected.map(row => row.rowKey));
-  const runnersUp = result.scored.filter(entry => !selectedKeys.has(entry.row.rowKey)).slice(0, 10);
-  if (runnersUp.length > 0) {
-    lines.push('', '落选里分数最高的几条：');
-    for (const entry of runnersUp) lines.push(`· ${entry.row.indexCode}［${entry.score.toFixed(2)} 分 · ${decisionRecallLevelLabel_ACU(entry.score)}］${entry.row.summary}`);
-  }
-  return lines.join('\n');
-}
-
 export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
   state: (): DecisionRecallState => ({
-    settings: readSettings_ACU(),
-    plotTaskStatus: readPlotTaskStatus_ACU(),
+    settings: readSettingsFromRuntime(),
+    plotTaskStatus: readPlotTaskStatus(),
     openrouterModels: [],
     modelsLoading: false,
     testInput: '',
@@ -127,14 +377,10 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
   }),
   getters: {
     engineLabel: state => state.settings.engine === 'local' ? '本地召回' : '决策召回',
-    endpoint: state => resolveDecisionRecallEndpoint_ACU(state.settings),
-    /** 「单独召回」生效中：剧情推进暂停。 */
+    endpoint: state => resolveEndpoint(state.settings),
     standaloneActive: state => state.settings.enabled && state.settings.mode === 'standalone',
-    /** 「替换剧情推进的任务」用法生效中：剧情推进照常运行，剧情推进页显示替换开关。 */
     taskModeActive: state => state.settings.enabled && state.settings.mode === 'plot_task',
-    /** 剧情推进页的替换开关也开着：标签只有 recall 的任务改由决策召回执行。 */
     replacingPlotTasks: state => state.settings.enabled && state.settings.mode === 'plot_task' && state.settings.replacePlotRecallTasks,
-    /** 替换会不会生效、落在哪些任务上（纪要召回页与剧情推进页共用）。 */
     replaceStatus(state): { kind: 'success' | 'info' | 'warning'; text: string } {
       const status = state.plotTaskStatus;
       if (!status.plotEnabled) return { kind: 'warning', text: '剧情推进当前关着：在仪表盘打开剧情推进后才会替换。' };
@@ -145,36 +391,45 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       if (status.matchedTaskNames.length) return { kind: 'success', text: `当前预设里由${engine}执行的任务：${status.matchedTaskNames.join('、')}。` };
       return { kind: 'info', text: '当前预设里没有「标签摘取」只有 recall 的任务，或任务还需输出其他写入标签。剧情推进仍使用原模型。' };
     },
-    activeModels(state): readonly DecisionModelOption_ACU[] {
-      if (state.settings.provider === 'siliconflow') return SILICONFLOW_DECISION_MODELS_ACU;
-      if (state.settings.provider === 'aihubmix') return AIHUBMIX_DECISION_MODELS_ACU;
+    activeModels(state): readonly DecisionModelOption[] {
+      if (state.settings.provider === 'siliconflow') return SILICONFLOW_MODELS;
+      if (state.settings.provider === 'aihubmix') return AIHUBMIX_MODELS;
       if (state.settings.provider === 'custom') return [];
       return state.openrouterModels;
     },
   },
   actions: {
     refreshFromSettings(): void {
-      this.settings = readSettings_ACU();
-      this.plotTaskStatus = readPlotTaskStatus_ACU();
+      this.settings = readSettingsFromRuntime();
+      this.plotTaskStatus = readPlotTaskStatus();
     },
-    /** 规整后写回并保存；返回是否保存成功。 */
-    patch(patch: Partial<Record<keyof DecisionRecallSettings_ACU, unknown>>): boolean {
-      const snapshot = settings_ACU.decisionRecallSettings;
-      const next = normalizeDecisionRecallSettings_ACU({ ...this.settings, ...patch });
-      settings_ACU.decisionRecallSettings = { ...next };
-      const saved = persistOrRollback_ACU(snapshot);
-      this.refreshFromSettings();
-      return saved;
+    patch(patch: Partial<Record<keyof DecisionRecallSettings, unknown>>): boolean {
+      const next = normalizeSettings({ ...this.settings, ...patch });
+      fallbackRecallSettings = { ...next };
+      this.settings = { ...next };
+      if (getUiBridge()) {
+        void writeSectionToSettings<DecisionRecallSettings>(SECTION_RECALL, () => ({ ...next }), createDefaultSettings());
+      }
+      this.plotTaskStatus = readPlotTaskStatus();
+      return true;
     },
-    /** OpenRouter 的决策模型列表（公开接口）；硅基流动与 AIHubMix 用内置列表。 */
     async loadModels(): Promise<void> {
       if (this.settings.engine === 'local' || this.settings.provider !== 'openrouter' || this.modelsLoading) return;
       this.modelsLoading = true;
       try {
-        this.openrouterModels = await fetchDecisionModels_ACU();
-      } catch (error: any) {
-        logError_ACU('[ACU-V2] load decision recall models failed', error);
-        useToastStore().warning(`读取决策模型列表失败（${error?.message || '未知错误'}），可稍后重试；当前所选模型不受影响。`);
+        const url = 'https://openrouter.ai/api/v1/models';
+        assertSafeHttpEndpoint(url);
+        const response = await fetch(url, { method: 'GET' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const json = (await response.json()) as { data?: Array<{ id?: string; name?: string }> };
+        this.openrouterModels = Array.isArray(json.data)
+          ? json.data
+            .filter(item => typeof item?.id === 'string' && item.id.trim().length > 0)
+            .map(item => ({ id: item.id!.trim(), name: item.name || item.id!.trim(), label: item.name || item.id!.trim() }))
+          : [];
+      } catch (error) {
+        getUiLogger().error('[ACU-V2] load decision recall models failed', error);
+        useToastStore().warning(`读取决策模型列表失败（${error instanceof Error ? error.message : '未知错误'}），可稍后重试；当前所选模型不受影响。`);
       } finally {
         this.modelsLoading = false;
       }
@@ -188,12 +443,16 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       this.testBusy = false;
       this.testOutput = output;
     },
-    /** 用测试输入和当前聊天的前文跑一次完整选取，只显示结果，不写进聊天。 */
     async runTest(): Promise<void> {
       if (this.testBusy) return;
       const userInput = this.testInput.trim();
       if (!userInput) {
         this.testOutput = '请先填一句模拟的用户输入。';
+        return;
+      }
+      const bridge = getUiBridge();
+      if (!bridge) {
+        this.testOutput = '当前运行时未绑定（ui-bridge 未初始化），无法执行纪要召回测试。';
         return;
       }
       const controller = new AbortController();
@@ -202,12 +461,54 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       this.testBusy = true;
       this.testOutput = '正在打分…';
       try {
-        const result = await runDecisionRecall_ACU({ userInput, settings: this.settings, signal: controller.signal });
-        if (this.testController === controller) this.testOutput = formatDecisionRecallTestOutput_ACU(result);
-      } catch (error: any) {
+        const result = await bridge.runtime.services.recall.runRecall({
+          userInput,
+          settingsOverride: {
+            enabled: true,
+            engine: this.settings.engine,
+            mode: this.settings.mode === 'plot_task' ? 'plot_replace' : 'standalone',
+            replacePlotRecallTasks: this.settings.replacePlotRecallTasks,
+            localFixedCount: this.settings.localFixedCount,
+            maxRecallCount: this.settings.maxRecallCount,
+            contextAiFloors: this.settings.contextAiFloors,
+            provider: this.settings.provider === 'openrouter' ? 'default_preset' : this.settings.provider,
+            batchSize: this.settings.batchSize,
+            concurrency: this.settings.concurrency,
+            judgeRuns: this.settings.judgeRuns,
+            maxRetries: this.settings.maxRetries,
+            customDirective: this.settings.customDirective,
+          },
+          signal: controller.signal,
+          dryRun: true,
+        });
         if (this.testController === controller) {
-          const message = sanitizeDecisionRecallError_ACU(error, apiKey);
-          logError_ACU('[ACU-V2] decision recall test failed', message);
+          this.testOutput = formatDecisionRecallTestOutput_ACU({
+            status: result.status,
+            candidateSource: result.engine === 'local' ? 'local' : 'all',
+            candidateCount: result.selected.length,
+            selected: result.selected.map(hit => ({
+              row: {
+                rowId: hit.row.rowId,
+                indexCode: hit.row.indexCode,
+                summary: hit.row.summary,
+                chronicleText: hit.row.chronicle,
+                keyDialogue: hit.row.dialogue,
+                recallTags: hit.row.recallTags,
+              },
+            })),
+            fixed: result.selected.filter(hit => hit.pinned).map(hit => ({ rowId: hit.row.rowId })),
+            scored: result.selected.map(hit => ({
+              row: { rowId: hit.row.rowId, indexCode: hit.row.indexCode, summary: hit.row.summary },
+              score: hit.score,
+              reasons: hit.reasons,
+            })),
+            error: result.error,
+          });
+        }
+      } catch (error) {
+        if (this.testController === controller) {
+          const message = sanitizeErrorText(error, apiKey);
+          getUiLogger().error('[ACU-V2] decision recall test failed', message);
           this.testOutput = `测试失败：${message}`;
         }
       } finally {

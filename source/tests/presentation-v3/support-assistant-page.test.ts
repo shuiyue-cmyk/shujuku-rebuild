@@ -16,25 +16,22 @@ describe('AI 客服 · 高手模式独立入口与基础模式同列入口', () 
   it('高手模式侧栏展示「AI 客服」独立入口，Agent 按需调阅知识库并返回回复', async () => {
     const settings = createV3Settings();
     const ctx = await mountV3({ settings });
-    const apiCall = await import('../../src/service/ai/api-call');
-    let round = 0;
-    const spy = vi.spyOn(apiCall, 'postChatCompletionTurn_ACU').mockImplementation(async () => {
-      round += 1;
-      if (round === 1) {
+    const spy = vi.spyOn(ctx.runtime.services.ai, 'complete').mockImplementation(async () => {
+      if (spy.mock.calls.length === 1) {
         return {
-          content: '',
-          toolCalls: [
-            {
-              id: 'ui_kb_1',
-              name: 'read_support_kb',
-              arguments: JSON.stringify({ topic_ids: ['form-fill'] }),
-            },
-          ],
+          content: '<kb_lookup>table-fill-modes</kb_lookup>',
+          model: 'gpt-4',
+          protocol: 'openai',
+          durationMs: 12,
+          logId: 'support-1',
         };
       }
       return {
         content: '请检查填表工作台的自动更新开关与触发间隔。',
-        toolCalls: [],
+        model: 'gpt-4',
+        protocol: 'openai',
+        durationMs: 15,
+        logId: 'support-2',
       };
     });
 
@@ -60,11 +57,11 @@ describe('AI 客服 · 高手模式独立入口与基础模式同列入口', () 
     await flush(6);
 
     expect(spy).toHaveBeenCalledTimes(2);
-    const firstBody: any = spy.mock.calls[0][0];
-    expect(firstBody.messages[0].content).toContain('回复遵循 JPL Publication 95-9(NASA-CR-198884)');
+    const firstReq = spy.mock.calls[0]![0];
+    expect(firstReq.messages[0]!.content).toContain('回复遵循 JPL Publication 95-9(NASA-CR-198884)');
     expect(document.body.textContent).toContain('请检查填表工作台的自动更新开关与触发间隔。');
     expect(document.body.textContent).toContain('Agent 按需查阅专题');
-    expect(document.body.textContent).toContain('填表工作台');
+    expect(document.body.textContent).toContain('Auto, Manual & Group Fill / Catch-Up');
     expect(document.body.textContent).toContain('已带脱敏诊断');
     expect(ctx.errors).toEqual([]);
   });

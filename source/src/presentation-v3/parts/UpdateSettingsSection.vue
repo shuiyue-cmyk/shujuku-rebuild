@@ -67,11 +67,11 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import {
-  DEFAULT_AUTO_UPDATE_FREQUENCY_ACU,
-  DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
-  DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU,
-  DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU,
-} from '../../shared/defaults';
+  DEFAULT_AUTO_UPDATE_FREQUENCY as DEFAULT_AUTO_UPDATE_FREQUENCY_ACU,
+  DEFAULT_AUTO_UPDATE_THRESHOLD as DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
+  DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD as DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU,
+  DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH as DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU,
+} from '../../ui-bridge';
 import { useApiPresetSelectOptions } from '../../presentation-v2/composables/useApiPresetSelectOptions';
 import { useApiPresetStaleness } from '../../presentation-v2/composables/useApiPresetStaleness';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
