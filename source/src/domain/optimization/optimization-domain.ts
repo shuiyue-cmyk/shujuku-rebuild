@@ -31,7 +31,12 @@ import {
   type OptimizationPlaceholderContext,
   type OptimizationTemplateEvalOptions,
 } from './content-optimizer';
-import { createLinkedAbortController } from './decision-gate';
+import {
+  createLinkedAbortController,
+  decisionGateFailureDetail,
+  isDecisionGateFailureOutcome,
+  isDecisionGateQualitySkipOutcome,
+} from './decision-gate';
 import {
   ChronicleCompressor,
   collectChronicleLockedRowIds,
@@ -143,6 +148,67 @@ export function computeAutoOptimizationContentHash(content: string): string {
 }
 
 export const computeAutoOptimizationHash = computeAutoOptimizationContentHash;
+
+// ─── TB-08: persisted original on chat message `extra` ──────────────────────
+// d681465c `replaceChatMessage_ACU`: first write-back saves
+// `extra._acu_original_content` (+ `_acu_last_optimized_at` /
+// `_acu_last_optimized_message_id`); re-optimization must NEVER overwrite
+// the original, so「重新优化（从原文重算）」survives reload/restart/chat-switch.
+
+export const ACU_ORIGINAL_CONTENT_EXTRA_KEY = '_acu_original_content';
+export const ACU_LAST_OPTIMIZED_AT_EXTRA_KEY = '_acu_last_optimized_at';
+export const ACU_LAST_OPTIMIZED_MESSAGE_ID_EXTRA_KEY = '_acu_last_optimized_message_id';
+
+/** Reads the persisted pre-optimization original from a message `extra`, if any. */
+export function readPersistedOriginalContent(
+  extra: Record<string, unknown> | undefined | null,
+): string | null {
+  const value = extra?.[ACU_ORIGINAL_CONTENT_EXTRA_KEY];
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/**
+ * Builds the `extra` to persist on optimized write-back: keeps any existing
+ * `_acu_original_content` (never overwrites the first original), otherwise
+ * records `originalContent`; always refreshes last-optimized timestamps.
+ */
+export function buildPersistedOptimizationExtra(
+  existingExtra: Record<string, unknown> | undefined | null,
+  originalContent: string,
+  optimizedAt: number = Date.now(),
+  messageId?: unknown,
+): Record<string, unknown> {
+  const extra: Record<string, unknown> = { ...(existingExtra ?? {}) };
+  if (readPersistedOriginalContent(extra) === null && typeof originalContent === 'string') {
+    extra[ACU_ORIGINAL_CONTENT_EXTRA_KEY] = originalContent;
+  }
+  extra[ACU_LAST_OPTIMIZED_AT_EXTRA_KEY] = optimizedAt;
+  if (typeof messageId === 'string' && messageId.trim().length > 0) {
+    extra[ACU_LAST_OPTIMIZED_MESSAGE_ID_EXTRA_KEY] = messageId;
+  } else if (typeof messageId === 'number' && Number.isFinite(messageId)) {
+    extra[ACU_LAST_OPTIMIZED_MESSAGE_ID_EXTRA_KEY] = messageId;
+  }
+  return extra;
+}
+
+export const buildPersistedOptimizationExtra_ACU = buildPersistedOptimizationExtra;
+export const readPersistedOriginalContent_ACU = readPersistedOriginalContent;
+
+/**
+ * Index of the last message in `chat` carrying a persisted original, or -1.
+ * Lets the content-replace store re-discover its「重新优化」target after a
+ * reload even though its in-memory index reset to -1.
+ */
+export function findLastOptimizedMessageIndexInChat(
+  chat: readonly { readonly extra?: Record<string, unknown> | undefined }[],
+): number {
+  for (let index = chat.length - 1; index >= 0; index -= 1) {
+    if (readPersistedOriginalContent(chat[index]?.extra) !== null) return index;
+  }
+  return -1;
+}
+
+export const findLastOptimizedMessageIndexInChat_ACU = findLastOptimizedMessageIndexInChat;
 
 /** Payload handed to the post-compression hook (e.g. vector/worldbook index sync). */
 export interface ChronicleCompressedHookInfo {
@@ -710,6 +776,11 @@ export class OptimizationDomainService implements IOptimizationDomain {
     manual?: boolean;
     /** Explicitly disables SHA-256 dedup for this call. */
     bypassDedup?: boolean;
+    /**
+     * TB-07: per-call loop-pass override. Manual confirm mode passes `1`
+     * per user-confirmed loop; unset uses `settings.loopCount`.
+     */
+    loopCount?: number;
     readonly templateEval?: OptimizationTemplateEvalOptions;
     readonly sqliteEngine?: ISqliteEngine;
     readonly catalog?: TableCatalog;
@@ -781,6 +852,7 @@ export class OptimizationDomainService implements IOptimizationDomain {
         ...(this.decisionClient ? { decisionClient: this.decisionClient } : {}),
         ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
         cache: this.cache,
+        ...(request.loopCount !== undefined ? { loopCount: request.loopCount } : {}),
         bypassGate: request.bypassGate,
         bypassEnabled: request.bypassEnabled,
         testMode: request.testMode,
@@ -789,6 +861,21 @@ export class OptimizationDomainService implements IOptimizationDomain {
         signal: linked.controller.signal,
         templateEval: this.resolveTemplateEval(request),
       });
+      // TB-06: gate failure proceeds fail-safe — log the same wording the
+      // router toasts (`决策判定失败（...），本楼照常替换`).
+      if (isDecisionGateFailureOutcome(result.gateOutcome)) {
+        this.logger.warn(`[OptimizationDomain] 决策判定失败（${decisionGateFailureDetail(result.gateOutcome)}），本楼照常替换`);
+      }
+      // TB-06: a quality `skipped_by_gate` verdict records the floor's
+      // fingerprint so a duplicate GENERATION_ENDED is dedup-skipped
+      // locally instead of re-running (and re-paying for) the decision model.
+      if (result.status === 'skipped_by_gate' && isDecisionGateQualitySkipOutcome(result.gateOutcome)) {
+        await this.recordAutoOptimizationProcessed(
+          request.messageId,
+          request.content,
+          effectiveChatId,
+        );
+      }
       if (result.status === 'ok') {
         this.lastOptimizedChatId = effectiveChatId;
         this.lastOptimizedMessageId = request.messageId;

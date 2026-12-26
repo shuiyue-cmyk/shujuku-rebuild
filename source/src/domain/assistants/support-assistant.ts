@@ -9,6 +9,8 @@ import { NOOP_LOGGER, type Logger } from '../../core/contracts';
 import type {
   AiChatMessage,
   AiCompletionResult,
+  AiToolCall,
+  AiToolDefinition,
   AiUsageMetadata,
   ApiPresetConfig,
   ApiProtocolFormat,
@@ -23,7 +25,14 @@ import type {
   SupportKbArticle,
   SupportKbTopicMeta,
 } from '../m5-contracts';
-import { getSupportKbArticle, listSupportKbTopics } from './support-knowledge-base';
+import {
+  getSupportDetailTopicIds,
+  getSupportKbArticle,
+  getSupportOverviewTopic,
+  listSupportKbTopics,
+  resolveSupportKbTopicId,
+  SUPPORT_LEGACY_TOPIC_IDS,
+} from './support-knowledge-base';
 
 export interface SupportAssistantServiceOptions {
   readonly aiGateway: IAiGateway;
@@ -184,46 +193,233 @@ function formatArticleBlock(article: SupportKbArticle): string {
 
 export const SUPPORT_JPL_SPEC_DIRECTIVE = '回复遵循 JPL Publication 95-9(NASA-CR-198884)';
 
-/** Builds the support system prompt (product identity + intentional baseline directive + KB protocol). */
-export function buildSupportSystemPrompt(topics: readonly SupportKbTopicMeta[]): string {
-  return [
-    'You are the UnbirthDB vnext Product Support Assistant.',
-    SUPPORT_JPL_SPEC_DIRECTIVE,
-    'Answer user questions accurately using the UnbirthDB knowledge base.',
-    'Below is ONLY the compact topic index. Do NOT guess undocumented details.',
-    'If you need full documentation for one or more topics, emit:',
-    '<kb_lookup>topic_id_1, topic_id_2</kb_lookup>',
-    'or a JSON object: {"lookup_topics": ["topic_id_1", "topic_id_2"]}.',
-    'The system will load ONLY the requested articles and ask you to continue.',
-    'Once you have the needed information, provide a clear, concise final answer without <kb_lookup> tags.',
-    '',
-    'Knowledge base topic index:',
-    formatTopicIndex(topics),
-  ].join('\n');
+export const SUPPORT_KB_TOOL_NAME = 'read_support_kb';
+
+/** Conversation history passed to the model is capped (d681465c parity). */
+export const MAX_SUPPORT_HISTORY_MESSAGES = 20;
+export const MAX_SUPPORT_HISTORY_MESSAGE_CHARS = 4000;
+
+export interface SupportSystemPromptOptions {
+  readonly uiModeLabel?: string;
+  readonly diagnosticsText?: string;
 }
 
-function parseLookupTopicsFromResponse(content: string): string[] {
+/**
+ * Builds the support system prompt (d681465c parity): Chinese product
+ * overview + troubleshooting methodology + UI mode context, with the
+ * redacted diagnostics summary carried in the system message itself.
+ * The intentional `SUPPORT_JPL_SPEC_DIRECTIVE` line is preserved verbatim.
+ */
+export function buildSupportSystemPrompt(
+  topics: readonly SupportKbTopicMeta[],
+  options?: SupportSystemPromptOptions,
+): string {
+  const overview = getSupportOverviewTopic();
+  const modeLabel = options?.uiModeLabel?.trim() ?? '';
+  const modeHint = modeLabel ? `用户当前界面模式：${modeLabel}。` : '';
+  const diagnosticsText = options?.diagnosticsText?.trim() ?? '';
+
+  const sections: string[] = [
+    '你是 UnbirthDB（TauriTavern 专用数据库扩展）的内置智能客服与故障排查助手。',
+    SUPPORT_JPL_SPEC_DIRECTIVE,
+    '',
+    '【Agent 查证流程】',
+    '1. 先阅读下方「产品概览」与「知识库专题目录」，结合用户输入判断需要哪部分详细知识。',
+    '2. 若仅凭「产品概览」即可完整准确回答简单问题，直接回复用户即可。',
+    `3. 若问题涉及具体配置项、联动规则、操作步骤或报错排查，优先调用工具 \`${SUPPORT_KB_TOOL_NAME}\`（传入 1～4 个专题 ID）调阅详细文档后再作答；如果当前接口不支持原生工具，则只输出 \`<kb_lookup>["专题ID1","专题ID2"]</kb_lookup>\` 触发调阅。`,
+    '4. 收到调阅返回的专题详文后，若仍有缺口可继续调阅其他专题；资料充分后直接输出最终回复（最终回复中不要再出现 `<kb_lookup>` 标签）。',
+    `旧版专题 ID（${SUPPORT_LEGACY_TOPIC_IDS.join('、')}）仍可直接调阅，系统会自动映射到对应新专题。`,
+    '',
+    '【答疑准则】',
+    '1. 严格以「产品概览」、已调阅的知识库专题以及「脱敏诊断信息（如提供）」为事实依据；知识库未覆盖的内容直接说明资料未覆盖，并建议通过「高级工具 → Debug 问题上报」导出报告排查，严禁编造不存在的菜单、按钮、开关或参数。',
+    '2. 你只提供排查思路与操作步骤，绝不宣称自己已经帮用户修改了设置、世界书或表格数据。',
+    '3. 指引界面路径时，结合用户当前所处模式给出清晰的页面名、区块名和开关名（若功能在基础模式不可见，先提醒如何切换到高手模式）。',
+    '4. 当附带了脱敏诊断信息时，优先结合近期报错日志与开关状态定位最可能原因，再按优先级给出可立即验证的排查步骤。',
+    '5. 严禁暴露或猜测任何内部源码文件名、函数名或行号，只使用用户界面可见的术语。',
+    ...(modeHint ? ['', modeHint] : []),
+    '',
+    '【产品概览】',
+    overview ? formatArticleBlock(overview) : '',
+    '',
+    '【知识库专题目录（按需调用 read_support_kb 调阅详文）】',
+    'Knowledge base topic index:',
+    formatTopicIndex(topics),
+  ];
+
+  if (diagnosticsText) {
+    sections.push('', '【用户授权附带的脱敏诊断信息（不含 API Key 与聊天正文）】', diagnosticsText);
+  }
+
+  return sections.join('\n');
+}
+
+/** Native `read_support_kb` tool definition offered on every non-final round (d681465c parity). */
+export function buildSupportKbNativeTool(): AiToolDefinition {
+  const enumIds = Array.from(new Set([
+    ...getSupportDetailTopicIds(),
+    ...SUPPORT_LEGACY_TOPIC_IDS.filter(id => id !== 'overview'),
+  ]));
+  return {
+    type: 'function',
+    function: {
+      name: SUPPORT_KB_TOOL_NAME,
+      description: '按专题 ID 调阅 UnbirthDB 产品知识库的详细文档。可一次调阅 1～4 个相关专题；拿到详文后再整理回答。',
+      parameters: {
+        type: 'object',
+        properties: {
+          topic_ids: {
+            type: 'array',
+            items: { type: 'string', enum: enumIds },
+            description: '需要查阅的专题 ID 列表，例如 ["api", "troubleshooting"]。旧版专题 ID 也可直接使用，系统会自动映射。',
+          },
+          reason: {
+            type: 'string',
+            description: '简述为什么需要查阅这些专题（可选）。',
+          },
+        },
+        required: ['topic_ids'],
+        additionalProperties: false,
+      },
+    },
+  };
+}
+
+const TOPIC_ID_SEPARATOR_RE = /[\s,，、;；]+/;
+// Object keys (in priority order) that carry a topic ID list in tool args
+// and in JSON lookup payloads (d681465c parity + current `lookup_topics`).
+const TOPIC_LIST_KEYS = ['topic_ids', 'topicIds', 'topics', 'lookup_topics'] as const;
+
+type AddTopicId = (rawId: string) => void;
+
+function cleanTopicToken(rawId: string): string {
+  return rawId
+    .trim()
+    .replace(/^["'`[\]]+/g, '')
+    .replace(/["'`[\]]+$/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+function addIdsFromUnknown(raw: unknown, addId: AddTopicId): void {
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        addIdsFromUnknown(item, addId);
+      } else if (item !== null && item !== undefined && typeof item !== 'object') {
+        addId(String(item));
+      }
+    }
+    return;
+  }
+  if (typeof raw === 'string') {
+    for (const token of raw.split(TOPIC_ID_SEPARATOR_RE)) {
+      addId(token);
+    }
+  }
+}
+
+function addIdsFromParsedJson(parsed: unknown, addId: AddTopicId): void {
+  if (Array.isArray(parsed)) {
+    addIdsFromUnknown(parsed, addId);
+    return;
+  }
+  if (typeof parsed === 'string') {
+    addIdsFromUnknown(parsed, addId);
+    return;
+  }
+  if (isRecord(parsed)) {
+    for (const key of TOPIC_LIST_KEYS) {
+      if (parsed[key] !== undefined) {
+        addIdsFromUnknown(parsed[key], addId);
+        return;
+      }
+    }
+    const single = parsed['topic_id'] ?? parsed['topicId'];
+    if (single !== undefined) addIdsFromUnknown(single, addId);
+  }
+}
+
+function parseLookupBody(body: string, addId: AddTopicId): void {
+  const inner = body.trim();
+  if (!inner) return;
+  try {
+    const parsed: unknown = JSON.parse(inner);
+    addIdsFromParsedJson(parsed, addId);
+    return;
+  } catch {
+    // Non-JSON body: fall through to separator tokenization （中文逗号/顿号兼容）.
+  }
+  for (const token of inner.split(TOPIC_ID_SEPARATOR_RE)) {
+    addId(token);
+  }
+}
+
+/**
+ * Parses a native `read_support_kb` tool-call argument string into topic IDs.
+ * Accepts `{"topic_ids":[...]}`, `topicIds`, `topics`, a bare JSON array,
+ * or a separator-delimited string (d681465c parity).
+ */
+export function parseSupportKbToolArgs(rawArgs: string): string[] {
   const requested: string[] = [];
   const seen = new Set<string>();
-  const addId = (rawId: string): void => {
-    const id = rawId.trim().replace(/^['"`]|['"`]$/g, '').toLowerCase();
+  const addId: AddTopicId = (rawId) => {
+    const id = cleanTopicToken(rawId);
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    requested.push(id);
+  };
+  try {
+    const parsed: unknown = JSON.parse(rawArgs);
+    addIdsFromParsedJson(parsed, addId);
+  } catch {
+    addIdsFromUnknown(rawArgs, addId);
+  }
+  return requested;
+}
+
+/**
+ * Parses topic IDs from the first `<kb_lookup>...</kb_lookup>` tag, accepting
+ * JSON arrays, `{topic_ids|topics|lookup_topics}` objects, and
+ * comma/Chinese-separator delimited lists (d681465c parity).
+ */
+export function parseSupportKbLookupTag(content: string): string[] {
+  const match = /<kb_lookup>([\s\S]*?)<\/kb_lookup>/i.exec(String(content || ''));
+  if (!match) return [];
+  const requested: string[] = [];
+  const seen = new Set<string>();
+  parseLookupBody(match[1] ?? '', (rawId) => {
+    const id = cleanTopicToken(rawId);
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    requested.push(id);
+  });
+  return requested;
+}
+
+/**
+ * Collects every requested topic ID from a model reply: all `<kb_lookup>`
+ * tags (JSON array/object or separator lists incl. Chinese `，`/`、`),
+ * plus bare/fenced JSON lookup payloads.
+ */
+export function parseLookupTopicsFromResponse(content: string): string[] {
+  const requested: string[] = [];
+  const seen = new Set<string>();
+  const addId: AddTopicId = (rawId) => {
+    const id = cleanTopicToken(rawId);
     if (!id || seen.has(id)) return;
     seen.add(id);
     requested.push(id);
   };
 
-  // Format 1: <kb_lookup>topic_a, topic_b</kb_lookup>
+  // Format 1: <kb_lookup>...</kb_lookup> (JSON or separator list)
   const tagRegex = /<kb_lookup>([\s\S]*?)<\/kb_lookup>/gi;
   let tagMatch: RegExpExecArray | null = tagRegex.exec(content);
   while (tagMatch !== null) {
-    const body = tagMatch[1] ?? '';
-    for (const part of body.split(/[\s,;]+/)) {
-      addId(part);
-    }
+    parseLookupBody(tagMatch[1] ?? '', addId);
     tagMatch = tagRegex.exec(content);
   }
 
-  // Format 2: JSON object {"lookup_topics": [...]} (raw or fenced)
+  // Format 2: JSON array/object payloads (fenced or bare whole-reply)
   const jsonCandidates: string[] = [];
   const fencedRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
   let fenceMatch: RegExpExecArray | null = fencedRegex.exec(content);
@@ -232,20 +428,14 @@ function parseLookupTopicsFromResponse(content: string): string[] {
     fenceMatch = fencedRegex.exec(content);
   }
   const trimmed = content.trim();
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
     jsonCandidates.push(trimmed);
   }
 
   for (const candidate of jsonCandidates) {
     try {
       const parsed: unknown = JSON.parse(candidate);
-      if (isRecord(parsed) && Array.isArray(parsed.lookup_topics)) {
-        for (const item of parsed.lookup_topics) {
-          if (typeof item === 'string') {
-            addId(item);
-          }
-        }
-      }
+      addIdsFromParsedJson(parsed, addId);
     } catch {
       // Ignore non-JSON fences or prose.
     }
@@ -254,12 +444,111 @@ function parseLookupTopicsFromResponse(content: string): string[] {
   return requested;
 }
 
-/** Removes `<kb_lookup>` blocks plus bare/fenced JSON lookup objects. */
+/** Removes `<kb_lookup>` blocks plus bare/fenced JSON lookup objects/arrays. */
 export function stripLookupTags(content: string): string {
   let result = content.replace(/<kb_lookup>[\s\S]*?<\/kb_lookup>/gi, '');
-  result = result.replace(/```(?:json)?\s*\{[\s\S]*?"lookup_topics"[\s\S]*?\}\s*```/gi, '');
-  result = result.replace(/\{[^{}]*"lookup_topics"[^{}]*\}/g, '');
+  result = result.replace(/```(?:json)?\s*\{[\s\S]*?"(?:lookup_topics|topic_ids|topicIds|topics)"[\s\S]*?\}\s*```/gi, '');
+  result = result.replace(/\{[^{}]*"(?:lookup_topics|topic_ids|topicIds|topics)"[^{}]*\}/g, '');
   return result.trim();
+}
+
+/** Usage as accumulated across rounds; cache fields are read when the gateway produces them. */
+export type SupportAccumulatedUsage = AiUsageMetadata & {
+  readonly cacheReadTokens?: number;
+  readonly cacheWriteTokens?: number;
+  readonly cachedTokens?: number;
+};
+
+type SupportUsageLike = AiUsageMetadata & {
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  cachedTokens?: number;
+};
+
+function usageNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function sumUsageField(base: number | undefined, next: number | undefined): number | undefined {
+  if (base === undefined && next === undefined) return undefined;
+  return (base ?? 0) + (next ?? 0);
+}
+
+/**
+ * Sums usage across ALL rounds of a multi-turn KB lookup (d681465c parity):
+ * prompt/completion/total/reasoning and cache read/write tokens accumulate
+ * instead of keeping only the last round.
+ */
+export function mergeSupportUsage(
+  base: SupportAccumulatedUsage | undefined,
+  next: AiUsageMetadata | SupportAccumulatedUsage | undefined,
+): SupportAccumulatedUsage | undefined {
+  if (!next) return base;
+  const nextLike = next as SupportUsageLike;
+  const baseLike = base as SupportUsageLike | undefined;
+
+  const promptTokens = sumUsageField(usageNumber(baseLike?.promptTokens), usageNumber(nextLike.promptTokens));
+  const completionTokens = sumUsageField(usageNumber(baseLike?.completionTokens), usageNumber(nextLike.completionTokens));
+  const totalTokens = sumUsageField(usageNumber(baseLike?.totalTokens), usageNumber(nextLike.totalTokens));
+  const reasoningTokens = sumUsageField(usageNumber(baseLike?.reasoningTokens), usageNumber(nextLike.reasoningTokens));
+  const cachedPromptTokens = sumUsageField(usageNumber(baseLike?.cachedPromptTokens), usageNumber(nextLike.cachedPromptTokens));
+  const cachedTokens = sumUsageField(usageNumber(baseLike?.cachedTokens), usageNumber(nextLike.cachedTokens));
+  const cacheReadTokens = sumUsageField(usageNumber(baseLike?.cacheReadTokens), usageNumber(nextLike.cacheReadTokens));
+  const cacheWriteTokens = sumUsageField(usageNumber(baseLike?.cacheWriteTokens), usageNumber(nextLike.cacheWriteTokens));
+
+  const merged: SupportAccumulatedUsage = {
+    ...(promptTokens !== undefined ? { promptTokens } : {}),
+    ...(completionTokens !== undefined ? { completionTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    ...(cachedPromptTokens !== undefined ? { cachedPromptTokens } : {}),
+    ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : base;
+}
+
+/** Truncates history for the model: latest 20 messages, max 4000 chars each (d681465c parity). */
+export function sanitizeSupportHistory(
+  history: readonly { readonly role: 'user' | 'assistant'; readonly content: string }[],
+): { role: 'user' | 'assistant'; content: string }[] {
+  return history
+    .filter(item => (item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string' && item.content.trim().length > 0)
+    .slice(-MAX_SUPPORT_HISTORY_MESSAGES)
+    .map(item => {
+      const content = item.content.trim();
+      return {
+        role: item.role,
+        content: content.length > MAX_SUPPORT_HISTORY_MESSAGE_CHARS
+          ? `${content.slice(0, MAX_SUPPORT_HISTORY_MESSAGE_CHARS)}…`
+          : content,
+      };
+    });
+}
+
+function errorStatusCode(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const record = err as Record<string, unknown>;
+  for (const key of ['status', 'httpStatus', 'statusCode', 'code']) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) return Number(value.trim());
+  }
+  return undefined;
+}
+
+/**
+ * True when a completion failure looks like "tools unsupported" (HTTP 400 or
+ * an unsupported/invalid-tool message), which triggers the one-time fallback
+ * to the text `<kb_lookup>` protocol (d681465c parity). Aborts never qualify.
+ */
+export function isSupportToolUnsupportedError(err: unknown): boolean {
+  if (err instanceof Error && err.name === 'AbortError') return false;
+  if (errorStatusCode(err) === 400) return true;
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  if (/\b400\b/.test(message)) return true;
+  return /tool/i.test(message) && /(unsupported|not supported|invalid|unknown|unrecognized)/i.test(message);
 }
 
 export interface SupportOfflineErrorItem {
@@ -332,7 +621,7 @@ export type SupportChatTurnResultWithMeta = SupportChatTurnResult & {
   readonly rounds: number;
   readonly apiLabel: string;
   readonly model?: string;
-  readonly usage?: AiUsageMetadata;
+  readonly usage?: SupportAccumulatedUsage;
 };
 
 export class SupportAssistantService implements ISupportAssistantDomain {
@@ -371,6 +660,8 @@ export class SupportAssistantService implements ISupportAssistantDomain {
     question: string;
     history?: readonly { readonly role: 'user' | 'assistant'; readonly content: string }[];
     diagnosticsProvider?: () => Record<string, unknown>;
+    /** Current UI mode label （基础模式/高手模式） carried into the system prompt. */
+    uiModeLabel?: string;
     signal?: AbortSignal;
     /**
      * Fresh settings snapshot from the caller (e.g. Pinia state right after
@@ -397,30 +688,15 @@ export class SupportAssistantService implements ISupportAssistantDomain {
       ? normalizeSupportAssistantSettings(request.settingsOverride)
       : this.getSettings();
     const topicIndex = this.listKnowledgeTopics();
-    const messages: AiChatMessage[] = [
-      { role: 'system', content: buildSupportSystemPrompt(topicIndex) },
-    ];
 
-    if (request.history) {
-      for (const turn of request.history) {
-        const text = turn.content.trim();
-        if (!text) continue;
-        messages.push({ role: turn.role, content: text });
-      }
-    }
-
+    // Diagnostics ride in the SYSTEM message (d681465c parity), never the user turn.
     let diagnosticsAttached = false;
-    let userPrompt = question;
+    let diagnosticsText: string | undefined;
     if (supportSettings.includeDiagnostics && request.diagnosticsProvider) {
       try {
         const rawDiagnostics = request.diagnosticsProvider();
         const redacted = redactDiagnosticsForSupport(rawDiagnostics);
-        userPrompt = [
-          question,
-          '',
-          'Attached redacted diagnostics snapshot (JSON):',
-          JSON.stringify(redacted, null, 2),
-        ].join('\n');
+        diagnosticsText = JSON.stringify(redacted, null, 2);
         diagnosticsAttached = true;
       } catch (diagErr) {
         const msg = diagErr instanceof Error ? diagErr.message : String(diagErr);
@@ -428,7 +704,17 @@ export class SupportAssistantService implements ISupportAssistantDomain {
       }
     }
 
-    messages.push({ role: 'user', content: userPrompt });
+    const messages: AiChatMessage[] = [
+      {
+        role: 'system',
+        content: buildSupportSystemPrompt(topicIndex, {
+          uiModeLabel: request.uiModeLabel,
+          ...(diagnosticsText !== undefined ? { diagnosticsText } : {}),
+        }),
+      },
+      ...sanitizeSupportHistory(request.history ?? []),
+      { role: 'user', content: question },
+    ];
 
     const consultedTopics: string[] = [];
     const consultedSet = new Set<string>();
@@ -469,34 +755,191 @@ export class SupportAssistantService implements ISupportAssistantDomain {
         : '当前 API 预设';
     let rounds = 0;
     let lastCompletion: AiCompletionResult | null = null;
+    let totalUsage: SupportAccumulatedUsage | undefined;
+    let nativeToolsEnabled = true;
+    const kbTool = buildSupportKbNativeTool();
+    const seenCallIds = new Set<string>();
+    const loadedArticleById = new Map<string, SupportKbArticle>();
 
-    const buildResult = (reply: string): SupportChatTurnResultWithMeta => ({
-      ok: true,
-      reply,
-      consultedTopics: consultedTopics.slice(),
-      diagnosticsAttached,
-      rounds,
-      apiLabel,
-      ...(lastCompletion?.model ? { model: lastCompletion.model } : {}),
-      ...(lastCompletion?.usage ? { usage: lastCompletion.usage } : {}),
-    });
+    const accumulatedUsage = (): SupportAccumulatedUsage | undefined =>
+      totalUsage ?? (lastCompletion?.usage ? mergeSupportUsage(undefined, lastCompletion.usage) : undefined);
+
+    const completionModel = (): string | undefined => lastCompletion?.model;
+
+    const buildResult = (reply: string): SupportChatTurnResultWithMeta => {
+      const usage = accumulatedUsage();
+      const model = completionModel();
+      return {
+        ok: true,
+        reply,
+        consultedTopics: consultedTopics.slice(),
+        diagnosticsAttached,
+        rounds,
+        apiLabel,
+        ...(model ? { model } : {}),
+        ...(usage ? { usage } : {}),
+      };
+    };
+
+    const completeRound = async (useTools: boolean): Promise<AiCompletionResult> => {
+      const run = (withTools: boolean): Promise<AiCompletionResult> => this.aiGateway.complete({
+        namespace: 'support-assistant',
+        role: 'supportAssistant',
+        ...(presetOverride !== undefined ? { presetOverride } : {}),
+        ...(presetId !== undefined ? { presetId } : {}),
+        messages,
+        signal: request.signal,
+        ...(withTools ? { tools: [kbTool], toolChoice: 'auto' } : {}),
+      });
+      try {
+        return await run(useTools);
+      } catch (err) {
+        // Strict relays reject `tools` with HTTP 400: disable native tools and
+        // retry once, falling back to the text <kb_lookup> protocol (d681465c parity).
+        if (useTools && nativeToolsEnabled && !request.signal?.aborted && isSupportToolUnsupportedError(err)) {
+          nativeToolsEnabled = false;
+          this.logger.warn(
+            '[SupportAssistant] Native KB tool calling unsupported; falling back to <kb_lookup> text protocol:',
+            err instanceof Error ? err.message : String(err),
+          );
+          return run(false);
+        }
+        throw err;
+      }
+    };
+
+    const doComplete = async (useTools: boolean): Promise<AiCompletionResult> => {
+      const completion = await completeRound(useTools);
+      lastCompletion = completion;
+      totalUsage = mergeSupportUsage(totalUsage, completion.usage);
+      return completion;
+    };
+
+    const loadArticleForId = (id: string): SupportKbArticle | null => {
+      const article = this.getKnowledgeArticle(id);
+      if (!article) return null;
+      if (!consultedSet.has(article.id)) {
+        consultedSet.add(article.id);
+        consultedTopics.push(article.id);
+      }
+      if (!loadedArticleById.has(article.id)) loadedArticleById.set(article.id, article);
+      return article;
+    };
+
+    const buildNativeReceipts = (
+      perCallIds: readonly (readonly string[])[],
+    ): string[] => {
+      const validIds = topicIndex.map(topic => topic.id).join(', ');
+      return perCallIds.map((ids) => {
+        const parts: string[] = [];
+        const unknownIds: string[] = [];
+        const seenInReceipt = new Set<string>();
+        for (const id of ids) {
+          const article = this.getKnowledgeArticle(id);
+          if (!article) {
+            unknownIds.push(id);
+            continue;
+          }
+          if (seenInReceipt.has(article.id)) continue;
+          seenInReceipt.add(article.id);
+          const wasLoaded = loadedArticleById.has(article.id);
+          loadArticleForId(id);
+          if (wasLoaded) {
+            parts.push(`专题「${article.title}」（${article.id}）此前已调阅并位于上下文中，请直接参考已有内容或改查其他专题。`);
+          } else {
+            parts.push(formatArticleBlock(article));
+          }
+        }
+        if (unknownIds.length > 0) {
+          parts.push(`未找到专题 ID：${unknownIds.join(', ')}。有效专题 ID 为：${validIds}。`);
+        }
+        if (parts.length === 0) {
+          parts.push(`未指定有效专题 ID。有效专题 ID 为：${validIds}。`);
+        }
+        return parts.join('\n\n');
+      });
+    };
+
+    const pushNativeTurn = (
+      rawReply: string,
+      calls: readonly AiToolCall[],
+      receipts: readonly string[],
+      finalGuidance: boolean,
+    ): void => {
+      const guidance = finalGuidance
+        ? '\n\n知识库查阅已达上限，请直接根据以上已调阅资料向用户输出最终回复，不要再继续调阅。'
+        : '\n\nPlease answer the user question now (or request additional topics if strictly necessary).';
+      const callIds = calls.map(call => call.id);
+      const useStructured = callIds.every(id => typeof id === 'string' && id.length > 0 && !seenCallIds.has(id))
+        && new Set(callIds).size === callIds.length;
+      if (useStructured) {
+        callIds.forEach(id => seenCallIds.add(id as string));
+        messages.push({ role: 'assistant', content: rawReply, toolCalls: calls });
+        calls.forEach((call, idx) => {
+          messages.push({
+            role: 'user',
+            content: idx === calls.length - 1 ? `${receipts[idx] ?? ''}${guidance}` : (receipts[idx] ?? ''),
+            toolCallId: call.id,
+          });
+        });
+        return;
+      }
+      messages.push({
+        role: 'assistant',
+        content: rawReply || `调用 ${SUPPORT_KB_TOOL_NAME} 查阅知识库。`,
+      });
+      messages.push({
+        role: 'user',
+        content: `【知识库调阅结果】\n${receipts.join('\n\n')}${guidance}`,
+      });
+    };
+
+    const normalizeNativeCalls = (completion: AiCompletionResult): AiToolCall[] => {
+      const normalized: AiToolCall[] = [];
+      for (const call of completion.toolCalls ?? []) {
+        const name = call.name || call.function?.name || '';
+        if (name !== SUPPORT_KB_TOOL_NAME) continue;
+        const args = call.arguments || call.function?.arguments || '{}';
+        normalized.push({
+          ...(call.id ? { id: call.id } : {}),
+          type: 'function',
+          name,
+          arguments: args,
+          function: { name, arguments: args },
+        });
+      }
+      return normalized;
+    };
 
     try {
       for (let round = 0; round <= this.maxToolRounds; round += 1) {
         rounds = round + 1;
-        const completion = await this.aiGateway.complete({
-          namespace: 'support-assistant',
-          role: 'supportAssistant',
-          ...(presetOverride !== undefined ? { presetOverride } : {}),
-          ...(presetId !== undefined ? { presetId } : {}),
-          messages,
-          signal: request.signal,
-        });
-        lastCompletion = completion;
+        const completion = await doComplete(nativeToolsEnabled);
 
         const rawReply = completion.content ?? '';
-        const requestedIds = parseLookupTopicsFromResponse(rawReply);
         const stripped = stripLookupTags(rawReply);
+        const nativeCalls = normalizeNativeCalls(completion);
+
+        if (nativeCalls.length > 0) {
+          const perCallIds = nativeCalls.map(call => parseSupportKbToolArgs(call.arguments));
+          const receipts = buildNativeReceipts(perCallIds);
+          if (round >= this.maxToolRounds) {
+            // Lookup budget spent: deliver receipts, then one tool-free summary round.
+            pushNativeTurn(rawReply, nativeCalls, receipts, true);
+            rounds += 1;
+            const summary = await doComplete(false);
+            const summaryReply = stripLookupTags(summary.content ?? '');
+            if (summaryReply) return buildResult(summaryReply);
+            const topicHint = consultedTopics.length > 0
+              ? `已查阅专题：${consultedTopics.join('、')}。`
+              : '';
+            return buildResult(`${topicHint}模型未给出总结，请重试。`);
+          }
+          pushNativeTurn(rawReply, nativeCalls, receipts, false);
+          continue;
+        }
+
+        const requestedIds = parseLookupTopicsFromResponse(rawReply);
 
         if (requestedIds.length === 0) {
           return buildResult(stripped || '（模型未返回正文，请重试。）');
@@ -511,15 +954,7 @@ export class SupportAssistantService implements ISupportAssistantDomain {
             content: '知识库查阅已达上限。请勿再输出 <kb_lookup> 或 lookup JSON；直接基于已加载的文章与上方对话，用简短文字回答原问题；若信息不足，请明确说明不足之处。',
           });
           rounds += 1;
-          const summary = await this.aiGateway.complete({
-            namespace: 'support-assistant',
-            role: 'supportAssistant',
-            ...(presetOverride !== undefined ? { presetOverride } : {}),
-            ...(presetId !== undefined ? { presetId } : {}),
-            messages,
-            signal: request.signal,
-          });
-          lastCompletion = summary;
+          const summary = await doComplete(false);
           const summaryReply = stripLookupTags(summary.content ?? '');
           if (summaryReply) return buildResult(summaryReply);
           const topicHint = consultedTopics.length > 0
@@ -533,17 +968,19 @@ export class SupportAssistantService implements ISupportAssistantDomain {
         let sawNewTopic = false;
 
         for (const id of requestedIds) {
-          if (consultedSet.has(id) || attemptedMissingSet.has(id)) {
+          const canonicalId = resolveSupportKbTopicId(id);
+          if (consultedSet.has(canonicalId) || attemptedMissingSet.has(canonicalId)) {
             continue;
           }
           const article = this.getKnowledgeArticle(id);
           if (article) {
             consultedSet.add(article.id);
             consultedTopics.push(article.id);
+            if (!loadedArticleById.has(article.id)) loadedArticleById.set(article.id, article);
             loadedArticles.push(article);
             sawNewTopic = true;
           } else {
-            attemptedMissingSet.add(id);
+            attemptedMissingSet.add(canonicalId);
             unknownIds.push(id);
             sawNewTopic = true;
           }
@@ -572,6 +1009,8 @@ export class SupportAssistantService implements ISupportAssistantDomain {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.warn('[SupportAssistant] ask failed:', message);
+      const failedUsage = accumulatedUsage();
+      const failedModel = completionModel();
       const failed: SupportChatTurnResultWithMeta = {
         ok: false,
         reply: '',
@@ -579,8 +1018,8 @@ export class SupportAssistantService implements ISupportAssistantDomain {
         diagnosticsAttached,
         rounds,
         apiLabel,
-        ...(lastCompletion?.model ? { model: lastCompletion.model } : {}),
-        ...(lastCompletion?.usage ? { usage: lastCompletion.usage } : {}),
+        ...(failedModel ? { model: failedModel } : {}),
+        ...(failedUsage ? { usage: failedUsage } : {}),
         error: message,
       };
       return failed;

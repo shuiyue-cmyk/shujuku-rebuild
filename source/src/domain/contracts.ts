@@ -252,6 +252,14 @@ export type AiToolChoice =
       readonly name?: string;
     };
 
+/** Worldbook trim tiers in drop order (AI-15, legacy 5-tier priority). */
+export type WorldbookTrimTier =
+  | 'agent_skill'
+  | 'additional_green'
+  | 'primary_green'
+  | 'additional_blue'
+  | 'primary_blue';
+
 export interface AiChatMessage {
   readonly role: AiMessageRole;
   readonly content: string;
@@ -261,6 +269,10 @@ export interface AiChatMessage {
   readonly toolCallId?: string;
   /** Marks worldbook/trimmable content that context-limit trimming may drop first. */
   readonly trimmable?: boolean;
+  /** Structured worldbook trim tier for context-limit trimming (AI-15). */
+  readonly worldbookTier?: WorldbookTrimTier;
+  /** Legacy alias field for `worldbookTier` (AI-15). */
+  readonly trimTier?: WorldbookTrimTier;
 }
 
 export interface AiUsageMetadata {
@@ -269,6 +281,8 @@ export interface AiUsageMetadata {
   readonly totalTokens?: number;
   readonly reasoningTokens?: number;
   readonly cachedPromptTokens?: number;
+  /** Cache-write tokens (Anthropic `cache_creation_input_tokens` etc., AI-14). */
+  readonly cacheWriteTokens?: number;
 }
 
 export interface AiCompletionRequest {
@@ -291,7 +305,11 @@ export interface AiCompletionRequest {
   readonly toolChoice?: AiToolChoice;
   /** Sampling top-p override; undefined keeps the legacy 0.95 default (direct Claude excluded). */
   readonly topP?: number;
-  /** Request `stream_options.include_usage` (tavern custom_include_body / direct OpenAI). Defaults to true at the gateway. */
+  /**
+   * Request `stream_options.include_usage` (tavern custom_include_body / direct OpenAI).
+   * Only an explicit `true` attaches it (AI-11) — never unconditionally, so
+   * incompatible proxies do not break on an unknown field.
+   */
   readonly includeStreamUsage?: boolean;
   /** OpenAI-compatible prompt cache routing key; only `[A-Za-z0-9_-]` values are sent. */
   readonly promptCacheKey?: string;
@@ -299,6 +317,18 @@ export interface AiCompletionRequest {
   readonly sessionScope?: string;
   /** Unique-session sub-scope (fill group / sheet set, continuation stage/task). */
   readonly sessionSubScope?: string;
+  /** Current character-card key scoping the unique session header (AI-07). */
+  readonly characterCardKey?: string;
+  /** Current chat scope scoping the unique session header (AI-07). */
+  readonly chatScope?: string;
+  /** Human-readable call source (e.g. 连接测试) for unique-session feature keys (AI-07). */
+  readonly callSource?: string;
+  /** Structured worldbook trim tiers by ORIGINAL message index (AI-15). */
+  readonly worldbookTiers?:
+    | ReadonlyMap<number, WorldbookTrimTier>
+    | readonly (WorldbookTrimTier | undefined | null)[];
+  /** Optional host tokenizer callback for context-limit trimming (AI-15). */
+  readonly countTokens?: (text: string) => number;
   /** Overall timeout for non-streaming attempts in ms; 0 disables. Defaults derive from maxTokens (min 120s). */
   readonly timeoutMs?: number;
   /** Idle timeout between streaming chunks in ms; 0 disables. Default 120s. */

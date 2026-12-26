@@ -53,7 +53,7 @@ function makeSseResponse(chunks: string[]): Response {
 
 describe('protocol-adapter', () => {
   describe('buildOpencodeSessionHeader', () => {
-    it('attaches deterministic UUID only for OpenCode Go endpoints', () => {
+    it('attaches per-runtime random UUID only for OpenCode Go endpoints', () => {
       const headers1 = buildOpencodeSessionHeader(
         'https://opencode.ai/zen/go/v1',
         'table-fill',
@@ -67,7 +67,7 @@ describe('protocol-adapter', () => {
         { 'Content-Type': 'application/json' },
       );
       expect(headers1['x-opencode-session']).toMatch(
-        /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
       );
       expect(headers1['x-opencode-session']).toBe(headers2['x-opencode-session']);
 
@@ -558,9 +558,6 @@ describe('protocol-adapter', () => {
         'http://printer.local:3000/v1',
         'http://relay.lan/v1',
         'http://[::ffff:192.168.1.10]:3000/v1',
-        // Existing domain-layer behavior: embedded credentials are allowed
-        // here (redacted in logs); the ui-bridge facade stays strict.
-        'https://user:pass@api.example.com/v1',
         '/api/backends/chat-completions/generate',
         './relative/path',
       ];
@@ -581,6 +578,8 @@ describe('protocol-adapter', () => {
         'http://metadata.google.internal/computeMetadata/v1/',
         'https://metadata.google.internal./v1',
         'http://[::ffff:169.254.169.254]/v1',
+        // PR-37: embedded credentials are blocked (Chinese guidance).
+        'https://user:pass@api.example.com/v1',
         'http://0.0.0.0/v1',
         'http://224.0.0.1/v1',
         'http://[::]/v1',

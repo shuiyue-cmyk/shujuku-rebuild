@@ -59,6 +59,42 @@ export function formatApiCallChannelLabel_ACU(channel: ApiCallChannel_ACU): stri
   return channel === 'direct' ? '数据库直接发送' : '经酒馆转接发送';
 }
 
+/**
+ * AI-12: internal call namespaces → Chinese source labels for the log
+ * viewer (master `NAMESPACE_SOURCE_LABELS_ACU`). Filtering/searching still
+ * keys on the raw namespace value; this map only drives display labels and
+ * additionally lets Chinese-label searches match (see `matchesFilters`).
+ */
+export const API_CALL_SOURCE_LABELS_ACU: Readonly<Record<string, string>> = {
+  'table-fill': '填表',
+  plot: '剧情推进',
+  'agent-decision': 'Agent 决策',
+  'agent-skillify': 'Agent 技能化',
+  'connection-test': '连接测试',
+  'support-assistant': 'AI 客服',
+  'template-assistant': '改表助手',
+  'content-optimization': '正文替换',
+  'content-replace': '正文替换',
+  'token-savings': 'Token 节省',
+  'decision-recall': '纪要召回',
+  continuation: '智能续写',
+  vector: '向量交火',
+  summary: '交火模式',
+  'worldbook-ai': '外部脚本',
+  default: '默认',
+};
+
+export function formatApiCallSourceLabel_ACU(source?: string): string {
+  const raw = (source ?? '').trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (lower.startsWith('cont-')) return '智能续写';
+  if (lower.startsWith('token-savings:')) return 'Token 节省';
+  return API_CALL_SOURCE_LABELS_ACU[lower] ?? API_CALL_SOURCE_LABELS_ACU[raw] ?? raw;
+}
+
+export const formatApiCallSourceLabel = formatApiCallSourceLabel_ACU;
+
 export function formatApiCallChannelShort_ACU(channel: ApiCallChannel_ACU): string {
   return channel === 'direct' ? '直连' : '酒馆转接';
 }
@@ -178,6 +214,9 @@ function mapVnextCallLog(entry: AiCallLogEntry, index: number): ApiCallLogEntry_
             promptTokens: entry.usage.promptTokens,
             cachedTokens: entry.usage.cachedPromptTokens,
             completionTokens: entry.usage.completionTokens,
+            ...(entry.usage.cacheWriteTokens !== undefined
+              ? { cacheWriteTokens: entry.usage.cacheWriteTokens }
+              : {}),
           },
         }
       : {}),
@@ -282,7 +321,7 @@ export function useApiCallLogViewer() {
     }
     return [
       { value: 'all', label: '全部功能' },
-      ...[...seen].sort().map(source => ({ value: source, label: source })),
+      ...[...seen].sort().map(source => ({ value: source, label: formatApiCallSourceLabel_ACU(source) })),
     ];
   });
 
@@ -298,6 +337,7 @@ export function useApiCallLogViewer() {
       .join(' ');
     const haystacks = [
       entry.source,
+      formatApiCallSourceLabel_ACU(entry.source),
       entry.presetName || '',
       entry.model,
       entry.url,

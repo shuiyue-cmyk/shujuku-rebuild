@@ -33,10 +33,17 @@ import {
 } from './limiters';
 import { fetchOpencodeGoUsage as fetchOpencodeGoUsageFn } from './opencode-go-usage';
 import {
+  createMissingApiPresetError,
+  readLegacyGlobalNonPrefillSupport,
+  resolveLegacyApiConfigPreset,
+} from '../settings/api-preset-manager';
+import {
   ProviderResponseError,
   assertSafeHttpEndpoint,
   buildProtocolRequest,
   buildTavernProxyRequest,
+  directUnreachableHint,
+  extractCustomIncludeHeadersForLog,
   parseProtocolJsonResponse,
   parseProtocolSseStream,
   resolveCustomApiFormat,
@@ -101,6 +108,29 @@ function readErrorCode(value: unknown): string {
   return typeof code === 'string' ? code.toUpperCase() : '';
 }
 
+/**
+ * AI-10: true for browser/network fetch failures on the direct channel
+ * (TypeError `Failed to fetch`, DNS/connect codes, reset/timeout text).
+ * Provider HTTP errors and our own timeout/abort errors are excluded — they
+ * already surface as actionable ProviderResponseError/TimeoutError.
+ */
+function isDirectNetworkFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (error instanceof ProviderResponseError) return false;
+  if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) return false;
+  if (error instanceof TypeError) return true;
+  const candidate = error as { name?: unknown; message?: unknown; cause?: unknown; code?: unknown };
+  if (candidate.name === 'TimeoutError') return false;
+  if (typeof candidate.code === 'string' && RETRYABLE_NETWORK_CODES.test(candidate.code.toUpperCase())) {
+    return true;
+  }
+  const causeMsg =
+    candidate.cause && typeof candidate.cause === 'object'
+      ? String((candidate.cause as { message?: unknown }).message ?? '')
+      : '';
+  return RETRYABLE_NETWORK_TEXT.test(`${String(candidate.message ?? '')} ${causeMsg}`);
+}
+
 function isRetryableError(error: unknown, signal?: AbortSignal): boolean {
   if (isAbortError(error, signal)) return false;
   if (error instanceof ProviderResponseError) {
@@ -155,6 +185,7 @@ export interface AiCallLogFinishEvent {
     readonly promptTokens?: number;
     readonly completionTokens?: number;
     readonly cachedTokens?: number;
+    readonly cacheWriteTokens?: number;
   };
   readonly error?: string;
   readonly durationMs: number;
@@ -180,6 +211,12 @@ export interface AiGatewayOptions {
   readonly streamIdleTimeoutMs?: number;
   readonly onCallLogStart?: (event: AiCallLogStartEvent) => void;
   readonly onCallLogFinish?: (event: AiCallLogFinishEvent) => void;
+  /**
+   * Optional host scope provider for the unique session header (AI-07):
+   * returns the current character/chat scope when the host can supply one.
+   * Per-request `sessionScope`/`characterCardKey`/`chatScope` win over it.
+   */
+  readonly getSessionScope?: () => string | undefined;
 }
 
 export class AiGatewayService implements IAiGateway {
@@ -199,6 +236,7 @@ export class AiGatewayService implements IAiGateway {
   private readonly callLogBuffer: ApiCallLogBuffer;
   private readonly onCallLogStart: ((event: AiCallLogStartEvent) => void) | undefined;
   private readonly onCallLogFinish: ((event: AiCallLogFinishEvent) => void) | undefined;
+  private readonly getSessionScope: (() => string | undefined) | undefined;
   private disposed = false;
 
   constructor(options: AiGatewayOptions = {}) {
@@ -210,6 +248,7 @@ export class AiGatewayService implements IAiGateway {
     this.logger = options.logger ?? NOOP_LOGGER;
     this.onCallLogStart = options.onCallLogStart;
     this.onCallLogFinish = options.onCallLogFinish;
+    this.getSessionScope = options.getSessionScope;
     this.retryBaseDelayMs =
       typeof options.retryBaseDelayMs === 'number' && Number.isFinite(options.retryBaseDelayMs) && options.retryBaseDelayMs >= 0
         ? options.retryBaseDelayMs
@@ -248,10 +287,10 @@ export class AiGatewayService implements IAiGateway {
 
     const preset = this.resolvePreset(request);
     if (!preset) {
-      throw new Error('No API preset available for AI completion request.');
+      throw new Error('没有可用的 API 预设，请先配置 API 预设。');
     }
     if (!preset.endpoint.trim()) {
-      throw new Error(`API preset "${preset.name}" is missing an endpoint URL.`);
+      throw new Error(`API 预设「${preset.name}」缺少端点地址，请先填写端点地址。`);
     }
     // SSRF guard on every AI call (including connection tests and the tavern
     // proxy channel, where `preset.endpoint` is the upstream reverse-proxy URL).
@@ -272,11 +311,17 @@ export class AiGatewayService implements IAiGateway {
 
     const toolsTokens =
       request.tools && request.tools.length > 0
-        ? estimateTextTokens(JSON.stringify(request.tools))
+        ? estimateTextTokens(JSON.stringify(request.tools), request.countTokens)
         : 0;
     const preparedMessages =
       preset.contextLimitTokens > 0
-        ? trimMessagesToContextLimit(withPrompts, preset.contextLimitTokens, maxTokens, { toolsTokens })
+        ? trimMessagesToContextLimit(withPrompts, preset.contextLimitTokens, maxTokens, {
+            toolsTokens,
+            // AI-15: host tokenizer + structured worldbook tiers, when the
+            // caller attached them, drive trimming instead of the heuristic.
+            ...(request.countTokens ? { countTokens: request.countTokens } : {}),
+            ...(request.worldbookTiers ? { worldbookTiers: request.worldbookTiers } : {}),
+          })
         : withPrompts;
 
     const nonStreamTimeoutMs =
@@ -368,6 +413,23 @@ export class AiGatewayService implements IAiGateway {
 
             lastChannel = useTavernProxy ? 'tavern' : 'direct';
 
+            // AI-07: unique-session scope by character/chat when available
+            // (explicit request scope > character key > chat scope > host
+            // provider > endpoint legacy fallback inside the adapter).
+            const hostSessionScope = (() => {
+              try {
+                return (this.getSessionScope?.() ?? '').trim();
+              } catch {
+                return '';
+              }
+            })();
+            const resolvedSessionScope =
+              (request.sessionScope ?? '').trim() ||
+              (request.characterCardKey ?? '').trim() ||
+              (request.chatScope ?? '').trim() ||
+              hostSessionScope ||
+              undefined;
+
             const sharedOptions = {
               stream,
               temperature,
@@ -377,10 +439,17 @@ export class AiGatewayService implements IAiGateway {
               topP: request.topP,
               tools: request.tools,
               toolChoice: request.toolChoice,
-              includeStreamUsage: request.includeStreamUsage ?? true,
+              // AI-11: stream_options.include_usage only when explicitly
+              // requested — never unconditionally break incompatible proxies.
+              includeStreamUsage: request.includeStreamUsage ?? false,
               promptCacheKey: request.promptCacheKey,
-              sessionScope: request.sessionScope,
+              sessionScope: resolvedSessionScope,
               sessionSubScope: request.sessionSubScope,
+              characterCardKey: request.characterCardKey,
+              chatScope: request.chatScope,
+              callSource: request.callSource,
+              isConnectionTest: request.isConnectionTest === true,
+              nonPrefillSupport: preset.nonPrefillSupport,
             };
             const protocolRequest = useTavernProxy
               ? buildTavernProxyRequest(preset, preparedMessages, {
@@ -389,10 +458,19 @@ export class AiGatewayService implements IAiGateway {
                 })
               : buildProtocolRequest(preset, preparedMessages, sharedOptions);
 
+            // AI-13: for tavern-proxy calls the REAL upstream headers ride
+            // in the body's `custom_include_headers`, while the fetch
+            // headers only carry host/CSRF headers. Log the merged view
+            // (host headers + custom_include_headers) for debugging; the
+            // log store redacts secrets as usual. The actual fetch still
+            // uses `protocolRequest.headers` untouched.
+            const loggedHeaders = useTavernProxy
+              ? { ...protocolRequest.headers, ...extractCustomIncludeHeadersForLog(protocolRequest.body) }
+              : protocolRequest.headers;
             emitStart(
               useTavernProxy ? 'tavern' : 'direct',
               protocolRequest.url,
-              protocolRequest.headers,
+              loggedHeaders,
               protocolRequest.body,
             );
 
@@ -513,6 +591,7 @@ export class AiGatewayService implements IAiGateway {
                         ...(parsed.usage.promptTokens !== undefined ? { promptTokens: parsed.usage.promptTokens } : {}),
                         ...(parsed.usage.completionTokens !== undefined ? { completionTokens: parsed.usage.completionTokens } : {}),
                         ...(parsed.usage.cachedPromptTokens !== undefined ? { cachedTokens: parsed.usage.cachedPromptTokens } : {}),
+                        ...(parsed.usage.cacheWriteTokens !== undefined ? { cacheWriteTokens: parsed.usage.cacheWriteTokens } : {}),
                       },
                     }
                   : {}),
@@ -536,6 +615,11 @@ export class AiGatewayService implements IAiGateway {
                 mappedError = createAbortError(request.signal);
               } else if (timedOut) {
                 mappedError = createTimeoutError(activeTimeoutMs);
+              } else if (!useTavernProxy && isDirectNetworkFailure(err)) {
+                // AI-10: direct-send network/CORS failures get actionable
+                // Chinese guidance instead of a raw `Failed to fetch`.
+                const reason = err instanceof Error ? err.message : String(err ?? '');
+                mappedError = new Error(directUnreachableHint(protocolRequest.url, reason));
               }
               lastError = mappedError;
               if (attempt >= maxRetries || !isRetryableError(mappedError, request.signal)) {
@@ -690,7 +774,71 @@ export class AiGatewayService implements IAiGateway {
     if (request.presetOverride) {
       return request.presetOverride;
     }
-    return this.settings?.resolveApiPreset(request.role, request.presetId) ?? null;
+
+    const explicitRef = (request.presetId ?? '').trim();
+
+    // AI-03: the settings resolver throws the Chinese missing-preset error
+    // for dangling explicit/feature references; propagate it untouched.
+    const resolved = this.settings?.resolveApiPreset(request.role, request.presetId) ?? null;
+
+    if (explicitRef) {
+      // Defensive AI-03 guard for resolvers that silently fall back: an
+      // explicitly requested preset that resolved to a DIFFERENT preset (or
+      // none) must fail loudly instead of spending the wrong preset's key.
+      if (!resolved || (resolved.id !== explicitRef && resolved.name !== explicitRef)) {
+        throw createMissingApiPresetError(explicitRef);
+      }
+      return this.withLegacyNonPrefillSupport(resolved);
+    }
+
+    if (resolved) {
+      return this.withLegacyNonPrefillSupport(resolved);
+    }
+
+    // AI-06: no saved preset resolved — fall back to the legacy current
+    // `sections.apiConfig` mirror when it is valid (endpoint present).
+    const profile = this.readActiveProfile();
+    if (profile) {
+      const legacy = resolveLegacyApiConfigPreset(profile);
+      if (legacy) {
+        return this.withLegacyNonPrefillSupport(legacy);
+      }
+    }
+    return null;
+  }
+
+  private readActiveProfile(): ReturnType<ISettingsDomain['getActiveProfile']> | null {
+    try {
+      const settings = this.settings;
+      if (!settings) return null;
+      if (typeof settings.getActiveProfile === 'function') {
+        return settings.getActiveProfile();
+      }
+      if (typeof settings.getSnapshot === 'function') {
+        return settings.getSnapshot().profile;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * AI-06: when a preset does not set `nonPrefillSupport` explicitly, fall
+   * back to the legacy global `sections.nonPrefillSupport` from the active
+   * profile (defensive gateway-side mirror of the manager rule, for
+   * settings implementations that do not apply it themselves).
+   */
+  private withLegacyNonPrefillSupport(preset: ApiPresetConfig): ApiPresetConfig {
+    if (preset.nonPrefillSupport !== undefined) {
+      return preset;
+    }
+    const profile = this.readActiveProfile();
+    if (!profile) {
+      return preset;
+    }
+    const globalValue = readLegacyGlobalNonPrefillSupport(profile);
+    return globalValue === undefined ? preset : { ...preset, nonPrefillSupport: globalValue };
   }
 
   private computeBackoffMs(attempt: number): number {

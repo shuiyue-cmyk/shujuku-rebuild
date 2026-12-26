@@ -435,9 +435,10 @@ export function normalizeContentOptimizationSettings(raw: unknown): ContentOptim
   const excludeRuleList = normalizeBoundaryRulesInput(raw['excludeRules']);
   const extractRules = extractRuleList.length > 0 ? JSON.stringify(extractRuleList) : undefined;
   const excludeRules = excludeRuleList.length > 0 ? JSON.stringify(excludeRuleList) : undefined;
+  // TB-09: d681465c clamp ceiling is 100 (UI/store allow 1-100), not 50.
   const maxOptimizations =
     raw['maxOptimizations'] !== undefined
-      ? readBoundedInt(raw['maxOptimizations'], 10, 1, 50)
+      ? readBoundedInt(raw['maxOptimizations'], 10, 1, 100)
       : undefined;
 
   return {
@@ -1938,6 +1939,12 @@ export interface RunContentOptimizationOptions {
   readonly testMode?: boolean;
   /** Canonicalizes `settings.presetId` (id-or-name) before the gateway call. */
   readonly resolvePresetId?: (presetRef: string) => string;
+  /**
+   * TB-07: per-call loop-pass override (manual confirm mode runs one pass
+   * per user-confirmed loop instead of `settings.loopCount` passes at once).
+   * Clamped 1..{@link MAX_OPTIMIZATION_LOOP_COUNT}; unset uses settings.
+   */
+  readonly loopCount?: number;
   /** Base retry backoff in ms (0 disables). Defaults to {@link DEFAULT_OPTIMIZATION_RETRY_BACKOFF_BASE_MS}. */
   readonly retryDelayMs?: number;
   readonly clock?: Clock;
@@ -2086,17 +2093,19 @@ export async function runContentOptimization(
           selectedContent: null,
         };
       }
+      // TB-06: a gate error/timeout/failure must not abort replacement —
+      // d681465c proceeds fail-safe and only warns. Record it as a failure
+      // outcome (router surfaces `决策判定失败（...），本楼照常替换`).
       const message = error instanceof Error ? error.message : String(error);
-      return {
-        status: 'error',
-        originalContent: effectiveContent,
-        candidates: [],
-        selectedContent: null,
-        error: message,
+      gateOutcome = {
+        shouldOptimize: true,
+        reason: `error: ${message}`,
+        skipped: false,
+        durationMs: 0,
       };
     }
 
-    if (!gateOutcome.shouldOptimize) {
+    if (gateOutcome && !gateOutcome.shouldOptimize) {
       return {
         status: 'skipped_by_gate',
         originalContent: effectiveContent,
@@ -2129,9 +2138,10 @@ export async function runContentOptimization(
     1,
     Math.min(MAX_OPTIMIZATION_PARALLEL_COUNT, Math.floor(settings.parallelCount) || 1),
   );
+  const requestedLoopCount = options.loopCount ?? settings.loopCount ?? DEFAULT_OPTIMIZATION_LOOP_COUNT;
   const loopCount = Math.max(
     1,
-    Math.min(MAX_OPTIMIZATION_LOOP_COUNT, Math.floor(settings.loopCount ?? DEFAULT_OPTIMIZATION_LOOP_COUNT)),
+    Math.min(MAX_OPTIMIZATION_LOOP_COUNT, Math.floor(requestedLoopCount) || DEFAULT_OPTIMIZATION_LOOP_COUNT),
   );
   const retryCount = Math.max(0, Math.min(10, Math.floor(settings.retryCount ?? DEFAULT_OPTIMIZATION_RETRY_COUNT)));
   // Baseline semantics: retryCount is the TOTAL attempt count (min 1).

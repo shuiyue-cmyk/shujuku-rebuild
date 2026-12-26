@@ -100,7 +100,8 @@ export type ManualOptimizationReviewDecision =
   | 'apply'
   | 'skip'
   | 'cancel'
-  | { readonly action: 'apply' | 'skip' | 'cancel'; readonly content?: string }
+  | 'reoptimize'
+  | { readonly action: 'apply' | 'skip' | 'cancel' | 'reoptimize'; readonly content?: string }
   | string
   | void;
 

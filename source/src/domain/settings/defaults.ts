@@ -177,13 +177,17 @@ export function normalizeReasoningEffort(value: unknown): ReasoningEffort {
   if (value === false) {
     return 'false';
   }
+  // AI-01 (baseline d681465c): a MISSING reasoning effort defaults to
+  // 'medium' — the legacy request builders wrote reasoning_effort:'medium'
+  // for presets that never set the field. An explicitly stored 'auto' is
+  // still honored verbatim below (VALID_REASONING_EFFORTS contains it).
   if (typeof value !== 'string') {
-    return 'auto';
+    return 'medium';
   }
 
   const normalized = value.trim().toLowerCase();
   if (!normalized) {
-    return 'auto';
+    return 'medium';
   }
   if (VALID_REASONING_EFFORTS.has(normalized)) {
     return normalized as ReasoningEffort;
@@ -191,7 +195,7 @@ export function normalizeReasoningEffort(value: unknown): ReasoningEffort {
   if (normalized === 'none' || normalized === 'off' || normalized === 'disabled') {
     return 'false';
   }
-  return 'auto';
+  return 'medium';
 }
 
 /**
@@ -272,7 +276,7 @@ export function createDefaultApiPreset(overrides?: Partial<ApiPresetConfig>): Ap
     reasoningEffort:
       overrides?.reasoningEffort !== undefined
         ? normalizeReasoningEffort(overrides.reasoningEffort)
-        : 'auto',
+        : 'medium',
     temperature: overrides?.temperature ?? 1.0,
     maxTokens: overrides?.maxTokens ?? 60000,
     contextLimitTokens: overrides?.contextLimitTokens ?? 0,

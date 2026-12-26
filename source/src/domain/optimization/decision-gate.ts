@@ -400,6 +400,36 @@ export async function runWithDeadline<T>(
   }
 }
 
+/**
+ * TB-06: true when the gate FAILED (error / timeout / parse error) and the
+ * run continues fail-safe (`shouldOptimize: true`). Callers surface a
+ * warning toast while proceeding with replacement (d681465c parity).
+ * `gate_disabled` / `missing_api_key` are silent no-op skips, not failures.
+ */
+export function isDecisionGateFailureOutcome(outcome: DecisionGateOutcome | undefined): boolean {
+  if (!outcome || outcome.shouldOptimize !== true || outcome.skipped) return false;
+  return outcome.reason.startsWith('error:')
+    || outcome.reason.startsWith('timeout:')
+    || outcome.reason.startsWith('parse_error:');
+}
+
+/** Human-readable failure detail with the `error:`/`timeout:`/`parse_error:` prefix stripped. */
+export function decisionGateFailureDetail(outcome: DecisionGateOutcome | undefined): string {
+  if (!outcome) return '';
+  return outcome.reason.replace(/^(error|timeout|parse_error):\s*/, '');
+}
+
+/**
+ * TB-06: true when the gate judged the content good and skipped replacement
+ * (d681465c `skipped_by_gate` after a quality verdict). Local non-model
+ * skips (`below_min_length`, duplicate-fingerprint) do not count.
+ */
+export function isDecisionGateQualitySkipOutcome(outcome: DecisionGateOutcome | undefined): boolean {
+  if (!outcome || outcome.shouldOptimize !== false) return false;
+  return outcome.reason !== 'below_min_length'
+    && outcome.reason !== 'duplicate_auto_optimization';
+}
+
 function extractJsonCandidate(rawText: string): string {
   const trimmed = rawText.trim();
   const fenceMatch = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);

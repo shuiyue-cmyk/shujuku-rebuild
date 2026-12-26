@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { markRaw } from 'vue';
+import { replaceVisualizerTemporaryRowIds } from '../../domain/assistants/visualizer-domain';
 import { getUiBridge, readVisualizerSourceRevision } from '../../ui-bridge';
 
 const TABLE_ORDER_FIELD = 'orderNo';
@@ -438,7 +439,7 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       const next: Record<string, boolean> = {};
       Object.keys(this.assistantRiskConfirmations || {}).forEach(key => {
         const turnId = key.slice(0, key.lastIndexOf(':'));
-        if (turnId && aliveIds.has(turnId)) next[key] = this.assistantRiskConfirmations[key];
+        if (turnId && aliveIds.has(turnId)) next[key] = Boolean(this.assistantRiskConfirmations[key]);
       });
       this.assistantRiskConfirmations = next;
     },
@@ -490,7 +491,12 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       const nextIndex = direction === 'up' ? index - 1 : index + 1;
       if (nextIndex < 0 || nextIndex >= this.sheetOrder.length) return;
       const next = [...this.sheetOrder];
-      [next[index], next[nextIndex]] = [next[nextIndex], next[index]];
+      const cur = next[index];
+      const target = next[nextIndex];
+      if (cur !== undefined && target !== undefined) {
+        next[index] = target;
+        next[nextIndex] = cur;
+      }
       this.sheetOrder = next;
       applyOrderNumbers(this.tempData, this.sheetOrder);
       this.setDirty(true);
@@ -564,8 +570,34 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       if (sheetKey) recordCellUpdate(this, sheetKey, rowId, columnName, nextValue);
       this.setDirty(true);
     },
+    /**
+     * Replaces every temporary `temp_...` row_id in the draft with a clean
+     * sequential canonical id (AI-25), writes the canonical ids back into
+     * `tempData`, and rewrites pending inserted-row records so they keep
+     * pointing at the same rows. Returns the temp -> canonical mapping.
+     * Save paths run this BEFORE persisting so a `temp_...` id can never
+     * reach the catalog.
+     */
+    replaceTemporaryRowIds(): Record<string, string> {
+      if (!this.tempData) return {};
+      const mapping = replaceVisualizerTemporaryRowIds(this.tempData as Record<string, unknown>);
+      if (Object.keys(mapping).length === 0) return mapping;
+      const ops = this.pendingDataOps;
+      if (ops) {
+        for (const inserted of ops.insertedRows) {
+          const canonical = mapping[String(inserted.rowId ?? '')];
+          if (canonical) inserted.rowId = canonical;
+        }
+        for (const updated of ops.updatedCells) {
+          const canonical = mapping[String(updated.rowId ?? '')];
+          if (canonical) updated.rowId = canonical;
+        }
+      }
+      return mapping;
+    },
     markSaved(target: VisualizerSaveTarget): void {
-      this.templateBaseData = markRaw(cloneData(this.tempData));
+      const cloned = cloneData(this.tempData);
+      this.templateBaseData = cloned ? markRaw(cloned) : null;
       this.templateBaseSheetOrder = [...this.sheetOrder];
       this.deletedSheetKeys = [];
       resetPendingDataOps(this);
@@ -598,7 +630,8 @@ export const useVisualizerStore = defineStore('acu-v2-visualizer', {
       this.lastSavedAt = Date.now();
     },
     markTemplateSavedWithPendingLocks(): void {
-      this.templateBaseData = markRaw(cloneData(this.tempData));
+      const cloned = cloneData(this.tempData);
+      this.templateBaseData = cloned ? markRaw(cloned) : null;
       this.templateBaseSheetOrder = [...this.sheetOrder];
       this.deletedSheetKeys = [];
       resetPendingDataOps(this);

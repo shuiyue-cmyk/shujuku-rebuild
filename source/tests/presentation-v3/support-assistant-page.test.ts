@@ -157,4 +157,74 @@ describe('AI 客服 · 高手模式独立入口与基础模式同列入口', () 
       vi.unstubAllGlobals();
     }
   });
+
+  it('resolves apiPresetName by preset id OR name so migrated preset_* ids never display blank (AI-02)', async () => {
+    const { findSupportApiPresetByRef, resolveSupportApiPresetName } = await import(
+      '../../src/presentation-v2/stores/support-assistant-store'
+    );
+    const presets = [
+      { id: 'preset_abc123', name: '我的预设' },
+      { id: 'preset_def456', name: '备用预设' },
+    ];
+    // Migrated ID form resolves to the display name (picker options are name-valued).
+    expect(resolveSupportApiPresetName('preset_abc123', presets)).toBe('我的预设');
+    // Name form (as written by the picker) resolves to itself.
+    expect(resolveSupportApiPresetName('备用预设', presets)).toBe('备用预设');
+    expect(resolveSupportApiPresetName('  preset_abc123  ', presets)).toBe('我的预设');
+    // Unknown references are preserved verbatim for a meaningful stale-preset error.
+    expect(resolveSupportApiPresetName('ghost', presets)).toBe('ghost');
+    expect(resolveSupportApiPresetName('', presets)).toBe('');
+    expect(resolveSupportApiPresetName(undefined, presets)).toBe('');
+
+    expect(findSupportApiPresetByRef(presets, 'preset_def456')?.name).toBe('备用预设');
+    expect(findSupportApiPresetByRef(presets, '我的预设')?.id).toBe('preset_abc123');
+    expect(findSupportApiPresetByRef(presets, 'ghost')).toBeNull();
+    expect(findSupportApiPresetByRef(presets, '')).toBeNull();
+    expect(findSupportApiPresetByRef(presets, undefined)).toBeNull();
+  });
+
+  it('fetchCustomModels aborts after 15s so a hung endpoint never leaves fetchingModels stuck (AI-05)', async () => {
+    const settings = createV3Settings();
+    const ctx = await mountV3({ settings });
+    vi.spyOn(ctx.runtime.services.host, 'getRequestHeaders').mockReturnValue({});
+
+    let hangingSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      hangingSignal = init?.signal ?? undefined;
+      init?.signal?.addEventListener('abort', () => {
+        const abortError = new Error('The operation was aborted');
+        abortError.name = 'AbortError';
+        reject(abortError);
+      });
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const { useSupportAssistantStore, SUPPORT_FETCH_MODELS_TIMEOUT_MS } = await import(
+        '../../src/presentation-v2/stores/support-assistant-store'
+      );
+      expect(SUPPORT_FETCH_MODELS_TIMEOUT_MS).toBe(15_000);
+      const store = useSupportAssistantStore();
+      await store.updateCustomApiConfig({
+        url: 'https://hung.example.com/v1',
+        apiKey: 'sk-hung',
+        customApiFormat: 'openai_compat',
+        sendChannel: 'direct',
+        model: '',
+      });
+
+      vi.useFakeTimers();
+      const pending = store.fetchCustomModels();
+      expect(store.fetchingModels).toBe(true);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await pending;
+
+      expect(hangingSignal?.aborted).toBe(true);
+      expect(store.fetchingModels).toBe(false);
+      expect(store.fetchedModels).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
 });

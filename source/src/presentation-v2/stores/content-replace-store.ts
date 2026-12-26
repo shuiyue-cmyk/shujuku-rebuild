@@ -5,7 +5,13 @@
  * + `services.host` + `services.ai` 协作，未绑定 ui-bridge 时优雅降级为内存态。
  */
 import { defineStore, type Pinia } from 'pinia';
-import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP, prepareTextForDecisionTest } from '../../domain/optimization';
+import {
+  DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP,
+  buildPersistedOptimizationExtra,
+  findLastOptimizedMessageIndexInChat,
+  prepareTextForDecisionTest,
+  readPersistedOriginalContent,
+} from '../../domain/optimization';
 import { buildContentQualityDecisionBody } from '../../domain/recall/decision-api-client';
 import {
   DEFAULT_DECISION_MODEL,
@@ -65,7 +71,33 @@ export type ManualOptimizationReviewDecision_ACU =
   | 'apply'
   | 'skip'
   | 'cancel'
-  | { readonly action: 'apply' | 'skip' | 'cancel'; readonly content?: string };
+  | 'reoptimize'
+  | { readonly action: 'apply' | 'skip' | 'cancel' | 'reoptimize'; readonly content?: string };
+
+/**
+ * TB-05 payload from `HostEventRouter.onOptimizationApplied`
+ * (structurally mirrors the router's `OptimizationAppliedEvent`).
+ */
+export interface OptimizationAppliedEvent_ACU {
+  readonly floorIndex: number;
+  readonly originalContent: string;
+  readonly optimizedContent: string;
+  readonly showDiff: boolean;
+  readonly seamlessMode?: boolean;
+  readonly improvementCount?: number;
+  readonly appliedCount?: number;
+  readonly loopCount?: number;
+  readonly openReview?: boolean;
+  readonly manualMode?: boolean;
+}
+
+export interface OptimizationAppliedReview_ACU {
+  readonly floorIndex: number;
+  readonly originalContent: string;
+  readonly optimizedContent: string;
+  readonly improvementCount: number;
+  readonly seamlessMode: boolean;
+}
 
 export interface DecisionGateConfig {
   enabled: boolean;
@@ -159,6 +191,8 @@ interface ContentReplaceState {
   testOutput: string;
   lastOptimizedMessageIndex: number;
   lastOptimizedChatId: string;
+  /** TB-05: last auto-chain applied review (read-only diff + re-optimize). */
+  lastAppliedReview: OptimizationAppliedReview_ACU | null;
   busyAction: ContentReplaceBusyAction;
   message: ContentReplaceMessage | null;
 }
@@ -410,33 +444,64 @@ function extendedOptimizationService(): ExtendedOptimizationServiceLike | null {
   return bridge.runtime.services.optimization as unknown as ExtendedOptimizationServiceLike;
 }
 
-const MANUAL_REVIEW_DIFF_LIMIT = 1200;
-
-function truncateForDiff(text: string): string {
-  const value = String(text ?? '');
-  return value.length > MANUAL_REVIEW_DIFF_LIMIT
-    ? `${value.slice(0, MANUAL_REVIEW_DIFF_LIMIT)}\n…（内容过长已截断）`
-    : value;
-}
-
-/** Builds the read-only original-vs-optimized comparison shown in the manual review dialog. */
-export function buildManualOptimizationDiffMessage_ACU(original: string, optimized: string, showDiff: boolean): string {
+/**
+ * TB-07: manual review shows the FULL diff (d681465c
+ * `optimization-ui-diff` parity) — never truncated at a char limit.
+ */
+export function buildManualOptimizationDiffMessage_ACU(
+  original: string,
+  optimized: string,
+  showDiff: boolean,
+  loopInfo?: { readonly currentLoop?: number; readonly totalLoops?: number },
+): string {
   if (!showDiff) {
     return '生成已完成，正文替换发现可优化的内容。确定要应用替换吗？原文将保留在缓存中，可从原文重新优化。';
   }
-  return [
+  const lines: string[] = [];
+  if (loopInfo?.totalLoops !== undefined && loopInfo.totalLoops > 1) {
+    lines.push(`第 ${loopInfo.currentLoop ?? 1}/${loopInfo.totalLoops} 轮优化`, '');
+  }
+  lines.push(
     '替换前的原文：',
-    truncateForDiff(original),
+    String(original ?? ''),
     '',
     '优化后的正文：',
-    truncateForDiff(optimized),
+    String(optimized ?? ''),
     '',
     '确定要应用这份优化结果吗？',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * TB-05: read-only result-review text for the auto-chain applied dialog
+ * (full, untruncated original vs optimized + improvement count).
+ */
+export function buildOptimizationResultReviewMessage_ACU(
+  original: string,
+  optimized: string,
+  improvementCount?: number,
+): string {
+  const count = improvementCount !== undefined && Number.isFinite(improvementCount)
+    ? Math.max(0, Math.floor(improvementCount))
+    : 0;
+  return [
+    `正文替换完成，累计 ${count} 处改进。`,
+    '',
+    '替换前的原文：',
+    String(original ?? ''),
+    '',
+    '优化后的正文：',
+    String(optimized ?? ''),
+    '',
+    '可点「重新优化」从原文重新计算，或点「关闭」结束。',
   ].join('\n');
 }
 
 let installedManualReviewRuntime: object | null = null;
 let installedManualReviewDispose: (() => void) | null = null;
+let installedOptimizationAppliedRuntime: object | null = null;
+let installedOptimizationAppliedDispose: (() => void) | null = null;
 
 export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
   state: (): ContentReplaceState => ({
@@ -467,6 +532,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     testOutput: '',
     lastOptimizedMessageIndex: -1,
     lastOptimizedChatId: '',
+    lastAppliedReview: null,
     busyAction: '',
     message: null,
   }),
@@ -524,6 +590,21 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       if (this.lastOptimizedChatId && currentChatId && this.lastOptimizedChatId !== currentChatId) {
         this.lastOptimizedMessageIndex = -1;
         this.lastOptimizedChatId = '';
+      }
+      // TB-08: after reload/restart the in-memory index is -1; rediscover
+      // the last optimized floor from its persisted `extra` original.
+      if (this.lastOptimizedMessageIndex < 0) {
+        try {
+          const host = getUiBridge()?.runtime.services.host;
+          const chat = host?.getChat() ?? [];
+          const discovered = findLastOptimizedMessageIndexInChat(chat);
+          if (discovered >= 0) {
+            this.lastOptimizedMessageIndex = discovered;
+            this.lastOptimizedChatId = currentChatId;
+          }
+        } catch {
+          // Discovery is best-effort; manual optimization re-seeds the index.
+        }
       }
       this.seamlessMode = cfg['seamlessMode'] !== false;
       this.autoApply = cfg['autoApply'] !== false;
@@ -1037,7 +1118,14 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         }
         const latestChat = bridge.runtime.services.host.getChat();
         if (!latestChat[messageIndex]) throw new Error('目标楼已不存在，已取消写回。');
-        const nextMessages = latestChat.map((msg, idx) => (idx === messageIndex ? { ...msg, mes: result.selectedContent! } : msg));
+        // TB-08: persist original on the message `extra` (never overwrite).
+        const nextMessages = latestChat.map((msg, idx) => (idx === messageIndex
+          ? {
+            ...msg,
+            mes: result.selectedContent!,
+            extra: buildPersistedOptimizationExtra(msg.extra, currentContent, Date.now(), msg['message_id']),
+          }
+          : msg));
         const ok = await bridge.runtime.services.host.setChatMessages(nextMessages);
         if (!ok) throw new Error('写回聊天消息失败。');
         clearMessageAndToast(this, 'success', '已在当前正文基础上完成优化。', { muteable: false });
@@ -1088,7 +1176,10 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       }
       this.busyAction = 'reoptimize';
       try {
-        const originalContent = optimization.getCachedOriginal(String(messageIndex), currentChatId || undefined);
+        // TB-08: cache first, then the persisted message `extra` original
+        // (survives reload/chat-switch where the LRU may be cold).
+        const originalContent = optimization.getCachedOriginal(String(messageIndex), currentChatId || undefined)
+          ?? readPersistedOriginalContent(capturedFloor.extra);
         if (!originalContent) throw new Error('无法获取上次替换前的原文。');
         const result = await optimization.optimizeContent({
           messageId: String(messageIndex),
@@ -1109,7 +1200,14 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         }
         const chat = bridge.runtime.services.host.getChat();
         if (!chat[messageIndex]) throw new Error('目标楼已不存在，已取消写回。');
-        const nextMessages = chat.map((msg, idx) => (idx === messageIndex ? { ...msg, mes: result.selectedContent! } : msg));
+        // TB-08: keep the FIRST original in `extra` across re-optimizations.
+        const nextMessages = chat.map((msg, idx) => (idx === messageIndex
+          ? {
+            ...msg,
+            mes: result.selectedContent!,
+            extra: buildPersistedOptimizationExtra(msg.extra, originalContent, Date.now(), msg['message_id']),
+          }
+          : msg));
         const ok = await bridge.runtime.services.host.setChatMessages(nextMessages);
         if (!ok) throw new Error('写回聊天消息失败。');
         this.lastOptimizedChatId = currentChatId;
@@ -1133,35 +1231,144 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     async handleManualOptimizationReview(event: ManualOptimizationReviewEvent): Promise<ManualOptimizationReviewDecision_ACU> {
       const original = event.originalContent ?? event.message.mes;
       const toast = useToastStore();
-      let optimized: string | null;
+      // TB-07: router may carry per-loop info on the extended event.
+      const loopInfo = event as ManualOptimizationReviewEvent & {
+        readonly currentLoop?: number;
+        readonly totalLoops?: number;
+        readonly loopCount?: number;
+      };
+      const currentLoop = loopInfo.currentLoop;
+      const totalLoops = loopInfo.totalLoops ?? loopInfo.loopCount ?? this.loopCount;
+      const isLastLoop = totalLoops === undefined || currentLoop === undefined || currentLoop >= totalLoops;
+      const runOnce = async (): Promise<string | null> => {
+        try {
+          return event.runOptimization ? await event.runOptimization() : null;
+        } catch (e) {
+          getUiLogger().error('[ACU-V2] manual optimization review run failed', e);
+          toast.warning('正文优化未能生成替换结果，本轮已跳过替换。', { muteable: false });
+          return null;
+        }
+      };
+      let optimized = await runOnce();
+      // TB-07:「重新优化」inside the review re-runs this loop and re-prompts,
+      // instead of discarding the review (d681465c parity).
+      while (true) {
+        if (!optimized) {
+          toast.warning('正文优化没有生成替换结果，本轮已跳过替换。', { muteable: false });
+          return 'skip';
+        }
+        if (optimized === original) {
+          toast.info('正文无需优化，本轮保持原文。');
+          return 'skip';
+        }
+        const showDiff = event.showDiff === true || this.showDiff;
+        const choice = await useDialogStore().choose<'apply' | 'skip' | 'reoptimize'>({
+          title: '确认替换正文',
+          message: buildManualOptimizationDiffMessage_ACU(original, optimized, showDiff, {
+            ...(currentLoop !== undefined ? { currentLoop } : {}),
+            ...(totalLoops !== undefined ? { totalLoops } : {}),
+          }),
+          actions: [
+            {
+              value: 'apply',
+              label: isLastLoop ? (totalLoops !== undefined && totalLoops > 1 ? '应用并完成' : '应用替换') : '应用并继续',
+              variant: 'primary',
+            },
+            { value: 'skip', label: '跳过本轮' },
+            { value: 'reoptimize', label: '重新优化' },
+          ],
+          cancelLabel: '取消优化',
+        });
+        if (choice === 'apply') return { action: 'apply', content: optimized };
+        if (choice === 'skip') return 'skip';
+        if (choice === 'reoptimize') {
+          optimized = await runOnce();
+          continue;
+        }
+        return 'cancel';
+      }
+    },
+    /**
+     * TB-05: auto-chain applied handler. Always records the applied review
+     * (so「查看对比」/re-optimize can reopen it); presents the read-only
+     * diff dialog with「重新优化」when `showDiff && !seamlessMode`, or when
+     * the seamless toast's「查看对比」action asks via `openReview`.
+     */
+    async handleOptimizationApplied(event: OptimizationAppliedEvent_ACU): Promise<void> {
+      const improvementCount = event.improvementCount ?? event.appliedCount ?? 0;
+      this.lastOptimizedMessageIndex = event.floorIndex;
       try {
-        optimized = event.runOptimization ? await event.runOptimization() : null;
-      } catch (e) {
-        getUiLogger().error('[ACU-V2] manual optimization review run failed', e);
-        toast.warning('正文优化未能生成替换结果，本轮已跳过替换。', { muteable: false });
-        return 'skip';
+        this.lastOptimizedChatId = getUiBridge()?.runtime.services.host.getChatId() ?? this.lastOptimizedChatId;
+      } catch {
+        // Keep the previously recorded chat scope.
       }
-      if (!optimized) {
-        toast.warning('正文优化没有生成替换结果，本轮已跳过替换。', { muteable: false });
-        return 'skip';
-      }
-      if (optimized === original) {
-        toast.info('正文无需优化，本轮保持原文。');
-        return 'skip';
-      }
-      const showDiff = event.showDiff === true || this.showDiff;
-      const choice = await useDialogStore().choose<'apply' | 'skip'>({
-        title: '确认替换正文',
-        message: buildManualOptimizationDiffMessage_ACU(original, optimized, showDiff),
+      this.lastAppliedReview = {
+        floorIndex: event.floorIndex,
+        originalContent: event.originalContent,
+        optimizedContent: event.optimizedContent,
+        improvementCount,
+        seamlessMode: event.seamlessMode === true,
+      };
+      this.message = null;
+      const shouldPresent = event.openReview === true
+        || (event.showDiff === true && event.seamlessMode !== true && event.manualMode !== true);
+      if (!shouldPresent) return;
+      const choice = await useDialogStore().choose<'reoptimize' | 'close'>({
+        title: '正文替换完成',
+        message: buildOptimizationResultReviewMessage_ACU(
+          event.originalContent,
+          event.optimizedContent,
+          improvementCount,
+        ),
+        badge: { label: '已替换', variant: 'success' },
         actions: [
-          { value: 'apply', label: '应用替换', variant: 'primary' },
-          { value: 'skip', label: '跳过本轮' },
+          { value: 'reoptimize', label: '重新优化' },
+          { value: 'close', label: '关闭', variant: 'primary' },
         ],
-        cancelLabel: '取消',
       });
-      if (choice === 'apply') return { action: 'apply', content: optimized };
-      if (choice === 'skip') return 'skip';
-      return 'cancel';
+      if (choice === 'reoptimize') {
+        await this.reoptimizeLatest();
+      }
+    },
+    /**
+     * TB-05: registers {@link handleOptimizationApplied} on the live event
+     * router (`setOptimizationAppliedHandler`). Idempotent per runtime.
+     */
+    installOptimizationAppliedHandler(): () => void {
+      const bridge = getUiBridge();
+      if (!bridge) return () => {};
+      const runtime = bridge.runtime;
+      if (installedOptimizationAppliedRuntime === runtime && installedOptimizationAppliedDispose) {
+        return installedOptimizationAppliedDispose;
+      }
+      installedOptimizationAppliedDispose?.();
+      installedOptimizationAppliedRuntime = null;
+      installedOptimizationAppliedDispose = null;
+      const eventRouter = runtime.services.eventRouter as unknown as {
+        setOptimizationAppliedHandler?: (
+          handler: ((event: OptimizationAppliedEvent_ACU) => void | Promise<void>) | null | undefined,
+        ) => void;
+      };
+      if (typeof eventRouter.setOptimizationAppliedHandler !== 'function') {
+        return () => {};
+      }
+      const handler = (event: OptimizationAppliedEvent_ACU): Promise<void> =>
+        this.handleOptimizationApplied(event);
+      const clearIfCurrent = (): void => {
+        if (installedOptimizationAppliedRuntime === runtime) {
+          installedOptimizationAppliedRuntime = null;
+          installedOptimizationAppliedDispose = null;
+        }
+      };
+      eventRouter.setOptimizationAppliedHandler(handler);
+      const dispose = (): void => {
+        if (installedOptimizationAppliedRuntime !== runtime) return;
+        eventRouter.setOptimizationAppliedHandler?.(null);
+        clearIfCurrent();
+      };
+      installedOptimizationAppliedRuntime = runtime;
+      installedOptimizationAppliedDispose = dispose;
+      return dispose;
     },
     /**
      * Registers the manual Diff-review handler with the Wave-3 runtime
@@ -1184,6 +1391,9 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       installedManualReviewDispose?.();
       installedManualReviewRuntime = null;
       installedManualReviewDispose = null;
+      // TB-05: boot installs the applied-review handler alongside manual
+      // review so auto-chain diff feedback works without visiting the page.
+      this.installOptimizationAppliedHandler();
 
       const handler = (event: ManualOptimizationReviewEvent): Promise<ManualOptimizationReviewDecision_ACU> =>
         this.handleManualOptimizationReview(event);
@@ -1191,6 +1401,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         if (installedManualReviewRuntime === runtime) {
           installedManualReviewRuntime = null;
           installedManualReviewDispose = null;
+          installedOptimizationAppliedDispose?.();
         }
       };
 
@@ -1222,7 +1433,14 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
           const chat = host.getChat();
           const floor = chat[event.floorIndex];
           if (!floor || floor.mes !== expectedOriginal) return;
-          const next = chat.map((msg, idx) => (idx === event.floorIndex ? { ...msg, mes: decision.content! } : msg));
+          // TB-08: fallback write-back also persists the message `extra`.
+          const next = chat.map((msg, idx) => (idx === event.floorIndex
+            ? {
+              ...msg,
+              mes: decision.content!,
+              extra: buildPersistedOptimizationExtra(msg.extra, expectedOriginal, Date.now(), msg['message_id']),
+            }
+            : msg));
           const ok = await host.setChatMessages(next);
           if (ok && typeof host.saveChat === 'function') await host.saveChat();
         });
@@ -1253,6 +1471,16 @@ export function installManualOptimizationReviewHandlerAtBoot_ACU(pinia?: Pinia):
     return useContentReplaceStore(pinia).installManualOptimizationReviewHandler();
   } catch (error) {
     getUiLogger().warn('[ACU-V2] 手动优化复核处理器的启动注册失败:', error);
+    return () => {};
+  }
+}
+
+/** TB-05 root-boot entry point for the auto-chain applied-review handler. */
+export function installOptimizationAppliedHandlerAtBoot_ACU(pinia?: Pinia): () => void {
+  try {
+    return useContentReplaceStore(pinia).installOptimizationAppliedHandler();
+  } catch (error) {
+    getUiLogger().warn('[ACU-V2] 正文替换完成复核处理器的启动注册失败:', error);
     return () => {};
   }
 }

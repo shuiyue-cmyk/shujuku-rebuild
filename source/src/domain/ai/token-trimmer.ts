@@ -14,7 +14,7 @@
  * Pure functions only. Zero global mutable state.
  */
 
-import type { AiChatMessage } from '../contracts';
+import type { AiChatMessage, WorldbookTrimTier } from '../contracts';
 
 const CJK_CHAR_PATTERN =
   /[\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/;
@@ -30,8 +30,26 @@ const TRIMMABLE_SEGMENT_PATTERN =
  * CJK ideographs/kana/hangul/fullwidth symbols count ~1.5 tokens each; other
  * characters count ~0.25 tokens each (4 chars ≈ 1 token).
  */
-export function estimateTextTokens(text: string): number {
+/** Optional host tokenizer callback (AI-15): returns the token count for a text. */
+export type CountTokensFn = (text: string) => number;
+
+function runHostCounter(text: string, countTokens: CountTokensFn | undefined): number | undefined {
+  if (!countTokens) return undefined;
+  try {
+    const value = Number(countTokens(text));
+    return Number.isFinite(value) && value >= 0 ? Math.ceil(value) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function estimateTextTokens(text: string, countTokens?: CountTokensFn): number {
   if (!text) return 0;
+
+  const hosted = runHostCounter(text, countTokens);
+  if (hosted !== undefined) {
+    return hosted;
+  }
 
   let cjkCount = 0;
   let otherCount = 0;
@@ -49,25 +67,36 @@ export function estimateTextTokens(text: string): number {
 
 /**
  * Estimates total token count for a chat message list including per-message framing.
+ * When a host tokenizer callback is provided it measures every message text.
  */
-export function estimateMessagesTokens(messages: readonly AiChatMessage[]): number {
+export function estimateMessagesTokens(
+  messages: readonly AiChatMessage[],
+  countTokens?: CountTokensFn,
+): number {
   if (messages.length === 0) return 0;
 
   let total = REPLY_PRIMING_TOKENS;
   for (const message of messages) {
-    total += MESSAGE_FRAMING_TOKENS + estimateTextTokens(message.content);
+    total += MESSAGE_FRAMING_TOKENS + estimateTextTokens(message.content, countTokens);
   }
   return total;
 }
 
-function messageTokens(message: AiChatMessage): number {
-  return MESSAGE_FRAMING_TOKENS + estimateTextTokens(message.content);
+function messageTokens(message: AiChatMessage, countTokens?: CountTokensFn): number {
+  return MESSAGE_FRAMING_TOKENS + estimateTextTokens(message.content, countTokens);
 }
 
 /**
- * Effective input budget for a context limit. The output reserve is capped at
- * half the limit so `contextLimitTokens < maxTokens` can never zero the budget:
- * at least half of the limit always remains available for input.
+ * Effective input budget for a context limit (AI-15 safe output reservation).
+ *
+ * Legacy `d681465c` compared the prompt directly against `contextLimitTokens`
+ * with NO output-reserve subtraction. Safe reservation therefore must never
+ * halve the budget merely because the preset default `maxTokens` (60000)
+ * exceeds the limit: when the requested output reserve meets or exceeds the
+ * whole limit, the reserve is ignored and the full limit remains the input
+ * budget (`limit=32768, maxTokens=60000` → budget 32768, not 16384). Only a
+ * genuine sub-limit reserve is subtracted, still capped at half the limit so
+ * the budget can never collapse to zero.
  */
 export function effectiveContextBudgetTokens(
   contextLimitTokens: number,
@@ -79,6 +108,9 @@ export function effectiveContextBudgetTokens(
   const limit = Math.floor(contextLimitTokens);
   const rawReserve =
     Number.isFinite(reserveOutputTokens) && reserveOutputTokens > 0 ? Math.floor(reserveOutputTokens) : 0;
+  if (rawReserve >= limit) {
+    return limit;
+  }
   const reserve = Math.min(rawReserve, Math.floor(limit * 0.5));
   return Math.max(1, limit - reserve);
 }
@@ -104,12 +136,7 @@ function stripLargestTrimmableSegment(content: string): string | null {
  * greenlight → extra bluelight (constant) → main-book bluelight (constant,
  * dropped last). Mirrors legacy `ContextTrimTier_ACU`.
  */
-export type ContextTrimTier =
-  | 'agent_skill'
-  | 'additional_green'
-  | 'primary_green'
-  | 'additional_blue'
-  | 'primary_blue';
+export type ContextTrimTier = WorldbookTrimTier;
 
 export const CONTEXT_TRIM_TIER_ORDER: readonly ContextTrimTier[] = [
   'agent_skill',
@@ -334,6 +361,8 @@ export interface TrimMessagesOptions {
     | readonly (ContextTrimTier | undefined | null)[];
   /** Random source for minimal-drop selection within a tier. Default `Math.random`. */
   readonly rng?: () => number;
+  /** Optional host tokenizer callback; when provided it replaces the heuristic estimator (AI-15). */
+  readonly countTokens?: CountTokensFn;
 }
 
 /**
@@ -396,7 +425,9 @@ export function trimMessagesToContextLimit(
     return readRuntimeWorldbookTier(message);
   });
   const rng = options?.rng ?? Math.random;
-  if (estimateMessagesTokens(working) <= budget) {
+  const countTokens = options?.countTokens;
+  const measure = (msgs: readonly AiChatMessage[]): number => estimateMessagesTokens(msgs, countTokens);
+  if (measure(working) <= budget) {
     return working;
   }
 
@@ -422,7 +453,7 @@ export function trimMessagesToContextLimit(
     const target = working[bestIndex];
     if (!target) break;
     working[bestIndex] = { ...target, content: bestStripped };
-    if (estimateMessagesTokens(working) <= budget) {
+    if (measure(working) <= budget) {
       return working;
     }
   }
@@ -432,7 +463,7 @@ export function trimMessagesToContextLimit(
   // overage, randomly chosen among minimal combinations (legacy semantics).
   if (tierByOriginalIndex.some(tier => tier !== undefined)) {
     for (const tier of CONTEXT_TRIM_TIER_ORDER) {
-      if (estimateMessagesTokens(working) <= budget) {
+      if (measure(working) <= budget) {
         return working;
       }
       const items: TierTrimItem[] = [];
@@ -441,11 +472,11 @@ export function trimMessagesToContextLimit(
         if (originalIndex === undefined || tierByOriginalIndex[originalIndex] !== tier) continue;
         const msg = working[position];
         if (!msg) continue;
-        const tokens = messageTokens(msg);
+        const tokens = messageTokens(msg, countTokens);
         if (tokens > 0) items.push({ id: String(position), tokens });
       }
       if (items.length === 0) continue;
-      const needed = estimateMessagesTokens(working) - budget;
+      const needed = measure(working) - budget;
       if (needed <= 0) return working;
       const picked = selectMinimalRandomDropsForTier(items, needed, rng);
       const dropPositions = picked
@@ -456,7 +487,7 @@ export function trimMessagesToContextLimit(
         working.splice(position, 1);
         origIndices.splice(position, 1);
       }
-      if (working.length === 0 || estimateMessagesTokens(working) <= budget) {
+      if (working.length === 0 || measure(working) <= budget) {
         return working;
       }
     }
@@ -469,7 +500,7 @@ export function trimMessagesToContextLimit(
     for (let i = 0; i < working.length; i += 1) {
       const msg = working[i];
       if (!msg || msg.trimmable !== true) continue;
-      const tokens = messageTokens(msg);
+      const tokens = messageTokens(msg, countTokens);
       if (tokens > bestTokens) {
         bestTokens = tokens;
         bestIndex = i;
@@ -478,7 +509,7 @@ export function trimMessagesToContextLimit(
     if (bestIndex < 0) break;
     working.splice(bestIndex, 1);
     origIndices.splice(bestIndex, 1);
-    if (working.length === 0 || estimateMessagesTokens(working) <= budget) {
+    if (working.length === 0 || measure(working) <= budget) {
       return working;
     }
   }
@@ -499,7 +530,7 @@ export function trimMessagesToContextLimit(
 
   let usedTokens = REPLY_PRIMING_TOKENS;
   for (const msg of leadingSystem) {
-    usedTokens += messageTokens(msg);
+    usedTokens += messageTokens(msg, countTokens);
   }
 
   // Protect the first non-system (task) message when it fits with the tail;
@@ -508,10 +539,10 @@ export function trimMessagesToContextLimit(
   const last = rest[rest.length - 1];
   let protectedFirst: AiChatMessage | undefined;
   if (first) {
-    const tailTokens = last && last !== first ? messageTokens(last) : 0;
-    if (rest.length === 1 || usedTokens + messageTokens(first) + tailTokens <= budget) {
+    const tailTokens = last && last !== first ? messageTokens(last, countTokens) : 0;
+    if (rest.length === 1 || usedTokens + messageTokens(first, countTokens) + tailTokens <= budget) {
       protectedFirst = first;
-      usedTokens += messageTokens(first);
+      usedTokens += messageTokens(first, countTokens);
     }
   }
 
@@ -520,7 +551,7 @@ export function trimMessagesToContextLimit(
   for (let i = pool.length - 1; i >= 0; i -= 1) {
     const msg = pool[i];
     if (!msg) continue;
-    const tokens = messageTokens(msg);
+    const tokens = messageTokens(msg, countTokens);
     if (usedTokens + tokens > budget) {
       break;
     }

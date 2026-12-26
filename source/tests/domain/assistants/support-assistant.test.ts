@@ -9,14 +9,16 @@ import type {
 } from '@domain/contracts';
 import {
   createDefaultSupportAssistantSettings,
-  getSupportKbArticle,
-  listSupportKbTopics,
   normalizeSupportAssistantSettings,
   redactDiagnosticsForSupport,
+  SupportAssistantService,
+} from '@domain/assistants/support-assistant';
+import {
+  getSupportKbArticle,
+  listSupportKbTopics,
   searchSupportKbTopics,
   SUPPORT_KB_ARTICLES,
-  SupportAssistantService,
-} from '@domain/assistants';
+} from '@domain/assistants/support-knowledge-base';
 
 function createSequenceAiGateway(replies: readonly string[]): {
   gateway: IAiGateway;
@@ -279,9 +281,10 @@ describe('SupportAssistantService', () => {
     expect(result.ok).toBe(true);
     expect(result.diagnosticsAttached).toBe(false);
     expect(providerCalled).toBe(false);
-    const userMsg = ai.requests[0]?.messages[1]?.content ?? '';
-    expect(userMsg).not.toContain('sk-should-not-leak');
-    expect(userMsg).not.toContain('Attached redacted diagnostics snapshot');
+    const allMessages = (ai.requests[0]?.messages ?? []).map(m => m.content).join('\n');
+    expect(allMessages).not.toContain('sk-should-not-leak');
+    expect(allMessages).not.toContain('用户授权附带的脱敏诊断信息');
+    expect(allMessages).not.toContain('Attached redacted diagnostics snapshot');
   });
 
   it('attaches redacted diagnostics when includeDiagnostics is true', async () => {
@@ -300,10 +303,15 @@ describe('SupportAssistantService', () => {
 
     expect(result.ok).toBe(true);
     expect(result.diagnosticsAttached).toBe(true);
+    // Diagnostics ride in the SYSTEM message (d681465c parity); the user turn stays the bare question.
+    const systemMsg = ai.requests[0]?.messages[0]?.content ?? '';
     const userMsg = ai.requests[0]?.messages[1]?.content ?? '';
-    expect(userMsg).toContain('"activeTables": 3');
-    expect(userMsg).not.toContain('sk-live-secret');
-    expect(userMsg).not.toContain('live-token');
+    const allMessages = (ai.requests[0]?.messages ?? []).map(m => m.content).join('\n');
+    expect(systemMsg).toContain('用户授权附带的脱敏诊断信息');
+    expect(systemMsg).toContain('"activeTables": 3');
+    expect(userMsg).toBe('Check my config please.');
+    expect(allMessages).not.toContain('sk-live-secret');
+    expect(allMessages).not.toContain('live-token');
   });
 
   it('prefers supportAssistantSettings over stale supportAssistant and support sections', () => {

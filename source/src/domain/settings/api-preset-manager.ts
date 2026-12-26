@@ -84,8 +84,13 @@ function readBoolean(record: Readonly<Record<string, unknown>>, keys: readonly s
 function collectScopeGuardTargets(raw: unknown): ScopeGuardTarget[] {
   const found = new Set<ScopeGuardTarget>();
 
+  // AI-16 (baseline d681465c scope-guard-prompt.ts): transitional shapes
+  // carry NO implicit "all targets" meaning. A bare `true` or a bare
+  // `{ enabled: true }` without explicit target flags enables nothing —
+  // legacy configs reached through migration must not suddenly inject the
+  // scope-guard/safety prompts into every feature.
   if (raw === true) {
-    return [...SCOPE_GUARD_TARGET_KEYS];
+    return [];
   }
 
   if (Array.isArray(raw)) {
@@ -95,25 +100,23 @@ function collectScopeGuardTargets(raw: unknown): ScopeGuardTarget[] {
       }
     }
   } else if (isPlainRecord(raw)) {
-    let sawExplicitTarget = false;
-    if ('targets' in raw && (Array.isArray(raw['targets']) || isPlainRecord(raw['targets']))) {
-      for (const target of collectScopeGuardTargets(raw['targets'])) {
-        found.add(target);
-        sawExplicitTarget = true;
+    const hasEnabled = 'enabled' in raw;
+    const hasTargets = 'targets' in raw;
+    if (hasEnabled || hasTargets) {
+      // Transitional `{ enabled, targets }` shape (master semantics): only
+      // `enabled === true` together with an explicit `targets` selection
+      // counts; every other transitional form enables no targets.
+      if (raw['enabled'] === true && (Array.isArray(raw['targets']) || isPlainRecord(raw['targets']))) {
+        for (const target of collectScopeGuardTargets(raw['targets'])) {
+          found.add(target);
+        }
       }
-    }
-
-    for (const key of SCOPE_GUARD_TARGET_KEYS) {
-      if (Object.prototype.hasOwnProperty.call(raw, key)) {
-        sawExplicitTarget = true;
-        if (raw[key] === true) {
+    } else {
+      for (const key of SCOPE_GUARD_TARGET_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(raw, key) && raw[key] === true) {
           found.add(key);
         }
       }
-    }
-
-    if (!sawExplicitTarget && raw['enabled'] === true) {
-      return [...SCOPE_GUARD_TARGET_KEYS];
     }
   }
 
@@ -599,18 +602,84 @@ export function resolveDefaultApiPreset(profile: ProfileSettingsState): ApiPrese
   return findApiPresetByIdOrName(profile.apiPresets, typeof ref === 'string' ? ref : undefined);
 }
 
+/** Builds the loud missing-preset error for AI-03 (never fall back silently). */
+export function createMissingApiPresetError(ref: string): Error {
+  return new Error(`所选 API 预设「${ref}」已不存在，请重新选择。`);
+}
+
+function normalizePresetRef(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * AI-06 legacy fallback: builds a preset from the legacy current-config
+ * mirror `sections.apiConfig` (master `resolveApiConfigByPreset('')`
+ * returns the current `apiConfig`). Returns `null` unless the mirror is a
+ * plain record carrying a non-empty endpoint — i.e. a usable legacy config.
+ */
+export function resolveLegacyApiConfigPreset(
+  profile: ProfileSettingsState,
+): ApiPresetConfig | null {
+  const raw = profile.sections?.['apiConfig'];
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const preset = normalizeApiPreset(raw);
+  if (!preset.endpoint.trim()) {
+    return null;
+  }
+  return preset;
+}
+
+/**
+ * AI-06: reads the legacy GLOBAL `sections.nonPrefillSupport` flag, used
+ * only when a preset does not set `nonPrefillSupport` explicitly.
+ */
+export function readLegacyGlobalNonPrefillSupport(
+  profile: ProfileSettingsState,
+): boolean | undefined {
+  const sections = profile.sections;
+  if (!isPlainRecord(sections)) {
+    return undefined;
+  }
+  return readBoolean(sections, ['nonPrefillSupport', 'non_prefill_support']);
+}
+
+function withLegacyNonPrefillSupport(
+  profile: ProfileSettingsState,
+  preset: ApiPresetConfig,
+): ApiPresetConfig {
+  if (preset.nonPrefillSupport !== undefined) {
+    return preset;
+  }
+  const globalValue = readLegacyGlobalNonPrefillSupport(profile);
+  if (globalValue === undefined) {
+    return preset;
+  }
+  return { ...preset, nonPrefillSupport: globalValue };
+}
+
 /**
  * Resolves the effective API preset for an optional feature role or explicit
  * preset ID. Every reference (explicit, role, chat binding, active, default)
  * is matched by both `id` and `name` so callers storing either never miss.
  *
  * Resolution order:
- * 1. `explicitPresetId` (by id or name, when found)
- * 2. `profile.featurePresetIds[role]` (when found)
- * 3. Chat-bound preset via `options.chatKey` (when found)
- * 4. `profile.activeApiPresetId` (when found)
+ * 1. `explicitPresetId` (by id or name) — a non-empty explicit reference
+ *    that does not exist FAILS LOUDLY (AI-03) instead of silently spending
+ *    the wrong preset's key on an unrelated model.
+ * 2. `profile.featurePresetIds[role]` — likewise, a dangling non-empty
+ *    feature binding fails loudly.
+ * 3. Chat-bound preset via `options.chatKey` — a dangling chat binding
+ *    fails loudly too.
+ * 4. `profile.activeApiPresetId` (when found; stale values fall through)
  * 5. `sections.defaultApiPresetName` (when found)
- * 6. First preset in `profile.apiPresets`, or `null` when empty.
+ * 6. First preset in `profile.apiPresets`
+ * 7. Legacy `sections.apiConfig` current-config mirror (AI-06), when valid
+ * 8. `null` when nothing usable exists.
+ *
+ * Presets that do not set `nonPrefillSupport` explicitly inherit the legacy
+ * global `sections.nonPrefillSupport` (AI-06).
  */
 export function resolveEffectiveApiPreset(
   profile: ProfileSettingsState,
@@ -618,33 +687,52 @@ export function resolveEffectiveApiPreset(
   explicitPresetId?: string,
   options?: ResolveEffectiveApiPresetOptions,
 ): ApiPresetConfig | null {
-  const presets = profile.apiPresets;
-  if (presets.length === 0) {
-    return null;
-  }
+  const presets = profile.apiPresets ?? [];
+  const finish = (preset: ApiPresetConfig): ApiPresetConfig =>
+    withLegacyNonPrefillSupport(profile, preset);
 
-  if (explicitPresetId) {
-    const explicit = findApiPresetByIdOrName(presets, explicitPresetId);
-    if (explicit) return explicit;
+  const explicitRef = normalizePresetRef(explicitPresetId);
+  if (explicitRef) {
+    const explicit = findApiPresetByIdOrName(presets, explicitRef);
+    if (!explicit) {
+      throw createMissingApiPresetError(explicitRef);
+    }
+    return finish(explicit);
   }
 
   if (role) {
-    const rolePreset = findApiPresetByIdOrName(presets, profile.featurePresetIds[role]);
-    if (rolePreset) return rolePreset;
+    const roleRef = normalizePresetRef(profile.featurePresetIds?.[role]);
+    if (roleRef) {
+      const rolePreset = findApiPresetByIdOrName(presets, roleRef);
+      if (!rolePreset) {
+        throw createMissingApiPresetError(roleRef);
+      }
+      return finish(rolePreset);
+    }
   }
 
   if (options?.chatKey) {
-    const chatPreset = resolveChatBoundApiPreset(profile, options.chatKey);
-    if (chatPreset) return chatPreset;
+    const chatRef = normalizePresetRef(readChatBoundPresetRef(profile.sections, options.chatKey));
+    if (chatRef) {
+      const chatPreset = findApiPresetByIdOrName(presets, chatRef);
+      if (!chatPreset) {
+        throw createMissingApiPresetError(chatRef);
+      }
+      return finish(chatPreset);
+    }
   }
 
   const active = findApiPresetByIdOrName(presets, profile.activeApiPresetId);
-  if (active) return active;
+  if (active) return finish(active);
 
   const defaultPreset = resolveDefaultApiPreset(profile);
-  if (defaultPreset) return defaultPreset;
+  if (defaultPreset) return finish(defaultPreset);
 
-  return presets[0] ?? null;
+  const first = presets[0];
+  if (first) return finish(first);
+
+  const legacy = resolveLegacyApiConfigPreset(profile);
+  return legacy ? finish(legacy) : null;
 }
 
 /** Convenience wrapper projecting the chat-bound preset into runtime resolution. */
@@ -1160,30 +1248,42 @@ export function deleteApiPresetInProfile(
  */
 export function validateHttpEndpoint(url: string): { valid: boolean; reason?: string } {
   if (typeof url !== 'string') {
-    return { valid: false, reason: 'Endpoint URL must be a string.' };
+    return { valid: false, reason: '端点地址必须是字符串。' };
   }
 
   const trimmed = url.trim();
   if (!trimmed) {
-    return { valid: false, reason: 'Endpoint URL cannot be empty.' };
+    return { valid: false, reason: '端点地址不能为空。' };
+  }
+
+  if (trimmed.includes('\\')) {
+    return { valid: false, reason: '端点地址不能包含反斜杠，请使用正斜杠。' };
+  }
+
+  if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    return { valid: false, reason: '端点不能使用协议相对 URL（//host），请使用完整 http(s):// 地址。' };
   }
 
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { valid: false, reason: 'Endpoint URL is not a valid absolute URL.' };
+    return { valid: false, reason: '端点地址无法解析，请填写完整 http(s):// 地址。' };
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return {
       valid: false,
-      reason: `Unsupported URL protocol "${parsed.protocol}". Only http: and https: are allowed.`,
+      reason: `端点仅支持 http:// 或 https://，检测到不支持的协议「${parsed.protocol}」。`,
     };
   }
 
   if (!parsed.hostname) {
-    return { valid: false, reason: 'Endpoint URL must include a hostname.' };
+    return { valid: false, reason: '端点地址缺少主机名。' };
+  }
+
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: '端点地址不能内嵌用户名/密码（凭据），请把密钥填入 API Key 栏。' };
   }
 
   return { valid: true };

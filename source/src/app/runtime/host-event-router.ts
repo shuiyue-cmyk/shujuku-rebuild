@@ -67,6 +67,12 @@ import {
   type ChronicleEntryInput,
 } from '../../domain/optimization/token-savings';
 import {
+  decisionGateFailureDetail,
+  isDecisionGateFailureOutcome,
+  isDecisionGateQualitySkipOutcome,
+} from '../../domain/optimization/decision-gate';
+import { buildPersistedOptimizationExtra } from '../../domain/optimization/optimization-domain';
+import {
   getLockScopeKey,
   resolveLockStateForSheet,
 } from '../../domain/table/table-lock-manager';
@@ -112,6 +118,29 @@ export interface ManualOptimizationReviewEvent extends ManualOptimizationReviewE
   readonly floorIndex: number;
   readonly message: ChatMessageRecord & { mes: string };
   readonly recentContext: string;
+  /** TB-07: 1-based loop currently awaiting confirmation (manual mode only). */
+  readonly currentLoop?: number;
+  /** TB-07: total configured loops in manual mode. */
+  readonly totalLoops?: number;
+  /** TB-07: alias of `totalLoops` (settings `loopCount`). */
+  readonly loopCount?: number;
+}
+
+/** TB-05 payload handed to `onOptimizationApplied` after an auto-chain write-back. */
+export interface OptimizationAppliedEvent {
+  readonly floorIndex: number;
+  readonly originalContent: string;
+  readonly optimizedContent: string;
+  readonly showDiff: boolean;
+  readonly seamlessMode?: boolean;
+  /** TB-05: patches actually applied (completion-toast count). */
+  readonly improvementCount?: number;
+  readonly appliedCount?: number;
+  readonly loopCount?: number;
+  /** TB-05: seamless-toast「查看对比」click asks the handler to present the review now. */
+  readonly openReview?: boolean;
+  /** Manual-confirm write-back: the per-loop diff was already shown, so the handler must not auto-present a second review. */
+  readonly manualMode?: boolean;
 }
 
 export interface TurnPromptInjector {
@@ -140,12 +169,7 @@ export interface HostEventRouterOptions {
   readonly onFillRunEnded?: () => void;
   readonly onNotice?: RouterNoticeHandler;
   readonly onManualOptimizationReview?: ManualOptimizationReviewHandler;
-  readonly onOptimizationApplied?: (event: {
-    readonly floorIndex: number;
-    readonly originalContent: string;
-    readonly optimizedContent: string;
-    readonly showDiff: boolean;
-  }) => void;
+  readonly onOptimizationApplied?: (event: OptimizationAppliedEvent) => void | Promise<void>;
   /** GENERATION_ENDED debounce (TT dispatches ENDED before STOPPED; default 500ms). */
   readonly endedDebounceMs?: number;
   readonly onBeforeGenerationInitCheck?: (params: {
@@ -218,6 +242,41 @@ interface VectorSyncWithW10Options {
     readonly signal?: AbortSignal;
     readonly vectorMirror?: UdbV3VectorMirrorRef | null;
   }): Promise<VectorSyncResult>;
+}
+
+/** Optimization result extended with Wave-11 applied-count / gate fields. */
+interface OptimizationResultExtended {
+  readonly status: string;
+  readonly selectedContent?: string | null;
+  readonly error?: string;
+  readonly appliedCount?: number;
+  readonly failedCount?: number;
+  readonly noChange?: boolean;
+  readonly candidates?: readonly { readonly appliedCount?: number }[];
+  readonly gateOutcome?: {
+    readonly shouldOptimize: boolean;
+    readonly reason: string;
+    readonly skipped: boolean;
+    readonly durationMs: number;
+  };
+}
+
+/** Domain recording surface used to dedup gate-skipped floors (TB-06). */
+interface OptimizationDomainGateRecorder {
+  recordAutoOptimizationProcessed?: (
+    messageId: string,
+    content: string,
+    chatId?: string,
+  ) => Promise<unknown> | unknown;
+}
+
+/** TB-05/TB-06 completion text: `正文优化完成，累计 N 处改进。` (+ loop note when >1). */
+export function buildOptimizationCompletionText_ACU(improvementCount: number, loopCount?: number): string {
+  const count = Number.isFinite(improvementCount) && improvementCount > 0 ? Math.floor(improvementCount) : 0;
+  const loops = loopCount !== undefined && Number.isFinite(loopCount) && loopCount > 1 ? Math.floor(loopCount) : 0;
+  return loops > 0
+    ? `正文优化完成，共 ${loops} 轮优化，累计 ${count} 处改进。`
+    : `正文优化完成，累计 ${count} 处改进。`;
 }
 
 /** Chat-wide vector deletion across all isolation slots (PR-13). */
@@ -2723,13 +2782,30 @@ export class HostEventRouter implements IHostEventRouter {
       }
 
       let optimizationDoneFlag = false;
-      const applyOptimizedContent = async (selectedContent: string): Promise<string | null> => {
+      let gateQualitySkippedFlag = false;
+      const applyOptimizedContent = async (
+        selectedContent: string,
+        improvementCount?: number,
+        applyOptions?: { readonly manualMode?: boolean },
+      ): Promise<string | null> => {
         if (!isScopeCurrent() || this.wasStoppedByUser) return null;
         const latestChat = this.host.getChat();
         const currentMsg = latestChat[floorIndex];
         if (!currentMsg) return null;
         const originalContent = message.mes;
+        const count = improvementCount !== undefined && Number.isFinite(improvementCount)
+          ? Math.max(0, Math.floor(improvementCount))
+          : (selectedContent !== originalContent ? 1 : 0);
         currentMsg.mes = selectedContent;
+        // TB-08: persist the true original on the chat message itself so
+        //「重新优化（从原文重算）」survives reload/chat-switch; never
+        // overwrite an already-persisted original on re-optimization.
+        currentMsg.extra = buildPersistedOptimizationExtra(
+          currentMsg.extra,
+          originalContent,
+          this.clock.now(),
+          currentMsg['message_id'],
+        );
         if (typeof this.host.emitMessageUpdated === 'function') {
           this.host.emitMessageUpdated(floorIndex);
           await this.host.saveChat();
@@ -2740,20 +2816,72 @@ export class HostEventRouter implements IHostEventRouter {
         if (!isScopeCurrent()) return null;
         extraMeta['optimizationApplied'] = true;
         optimizationDoneFlag = true;
-        try {
-          this.onOptimizationApplied?.({
-            floorIndex,
-            originalContent,
-            optimizedContent: selectedContent,
-            showDiff: optSettings.showDiff === true,
-          });
-        } catch (error: unknown) {
-          this.logger.warn(`[HostEventRouter] onOptimizationApplied failed: ${errorMessage(error)}`);
+        const showDiff = optSettings.showDiff === true;
+        const seamless = optSettings.seamlessMode === true;
+        const appliedEvent: OptimizationAppliedEvent = {
+          floorIndex,
+          originalContent,
+          optimizedContent: selectedContent,
+          showDiff,
+          seamlessMode: seamless,
+          improvementCount: count,
+          appliedCount: count,
+          loopCount: optSettings.loopCount ?? 1,
+          ...(applyOptions?.manualMode ? { manualMode: true } : {}),
+        };
+        // The handler may present a modal review and await the user; the
+        // auto-chain must not block (fill etc.) on that, so the initial
+        // invocation is fire-and-forget (sync part still records/queues).
+        const invokeAppliedHandler = async (event: OptimizationAppliedEvent): Promise<boolean> => {
+          if (!this.onOptimizationApplied) return false;
+          try {
+            await this.onOptimizationApplied(event);
+            return true;
+          } catch (error: unknown) {
+            this.logger.warn(`[HostEventRouter] onOptimizationApplied failed: ${errorMessage(error)}`);
+            return false;
+          }
+        };
+        if (this.onOptimizationApplied) {
+          try {
+            void Promise.resolve(this.onOptimizationApplied(appliedEvent)).catch((error: unknown) => {
+              this.logger.warn(`[HostEventRouter] onOptimizationApplied failed: ${errorMessage(error)}`);
+            });
+          } catch (error: unknown) {
+            this.logger.warn(`[HostEventRouter] onOptimizationApplied failed: ${errorMessage(error)}`);
+          }
         }
-        if (optSettings.showDiff === true && optSettings.seamlessMode !== true) {
-          this.notify('info', '正文优化已完成，可在正文替换页查看对比。', '正文替换');
+        const doneText = buildOptimizationCompletionText_ACU(count, optSettings.loopCount);
+        if (applyOptions?.manualMode) {
+          // Manual confirm already showed the per-loop diff; completion
+          // feedback is the success toast (d681465c manual finish).
+          this.notify('success', doneText, '正文替换', { muteable: true });
+        } else if (showDiff && !seamless) {
+          // TB-05: read-only diff review is presented by the registered
+          // handler (content-replace-store, with「重新优化」); no toast —
+          // the dialog itself is the feedback.
+        } else if (showDiff && seamless) {
+          // TB-05: seamless mode must not pop a modal; toast with an
+          // actionable「查看对比」entry (`muteable: false` bypasses 静默).
+          this.notify('success', doneText, '正文替换', {
+            muteable: false,
+            action: {
+              label: '查看对比',
+              onClick: async () => {
+                const handled = await invokeAppliedHandler({ ...appliedEvent, openReview: true });
+                if (!handled) {
+                  this.notify(
+                    'info',
+                    `替换前的原文：\n${originalContent}\n\n优化后的正文：\n${selectedContent}`,
+                    '正文替换完成',
+                    { muteable: false },
+                  );
+                }
+              },
+            },
+          });
         } else {
-          this.notify('success', '正文优化完成。', '正文替换', { muteable: true });
+          this.notify('success', doneText, '正文替换', { muteable: true });
         }
         return selectedContent;
       };
@@ -2763,29 +2891,78 @@ export class HostEventRouter implements IHostEventRouter {
           return null;
         }
         const recentContext = collectRecentMessages(chat.slice(0, floorIndex)).join('\n');
-        const runOptimizationOnce = async (): Promise<string | null> => {
+        interface OptRunOutcome {
+          readonly selectedContent: string | null;
+          readonly appliedCount: number;
+          readonly status: string;
+        }
+        const runOptimizationDetailed = async (
+          contentOverride?: string,
+          runOptions?: { readonly manual?: boolean; readonly loopCount?: number; readonly bypassGate?: boolean },
+        ): Promise<OptRunOutcome> => {
           // Carry the chat scope explicitly so the optimization original-cache
           // key (`chatId::floorIndex`) matches regardless of seeding order.
           // (Typed via a widened local request: the shared contract omits
-          // `chatId`, the concrete domain honors it.)
+          // `chatId`/`manual`/`loopCount`, the concrete domain honors them.)
           const optRequest: {
             messageId: string;
             content: string;
             recentContext: string;
             chatId?: string;
+            manual?: boolean;
+            bypassGate?: boolean;
+            loopCount?: number;
           } = {
             messageId: String(floorIndex),
-            content: message.mes,
+            content: contentOverride ?? message.mes,
             recentContext,
             chatId: this.host.getChatId() ?? undefined,
+            ...(runOptions?.manual ? { manual: true } : {}),
+            ...(runOptions?.bypassGate ? { bypassGate: true } : {}),
+            ...(runOptions?.loopCount !== undefined ? { loopCount: runOptions.loopCount } : {}),
           };
-          const optResult = await this.optimization.optimizeContent(optRequest);
+          const optResult = await this.optimization.optimizeContent(optRequest) as OptimizationResultExtended;
           extraMeta['optimizationStatus'] = optResult.status;
+          // TB-06: gate failure -> warning toast, replacement still proceeds.
+          if (isDecisionGateFailureOutcome(optResult.gateOutcome)) {
+            this.notify(
+              'warning',
+              `决策判定失败（${decisionGateFailureDetail(optResult.gateOutcome)}），本楼照常替换`,
+              '正文替换',
+            );
+          }
+          // TB-06: gate judged quality good -> info toast + record the floor
+          // as processed so duplicate ENDED events never re-run the gate.
+          if (optResult.status === 'skipped_by_gate' && isDecisionGateQualitySkipOutcome(optResult.gateOutcome)) {
+            gateQualitySkippedFlag = true;
+            optimizationDoneFlag = true;
+            this.notify('info', '替换前判定：本楼正文质量良好，无需替换。', '正文替换');
+            const recorder = this.optimization as unknown as OptimizationDomainGateRecorder;
+            if (typeof recorder.recordAutoOptimizationProcessed === 'function') {
+              try {
+                await recorder.recordAutoOptimizationProcessed(
+                  String(floorIndex),
+                  contentOverride ?? message.mes,
+                  this.host.getChatId() ?? undefined,
+                );
+              } catch {
+                // Router-level processed marking below still dedups.
+              }
+            }
+            return { selectedContent: null, appliedCount: 0, status: optResult.status };
+          }
           if (optResult.status === 'error' && optResult.error) {
             this.notify('warning', `正文优化失败：${optResult.error}`, '正文替换');
           }
-          if (optResult.status !== 'ok' || !optResult.selectedContent) return null;
-          return optResult.selectedContent;
+          if (optResult.status !== 'ok' || !optResult.selectedContent) {
+            return { selectedContent: null, appliedCount: 0, status: optResult.status };
+          }
+          const appliedCount = optResult.appliedCount !== undefined && Number.isFinite(optResult.appliedCount)
+            ? Math.max(0, Math.floor(optResult.appliedCount))
+            : (optResult.candidates?.[0]?.appliedCount !== undefined
+              ? Math.max(0, Math.floor(optResult.candidates[0].appliedCount!))
+              : (optResult.selectedContent !== (contentOverride ?? message.mes) ? 1 : 0));
+          return { selectedContent: optResult.selectedContent, appliedCount, status: optResult.status };
         };
 
         if (!optSettings.autoApply && !optSettings.seamlessMode) {
@@ -2799,40 +2976,123 @@ export class HostEventRouter implements IHostEventRouter {
             );
             return null;
           }
-          const decision: ManualOptimizationReviewDecision = await handler({
-            floorIndex,
-            message,
-            recentContext,
-            showDiff: optSettings.showDiff === true,
-            originalContent: message.mes,
-            runOptimization: runOptimizationOnce,
-          });
-          if (!isScopeCurrent() || this.wasStoppedByUser) {
-            extraMeta['optimizationStatus'] = 'manual_review_stale';
-            return null;
+          // TB-07: per-loop confirmation. Each loop runs ONE domain pass on
+          // the working content (previously confirmed loops feed the next;
+          // a skipped loop keeps the working content and continues — it
+          // must not silently skip every remaining loop). Only the final
+          // accumulated content is written back, once.
+          const totalLoops = Math.max(
+            1,
+            Math.min(10, Math.floor(optSettings.loopCount ?? 1) || 1),
+          );
+          let workingContent = message.mes;
+          let confirmedContent: string | null = null;
+          let confirmedCount = 0;
+          let reoptimizeAttempts = 0;
+          let loopIndex = 1;
+          while (loopIndex <= totalLoops) {
+            if (!isScopeCurrent() || this.wasStoppedByUser) {
+              extraMeta['optimizationStatus'] = 'manual_review_stale';
+              return null;
+            }
+            const pendingRef: { current: OptRunOutcome | null } = { current: null };
+            const runForThisLoop = async (): Promise<string | null> => {
+              const outcome = await runOptimizationDetailed(workingContent, {
+                manual: true,
+                loopCount: 1,
+                bypassGate: loopIndex > 1,
+              });
+              pendingRef.current = outcome;
+              return outcome.selectedContent;
+            };
+            const reviewEvent: ManualOptimizationReviewEvent = {
+              floorIndex,
+              message,
+              recentContext,
+              showDiff: optSettings.showDiff === true,
+              originalContent: workingContent,
+              currentLoop: loopIndex,
+              totalLoops,
+              loopCount: totalLoops,
+              runOptimization: runForThisLoop,
+            };
+            const decision: ManualOptimizationReviewDecision = await handler(reviewEvent);
+            if (!isScopeCurrent() || this.wasStoppedByUser) {
+              extraMeta['optimizationStatus'] = 'manual_review_stale';
+              return null;
+            }
+            // Parse the decision (explicit actions first; any other
+            // non-empty string remains legacy approved-content).
+            type ParsedDecision =
+              | { readonly kind: 'apply'; readonly content?: string }
+              | { readonly kind: 'skip' }
+              | { readonly kind: 'cancel' }
+              | { readonly kind: 'reoptimize' };
+            const parseDecision = (value: ManualOptimizationReviewDecision): ParsedDecision => {
+              if (value === true || value === 'apply') return { kind: 'apply' };
+              if (value === 'skip') return { kind: 'skip' };
+              if (value === 'cancel') return { kind: 'cancel' };
+              if (value === 'reoptimize') return { kind: 'reoptimize' };
+              if (typeof value === 'string' && value.trim().length > 0) {
+                return { kind: 'apply', content: value };
+              }
+              if (isRecord(value)) {
+                const action = value['action'];
+                if (action === 'apply' || action === 'skip' || action === 'cancel' || action === 'reoptimize') {
+                  const c = value['content'];
+                  return action === 'apply' && typeof c === 'string' && c.length > 0
+                    ? { kind: 'apply', content: c }
+                    : { kind: action };
+                }
+              }
+              // false/null/undefined legacy no-decision = skip this loop.
+              return { kind: 'skip' };
+            };
+            const parsed = parseDecision(decision);
+            if (gateQualitySkippedFlag) {
+              // Gate already judged this floor good: abort all remaining
+              // loops instead of re-running optimization per loop.
+              extraMeta['optimizationStatus'] = 'skipped_by_gate';
+              return null;
+            }
+            if (parsed.kind === 'cancel') {
+              extraMeta['optimizationStatus'] = 'manual_cancelled';
+              return null;
+            }
+            if (parsed.kind === 'reoptimize') {
+              // Re-run THIS loop from the same working content; confirmed
+              // earlier loops are kept. Bounded to avoid a stuck handler.
+              reoptimizeAttempts += 1;
+              if (reoptimizeAttempts > 10) {
+                loopIndex += 1;
+              }
+              continue;
+            }
+            reoptimizeAttempts = 0;
+            if (parsed.kind === 'skip') {
+              // Skip only this loop: working content (incl. previously
+              // confirmed loops) carries into the next loop / final write.
+              loopIndex += 1;
+              continue;
+            }
+            const approved = parsed.content ?? pendingRef.current?.selectedContent
+              ?? await runForThisLoop();
+            if (!approved) {
+              if (gateQualitySkippedFlag) {
+                extraMeta['optimizationStatus'] = 'skipped_by_gate';
+                return null;
+              }
+              // Run produced nothing this loop: treat as skipping this loop.
+              loopIndex += 1;
+              continue;
+            }
+            confirmedContent = approved;
+            workingContent = approved;
+            confirmedCount += pendingRef.current?.appliedCount ?? 0;
+            loopIndex += 1;
           }
-          let shouldApply = false;
-          let approvedContent: string | undefined;
-          if (decision === true || decision === 'apply') {
-            shouldApply = true;
-          } else if (typeof decision === 'string' && decision.trim().length > 0) {
-            shouldApply = true;
-            approvedContent = decision;
-          } else if (isRecord(decision) && decision['action'] === 'apply') {
-            shouldApply = true;
-            const c = decision['content'];
-            if (typeof c === 'string' && c.length > 0) approvedContent = c;
-          } else if (decision === 'cancel' || (isRecord(decision) && decision['action'] === 'cancel')) {
-            extraMeta['optimizationStatus'] = 'manual_cancelled';
-            return null;
-          } else {
-            extraMeta['optimizationStatus'] = 'manual_review';
-            return null;
-          }
-          if (!shouldApply) return null;
-          const selected = approvedContent ?? await runOptimizationOnce();
-          if (!selected) return null;
-          return applyOptimizedContent(selected);
+          if (confirmedContent === null || confirmedContent === message.mes) return null;
+          return applyOptimizedContent(confirmedContent, confirmedCount || undefined, { manualMode: true });
         }
 
         const optProgressHandle = this.notify(
@@ -2853,13 +3113,16 @@ export class HostEventRouter implements IHostEventRouter {
           },
         );
         let selected: string | null = null;
+        let appliedCount: number | undefined;
         try {
-          selected = await runOptimizationOnce();
+          const outcome = await runOptimizationDetailed();
+          selected = outcome.selectedContent;
+          appliedCount = outcome.appliedCount;
         } finally {
           optProgressHandle?.dismiss();
         }
         if (!selected) return null;
-        return applyOptimizedContent(selected);
+        return applyOptimizedContent(selected, appliedCount);
       };
 
       const runAutoFill = async (overrideMessageText?: string): Promise<void> => {

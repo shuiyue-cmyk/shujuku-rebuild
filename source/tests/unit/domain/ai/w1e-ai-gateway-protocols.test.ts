@@ -91,7 +91,7 @@ function sseResponse(chunks: string[]): Response {
 
 describe('token-trimmer context limit (P0-1)', () => {
   it('never collapses the budget to zero when contextLimitTokens < maxTokens', () => {
-    expect(effectiveContextBudgetTokens(32768, 60000)).toBe(16384);
+    expect(effectiveContextBudgetTokens(32768, 60000)).toBe(32768);
     expect(effectiveContextBudgetTokens(1000, 999999)).toBeGreaterThanOrEqual(500);
     expect(effectiveContextBudgetTokens(0, 100)).toBe(0);
   });
@@ -942,9 +942,8 @@ describe('SSRF guard, top_p, session scope, prompt cache (P1/P2)', () => {
     expect(() => assertSafeHttpEndpoint('https://192.168.1.5/v1')).not.toThrow();
     expect(() => assertSafeHttpEndpoint('http://my-relay.example.com/v1')).not.toThrow();
     expect(() => assertSafeHttpEndpoint('/api/backends/chat-completions/generate')).not.toThrow();
-    // Existing domain-layer credential-in-URL behavior is preserved (allowed;
-    // the ui-bridge facade layer remains the strict credential gate).
-    expect(() => assertSafeHttpEndpoint('https://user:pass@api.example.com/v1')).not.toThrow();
+    // PR-37: embedded credentials are blocked at the domain layer too.
+    expect(() => assertSafeHttpEndpoint('https://user:pass@api.example.com/v1')).toThrow(/凭据/);
     // Dangerous schemes and metadata endpoints stay blocked.
     expect(() => assertSafeHttpEndpoint('javascript:alert(1)')).toThrow();
     expect(() => assertSafeHttpEndpoint('file:///etc/passwd')).toThrow();

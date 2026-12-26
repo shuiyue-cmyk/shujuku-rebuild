@@ -293,14 +293,19 @@ describe('W7-D V1/V2 incremental ops (compileTemplateAssistantDraft)', () => {
     expect(sheet.content[1]?.[3]).toBe('calm');
     expect(sheet.sourceData.ddl).toContain('faction');
 
-    // Add/delete column on a DDL sheet without providing ddl is rejected.
-    expect(() => compileTemplateAssistantDraft({
+    // AI-21: add/delete column on a DDL sheet without providing ddl patches
+    // the existing custom DDL in place instead of rejecting or regenerating.
+    const patchedAdd = compileTemplateAssistantDraft({
       catalog,
       draft: v2Draft(catalog, [{
         op: 'patch_sheet_schema', sheetKey: 'sheet_characters',
         patch: { addColumns: [{ name: 'Extra' }] },
       }]),
-    })).toThrow(/patch\.ddl/);
+    });
+    const patchedSheet = sheetOf(patchedAdd.candidateData, 'sheet_characters');
+    expect(patchedSheet.content[0]).toEqual(['row_id', 'Name', 'Role', 'Extra']);
+    expect(patchedSheet.sourceData.ddl).toContain('role TEXT');
+    expect(patchedSheet.sourceData.ddl).toContain('extra');
 
     // Deleting a column is high-risk.
     const deletion = compileTemplateAssistantDraft({

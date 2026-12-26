@@ -338,24 +338,25 @@ function normalizeMappedIpv6Host(host: string): string {
  * `metadata.google.internal`), and reserved ranges (`0.0.0.0/8`,
  * multicast/reserved IPv4, unspecified/multicast/documentation IPv6) —
  * including IPv4-mapped and NAT64-embedded spellings of them. Embedded URL
- * credentials keep their existing domain-layer behavior (allowed; call-log
- * redaction strips them) — the stricter ui-bridge facade is unchanged.
+ * credentials (`user:pass@host`) are blocked here too (PR-37): put the key in
+ * the API-key field instead. All validation messages are Chinese (PR-37)
+ * while the TauriTavern LAN relaxation above is preserved.
  */
 export function assertSafeHttpEndpoint(endpoint: string): void {
   const raw = String(endpoint ?? '').trim();
   if (!raw) {
-    throw new Error('Endpoint URL is empty.');
+    throw new Error('端点地址为空。');
   }
   if (raw.includes('\\')) {
-    throw new Error('Endpoint URL must not contain backslashes.');
+    throw new Error('端点地址不能包含反斜杠，请使用正斜杠。');
   }
   if (raw.startsWith('//') || raw.startsWith('/\\')) {
-    throw new Error('Protocol-relative URLs are not allowed.');
+    throw new Error('端点不能使用协议相对 URL（//host），请使用完整 http(s):// 地址。');
   }
   if (!/^https?:/i.test(raw)) {
     const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
     if (schemeMatch) {
-      throw new Error(`Unsupported endpoint protocol "${schemeMatch[1]}". Only http: and https: are allowed.`);
+      throw new Error(`端点仅支持 http:// 或 https://，检测到不支持的协议「${schemeMatch[1]}」。`);
     }
     return;
   }
@@ -364,22 +365,25 @@ export function assertSafeHttpEndpoint(endpoint: string): void {
   try {
     url = new URL(raw);
   } catch {
-    throw new Error('Endpoint URL is not a valid absolute URL.');
+    throw new Error('端点地址无法解析，请填写完整 http(s):// 地址。');
   }
   if (!url.hostname) {
-    throw new Error('Endpoint URL must include a hostname.');
+    throw new Error('端点地址缺少主机名。');
+  }
+  if (url.username || url.password) {
+    throw new Error('端点地址不能内嵌用户名/密码（凭据），请把密钥填入 API Key 栏。');
   }
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
   if (BLOCKED_METADATA_HOSTS.has(host)) {
-    throw new Error(`Cloud metadata endpoint "${host}" is not permitted.`);
+    throw new Error(`端点指向云元数据地址「${host}」，已拒绝（存在 SSRF 风险）。`);
   }
 
   const numericHost = normalizeMappedIpv6Host(host);
   if (isBlockedIpv4Address(numericHost)) {
-    throw new Error(`Blocked metadata or reserved IP endpoint "${host}" is not permitted.`);
+    throw new Error(`端点指向被拒绝的元数据/保留地址「${host}」，已拒绝（存在 SSRF 风险）。`);
   }
   if (numericHost.includes(':') && isBlockedIpv6Address(numericHost)) {
-    throw new Error(`Blocked metadata or reserved IP endpoint "${host}" is not permitted.`);
+    throw new Error(`端点指向被拒绝的元数据/保留地址「${host}」，已拒绝（存在 SSRF 风险）。`);
   }
 }
 
@@ -731,10 +735,54 @@ function normalizeModelForSession(model: string): string {
   return raw.length <= 128 ? raw : '';
 }
 
+function newRandomSessionUuid(): string {
+  const cryptoObject: Crypto | undefined = globalThis.crypto;
+  if (cryptoObject && typeof cryptoObject.randomUUID === 'function') {
+    return cryptoObject.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+  });
+}
+
 /**
- * Returns a copy of `existingHeaders` with a deterministic `x-opencode-session`
- * UUID attached ONLY when `endpoint` is an OpenCode Go endpoint and the caller
- * did not already supply one (case-insensitive check).
+ * Per-runtime OpenCode Go session ids (AI-08, master `OPENCODE_SESSION_IDS`):
+ * one RANDOM UUID per (endpoint, namespace, model) for the lifetime of this
+ * process/runtime — stable within a run for prompt-cache affinity, but never
+ * a permanent deterministic UUID surviving restarts. Capped LRU-style at 64.
+ */
+const OPENCODE_SESSION_IDS = new Map<string, string>();
+
+function resolveOpencodeSessionId(endpoint: string, namespace: string | undefined, model: string): string {
+  const normalizedEndpoint = stripTrailingSlashes(endpoint).toLowerCase();
+  const normalizedNamespace = normalizeNamespace(namespace);
+  const normalizedModel = normalizeModelForSession(model);
+  const key = `${normalizedEndpoint}\n${normalizedNamespace}\n${normalizedModel}`;
+  const existing = OPENCODE_SESSION_IDS.get(key);
+  if (existing !== undefined) {
+    OPENCODE_SESSION_IDS.delete(key);
+    OPENCODE_SESSION_IDS.set(key, existing);
+    return existing;
+  }
+  const sessionId = newRandomSessionUuid();
+  OPENCODE_SESSION_IDS.set(key, sessionId);
+  if (OPENCODE_SESSION_IDS.size > 64) {
+    const oldest = OPENCODE_SESSION_IDS.keys().next().value;
+    if (oldest !== undefined) {
+      OPENCODE_SESSION_IDS.delete(oldest);
+    }
+  }
+  return sessionId;
+}
+
+/**
+ * Returns a copy of `existingHeaders` with a per-runtime random
+ * `x-opencode-session` UUID attached ONLY when `endpoint` is an OpenCode Go
+ * endpoint and the caller did not already supply one (case-insensitive check).
+ * AI-08: matching master, the id is random per runtime (memoized per
+ * endpoint+namespace+model within the process), not deterministic across
+ * restarts.
  */
 export function buildOpencodeSessionHeader(
   endpoint: string,
@@ -753,13 +801,7 @@ export function buildOpencodeSessionHeader(
     }
   }
 
-  const normalizedEndpoint = stripTrailingSlashes(endpoint).toLowerCase();
-  const normalizedNamespace = normalizeNamespace(namespace);
-  const normalizedModel = normalizeModelForSession(model);
-  const sessionId = formatDeterministicUuid(
-    `unbirthdb-opencode-session:v1\n${normalizedEndpoint}\n${normalizedNamespace}\n${normalizedModel}`,
-  );
-  result['x-opencode-session'] = sessionId;
+  result['x-opencode-session'] = resolveOpencodeSessionId(endpoint, namespace, model);
   return result;
 }
 
@@ -839,16 +881,56 @@ function resolveUniqueSessionHeaderName(value: unknown): string {
   return trimmed;
 }
 
-function resolveUniqueSessionFeatureKey(namespace: string | undefined): string {
+/** Extra scope inputs for the unique session header (AI-07). */
+export interface UniqueSessionHeaderOptions {
+  readonly characterCardKey?: string;
+  readonly chatScope?: string;
+  readonly callSource?: string;
+  readonly isConnectionTest?: boolean;
+}
+
+function resolveUniqueSessionFeatureKey(
+  namespace: string | undefined,
+  options?: UniqueSessionHeaderOptions,
+): string {
   const raw = (namespace ?? '').trim().toLowerCase();
   if (raw.startsWith('cont-')) return 'continuation';
-  return normalizeNamespace(raw) || 'default';
+  if (raw) return normalizeNamespace(raw) || raw;
+  // AI-07: connection tests get their own feature key (master
+  // `resolveUniqueSessionFeatureKey_ACU` returned 'connection-test').
+  const callSource = (options?.callSource ?? '').trim().toLowerCase();
+  if (options?.isConnectionTest === true || callSource === '连接测试' || callSource === 'connection-test') {
+    return 'connection-test';
+  }
+  return 'default';
+}
+
+/**
+ * AI-07 scope resolution (master `buildUniqueSessionId_ACU`): an explicit
+ * session scope wins, then the current character-card key, then the chat
+ * scope; the endpoint URL is only the last-resort legacy fallback when the
+ * host supplied no character/chat scope at all.
+ */
+function resolveUniqueSessionScope(
+  preset: Pick<ApiPresetConfig, 'endpoint'>,
+  sessionScope?: string,
+  options?: UniqueSessionHeaderOptions,
+): string {
+  const explicit = (sessionScope ?? '').trim();
+  if (explicit) return explicit;
+  const characterCardKey = (options?.characterCardKey ?? '').trim();
+  if (characterCardKey) return characterCardKey;
+  const chatScope = (options?.chatScope ?? '').trim();
+  if (chatScope) return chatScope;
+  return stripTrailingSlashes(preset.endpoint).toLowerCase() || 'global';
 }
 
 /**
  * Returns a copy of `existingHeaders` with a deterministic session UUID header
  * attached when `preset.uniqueSessionHeaderEnabled === true` and the caller
- * did not already supply the same header (case-insensitive).
+ * did not already supply the same header (case-insensitive). The UUID seed is
+ * scoped by character/chat + feature + sub-scope (AI-07), so different
+ * characters/chats on the same endpoint never share one session.
  */
 export function buildUniqueSessionHeader(
   preset: Pick<ApiPresetConfig, 'endpoint' | 'model' | 'uniqueSessionHeaderEnabled' | 'uniqueSessionHeaderName'>,
@@ -857,6 +939,7 @@ export function buildUniqueSessionHeader(
   existingHeaders: Readonly<Record<string, string>>,
   sessionScope?: string,
   sessionSubScope?: string,
+  options?: UniqueSessionHeaderOptions,
 ): Record<string, string> {
   const result: Record<string, string> = { ...existingHeaders };
   if (preset.uniqueSessionHeaderEnabled !== true) {
@@ -871,11 +954,8 @@ export function buildUniqueSessionHeader(
     }
   }
 
-  const scope =
-    (sessionScope ?? '').trim() ||
-    stripTrailingSlashes(preset.endpoint).toLowerCase() ||
-    'global';
-  const featureKey = resolveUniqueSessionFeatureKey(namespace);
+  const scope = resolveUniqueSessionScope(preset, sessionScope, options);
+  const featureKey = resolveUniqueSessionFeatureKey(namespace, options);
   const subScope = (sessionSubScope ?? '').trim().toLowerCase();
   void model;
   result[headerName] = formatDeterministicUuid(
@@ -918,6 +998,20 @@ export interface ProtocolRequestOptions {
   readonly expectJson?: boolean;
   readonly sessionScope?: string;
   readonly sessionSubScope?: string;
+  /** Character-card scope for the unique session header (AI-07). */
+  readonly characterCardKey?: string;
+  /** Chat scope for the unique session header (AI-07). */
+  readonly chatScope?: string;
+  /** Human-readable call source for unique-session feature keys (AI-07). */
+  readonly callSource?: string;
+  /** Marks connection-test calls; scopes the unique session header (AI-07). */
+  readonly isConnectionTest?: boolean;
+  /**
+   * Explicit non-prefill override (AI-06): when set it wins over the preset
+   * value; when unset the preset value is used (which the gateway may itself
+   * have resolved from the legacy global flag).
+   */
+  readonly nonPrefillSupport?: boolean;
   /** Native tool definitions in (OpenAI nested) or flat shape; converted per protocol. */
   readonly tools?: readonly AiToolDefinition[];
   readonly toolChoice?: AiToolChoice;
@@ -996,6 +1090,10 @@ export function buildCustomIncludeHeaderLines(options: {
   readonly uniqueSessionHeaderName?: string;
   readonly sessionScope?: string;
   readonly sessionSubScope?: string;
+  readonly characterCardKey?: string;
+  readonly chatScope?: string;
+  readonly callSource?: string;
+  readonly isConnectionTest?: boolean;
 }): string {
   const entries = new Map<string, [string, string]>();
   const sanitizedKey = sanitizeHeaderValue(options.apiKey);
@@ -1067,6 +1165,12 @@ export function buildCustomIncludeHeaderLines(options: {
       existingRecord,
       options.sessionScope,
       options.sessionSubScope,
+      {
+        characterCardKey: options.characterCardKey,
+        chatScope: options.chatScope,
+        callSource: options.callSource,
+        isConnectionTest: options.isConnectionTest,
+      },
     );
     for (const [key, value] of Object.entries(withUnique)) {
       const lower = key.toLowerCase();
@@ -1129,6 +1233,12 @@ function finalizeDirectHeaders(
     withOpencode,
     options.sessionScope,
     options.sessionSubScope,
+    {
+      characterCardKey: options.characterCardKey,
+      chatScope: options.chatScope,
+      callSource: options.callSource,
+      isConnectionTest: options.isConnectionTest,
+    },
   );
   return preset.publicServiceMode === true
     ? stripManagedClientHeaders(withUnique)
@@ -1180,24 +1290,55 @@ function composeTavernIncludeBody(
     }
   }
 
-  if (!isRecord(parsed)) {
+  // AI-17 (master composeCustomIncludeBody): a YAML sequence root merges
+  // its record items instead of dropping every plugin field; a mapping
+  // root merges directly. Non-record roots keep the raw user text.
+  const userFields: Record<string, unknown> = {};
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      if (!isRecord(item)) continue;
+      for (const [key, value] of Object.entries(item)) {
+        userFields[key] = value;
+      }
+    }
+  } else if (isRecord(parsed)) {
+    for (const [key, value] of Object.entries(parsed)) {
+      userFields[key] = value;
+    }
+  } else {
     return raw;
   }
-  let added = false;
-  const merged: Record<string, unknown> = {};
+
+  let changed = false;
+  const merged: Record<string, unknown> = { ...userFields };
   for (const [key, value] of Object.entries(pluginFields)) {
-    if (!Object.prototype.hasOwnProperty.call(parsed, key)) {
+    if (key === 'stream_options' && isRecord(value)) {
+      // AI-17: plugin stream_options merge INTO the user's stream_options
+      // (plugin wins per-field, e.g. include_usage) instead of being
+      // dropped whenever the user already declared the key.
+      const current = merged[key];
+      const combined: Record<string, unknown> = {
+        ...(isRecord(current) ? current : {}),
+        ...value,
+      };
+      if (JSON.stringify(combined) !== JSON.stringify(current)) {
+        merged[key] = combined;
+        changed = true;
+      }
+      continue;
+    }
+    if (key === 'thinking' && Object.prototype.hasOwnProperty.call(merged, key)) {
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(merged, key)) {
       merged[key] = value;
-      added = true;
+      changed = true;
     }
   }
-  if (!added) {
+  if (!changed) {
     return raw;
   }
-  return JSON.stringify({
-    ...merged,
-    ...parsed,
-  });
+  return JSON.stringify(merged);
 }
 
 function parseIncludeBodyObject(raw: string | undefined): Record<string, unknown> {
@@ -1381,8 +1522,22 @@ function resolveGeminiUrl(endpoint: string, model: string, stream: boolean): str
   return appendGoogleApiPath(endpoint, `${modelPath}:${action}`);
 }
 
+const VALID_REASONING_EFFORT_VALUES: ReadonlySet<string> = new Set([
+  'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'false', 'auto',
+]);
+
+/**
+ * AI-01 (master api-call.ts): a missing/invalid reasoning effort falls back
+ * to `'medium'`; an explicitly stored `'auto'` is honored (callers omit the
+ * parameter for it). Presets normally arrive normalized, but direct callers
+ * may hand-build one with an unset field.
+ */
 function resolveReasoningEffort(effort: ReasoningEffort): ReasoningEffort {
-  return effort;
+  const raw = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
+  if (!raw) {
+    return 'medium';
+  }
+  return VALID_REASONING_EFFORT_VALUES.has(raw) ? (raw as ReasoningEffort) : 'medium';
 }
 
 function parseGeminiMajorVersion(model: string): number | null {
@@ -1605,6 +1760,9 @@ function buildGeminiInteractionsRequest(
   const body: Record<string, unknown> = {
     model: preset.model.replace(/^models\//, ''),
     input,
+    // AI-09 (master direct-send.ts): Gemini Interactions requests never
+    // store the interaction server-side.
+    store: false,
     stream,
     ...(tools.length > 0 ? { tools: responsesToolDefinitions(tools) } : {}),
     ...(systemParts.length > 0 ? { system_instruction: systemParts.join('\n\n') } : {}),
@@ -1977,7 +2135,10 @@ export function buildTavernProxyRequest(
 
   assertSafePresetEndpoint(preset);
 
-  let preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
+  let preparedMessages = applyNonPrefillSupport(
+    messages,
+    options.nonPrefillSupport ?? preset.nonPrefillSupport,
+  );
   if (customApiFormat === 'gemini_generate_content' || customApiFormat === 'gemini_interactions') {
     preparedMessages = rewriteTrailingAssistantForGemini(preparedMessages, preset.model);
   }
@@ -1995,6 +2156,10 @@ export function buildTavernProxyRequest(
     uniqueSessionHeaderName: preset.uniqueSessionHeaderName,
     sessionScope: options.sessionScope,
     sessionSubScope: options.sessionSubScope,
+    characterCardKey: options.characterCardKey,
+    chatScope: options.chatScope,
+    callSource: options.callSource,
+    isConnectionTest: options.isConnectionTest,
   });
 
   const promptPostProcessing =
@@ -2087,6 +2252,52 @@ export function buildTavernProxyRequest(
 }
 
 /**
+ * AI-10 actionable Chinese guidance for direct-send network/CORS failures
+ * (master `directUnreachableHint_ACU`): tells the user the endpoint most
+ * likely rejects browser-direct calls (CORS) and how to fall back to the
+ * tavern relay instead of surfacing a raw `Failed to fetch`.
+ */
+export function directUnreachableHint(url: string, reason?: string): string {
+  let host = url;
+  try {
+    host = new URL(url).host;
+  } catch {
+    host = url;
+  }
+  const detail = (reason ?? '').trim();
+  const suffix = detail ? `（${detail}）` : '';
+  return `数据库直接发送连不上 ${host}，该接口多半不允许网页直连（跨域），可改回「经酒馆转接发送」。${suffix}`;
+}
+
+/**
+ * AI-13: extracts the tavern `custom_include_headers` lines from a built
+ * tavern-proxy body into a plain header record for API-call LOGGING only
+ * (the actual fetch to the tavern endpoint never sends these upstream
+ * headers directly). Values stay raw here; the log store redacts secrets.
+ */
+export function extractCustomIncludeHeadersForLog(body: unknown): Record<string, string> {
+  if (!isRecord(body)) {
+    return {};
+  }
+  const raw = body['custom_include_headers'];
+  const result: Record<string, string> = {};
+  if (typeof raw === 'string') {
+    for (const [key, value] of parseHeaderLines(raw)) {
+      result[key] = value;
+    }
+    return result;
+  }
+  if (isRecord(raw)) {
+    for (const [key, value] of Object.entries(raw)) {
+      if (value !== null && value !== undefined) {
+        result[key] = String(value);
+      }
+    }
+  }
+  return result;
+}
+
+/**
  * Builds the direct GET `/models` request URL and headers aligned with `d681465c:direct-send.ts`.
  * - Gemini uses `appendGoogleApiPath(apiUrl, 'models')` (appends `/v1beta/models` unless `/v1` or `/v1beta` is present).
  * - Non-Gemini uses `${stripTrailingSlashes(apiUrl)}/models` (never injects `/v1`).
@@ -2163,7 +2374,10 @@ export function buildProtocolRequest(
   // Single routing source of truth: `protocol: 'custom'` presets carrying an
   // explicit `customApiFormat` dispatch exactly like native presets.
   const customFormat = resolveCustomApiFormat(preset);
-  let preparedMessages = applyNonPrefillSupport(messages, preset.nonPrefillSupport);
+  let preparedMessages = applyNonPrefillSupport(
+    messages,
+    options.nonPrefillSupport ?? preset.nonPrefillSupport,
+  );
   if (
     customFormat === 'gemini_interactions' ||
     customFormat === 'gemini_generate_content' ||
@@ -2294,13 +2508,25 @@ export function extractUsageMetadata(raw: unknown): AiUsageMetadata | undefined 
     raw.prompt_cache_hit_tokens,
     raw.cachedContentTokenCount,
   );
+  // AI-14 (master direct-send/prompt-builder): cache-WRITE tokens from
+  // Anthropic `cache_creation_input_tokens` and compatible spellings.
+  const cacheWriteTokens = firstInt(
+    raw.cache_creation_input_tokens,
+    raw.cache_write_input_tokens,
+    raw.cache_write_tokens,
+    promptDetails?.cache_creation_tokens,
+    promptDetails?.cache_write_tokens,
+    inputDetails?.cache_creation_tokens,
+    inputDetails?.cache_write_tokens,
+  );
 
   if (
     promptTokens === undefined &&
     completionTokens === undefined &&
     totalTokens === undefined &&
     reasoningTokens === undefined &&
-    cachedPromptTokens === undefined
+    cachedPromptTokens === undefined &&
+    cacheWriteTokens === undefined
   ) {
     return undefined;
   }
@@ -2311,6 +2537,7 @@ export function extractUsageMetadata(raw: unknown): AiUsageMetadata | undefined 
     ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     ...(cachedPromptTokens !== undefined ? { cachedPromptTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
   };
 }
 
@@ -2324,6 +2551,7 @@ function mergeUsage(
   const completionTokens = next.completionTokens ?? base.completionTokens;
   const reasoningTokens = next.reasoningTokens ?? base.reasoningTokens;
   const cachedPromptTokens = next.cachedPromptTokens ?? base.cachedPromptTokens;
+  const cacheWriteTokens = next.cacheWriteTokens ?? base.cacheWriteTokens;
   const countsChanged =
     promptTokens !== base.promptTokens || completionTokens !== base.completionTokens;
   const totalTokens =
@@ -2342,6 +2570,7 @@ function mergeUsage(
     ...(totalTokens !== undefined ? { totalTokens } : {}),
     ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
     ...(cachedPromptTokens !== undefined ? { cachedPromptTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
   };
 }
 

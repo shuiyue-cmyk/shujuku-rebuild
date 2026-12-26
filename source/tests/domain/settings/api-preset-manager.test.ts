@@ -91,8 +91,9 @@ describe('defaults & primitive validators', () => {
     expect(normalizeReasoningEffort('xhigh')).toBe('xhigh');
     expect(normalizeReasoningEffort(false)).toBe('false');
     expect(normalizeReasoningEffort('none')).toBe('false');
-    expect(normalizeReasoningEffort('unknown-value')).toBe('auto');
-    expect(normalizeReasoningEffort(undefined)).toBe('auto');
+    // AI-01 master parity: unspecified/unknown reasoningEffort defaults to 'medium'.
+    expect(normalizeReasoningEffort('unknown-value')).toBe('medium');
+    expect(normalizeReasoningEffort(undefined)).toBe('medium');
 
     expect(normalizeApiProtocol('anthropic')).toBe('anthropic');
     expect(normalizeApiProtocol('claude')).toBe('anthropic');
@@ -188,14 +189,15 @@ describe('api-preset-manager', () => {
     expect(preset.rateLimitRpm).toBe(0);
     expect(preset.customHeaders).toEqual({ 'anthropic-version': '2023-06-01' });
     expect(preset.extraPrompts.scopeGuardTargets).toEqual(['fill', 'agent']);
-    expect(preset.extraPrompts.safetyReviewTargets).toContain('fill');
-    expect(preset.extraPrompts.safetyReviewTargets).toContain('worldbook');
+    // AI-16 master parity: transitional `{ enabled: true }` without explicit target flags enables none.
+    expect(preset.extraPrompts.safetyReviewTargets).toEqual([]);
     expect(preset.promptPostProcessing).toBe('semi');
   });
 
   it('normalizes boolean scopeGuardPrompt and handles invalid inputs safely', () => {
+    // AI-16 master parity: bare boolean `true` without explicit targets enables none.
     const extra = normalizeExtraPromptsConfig(null, { scopeGuardPrompt: true });
-    expect(extra.scopeGuardTargets.length).toBeGreaterThan(0);
+    expect(extra.scopeGuardTargets).toEqual([]);
     expect(extra.safetyReviewTargets).toEqual([]);
 
     const fallback = normalizeApiPreset(null, 'fallback_id');
@@ -247,7 +249,8 @@ describe('api-preset-manager', () => {
     };
 
     expect(resolveEffectiveApiPreset(profile, 'plot', 'p4')?.id).toBe('p4');
-    expect(resolveEffectiveApiPreset(profile, 'plot', 'missing')?.id).toBe('p3');
+    // AI-03 master parity: explicit non-existent preset fails loudly instead of silently switching.
+    expect(() => resolveEffectiveApiPreset(profile, 'plot', 'missing')).toThrow(/已不存在/);
     expect(resolveEffectiveApiPreset(profile, 'plot')?.id).toBe('p3');
     expect(resolveEffectiveApiPreset(profile, 'recall')?.id).toBe('p2');
     expect(resolveEffectiveApiPreset(profile)?.id).toBe('p2');

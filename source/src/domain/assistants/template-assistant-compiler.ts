@@ -26,8 +26,11 @@ import {
   generateFallbackDDL,
   matchesDDLColumnHeader,
   parseDDLColumnComments,
+  parseDDLColumnInfos,
   parseDDLColumnNames,
+  parseDDLTableConstraints,
   parseDDLTableName,
+  parseDDLTableSuffix,
 } from '../../core/sql-ddl';
 import {
   createEmptySheet,
@@ -198,7 +201,7 @@ function escapeRegExp(value: string): string {
 }
 
 /** Best-effort: rewrite the inline comment of one physical DDL column (one column per line). */
-function updateDDLColumnComment(ddl: string, sqlColumn: string, newHeader: string): string {
+export function updateDDLColumnComment(ddl: string, sqlColumn: string, newHeader: string): string {
   const target = decodeSqlIdentifier(sqlColumn).toLowerCase();
   const lines = ddl.split('\n');
   let changed = false;
@@ -214,6 +217,151 @@ function updateDDLColumnComment(ddl: string, sqlColumn: string, newHeader: strin
     return `${withoutComment}${needsComma ? ',' : ''} -- ${newHeader.replace(/\s+/g, ' ')}`;
   });
   return changed ? out.join('\n') : ddl;
+}
+
+const DDL_LINE_IDENTIFIER_RE = /^("[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][A-Za-z0-9_]*)\b/;
+
+function ddlLineColumnName(line: string): string | null {
+  const match = line.trim().match(DDL_LINE_IDENTIFIER_RE);
+  return match?.[1] ? decodeSqlIdentifier(match[1]).toLowerCase() : null;
+}
+
+function stripDDLLineTrailingComma(line: string): string {
+  const commentIndex = line.indexOf('--');
+  const head = commentIndex >= 0 ? line.slice(0, commentIndex) : line;
+  const tail = commentIndex >= 0 ? line.slice(commentIndex) : '';
+  return `${head.replace(/,(\s*)$/, '$1').trimEnd()}${tail ? ` ${tail.trimStart()}` : ''}`;
+}
+
+function ensureDDLLineTrailingComma(line: string): string {
+  const commentIndex = line.indexOf('--');
+  const head = commentIndex >= 0 ? line.slice(0, commentIndex) : line;
+  const tail = commentIndex >= 0 ? line.slice(commentIndex) : '';
+  const trimmedHead = head.trimEnd();
+  if (trimmedHead.endsWith(',')) return line;
+  return `${trimmedHead},${tail ? ` ${tail.trimStart()}` : ''}`;
+}
+
+interface RebuiltDDLColumn {
+  readonly definition: string;
+  readonly comment: string | null;
+}
+
+/**
+ * Rebuilds a CREATE TABLE statement from parsed column definitions, table
+ * constraints and suffix — preserving every parsed column definition verbatim
+ * (types, NOT NULL, UNIQUE, DEFAULT, ...) instead of regenerating all-TEXT
+ * fallback DDL. Used when line-based patching cannot locate the target column
+ * (e.g. single-line DDL).
+ */
+function rebuildDDLPreservingDefinitions(
+  ddl: string,
+  columns: readonly RebuiltDDLColumn[],
+): string | null {
+  const tableName = parseDDLTableName(ddl);
+  if (!tableName || columns.length === 0) return null;
+  const constraints = parseDDLTableConstraints(ddl);
+  const rawElements: Array<{ text: string; comment: string }> = columns.map((col) => ({
+    text: col.definition.trim(),
+    comment: col.comment ? col.comment.replace(/\s+/g, ' ') : '',
+  }));
+  for (const constraint of constraints) rawElements.push({ text: constraint, comment: '' });
+  // Separator commas must precede the inline comment (fallback-DDL format):
+  // `name TEXT, -- 姓名` — a comma after `--` would be swallowed by the comment.
+  const body = rawElements
+    .map((element, index) => {
+      const comma = index < rawElements.length - 1 ? ',' : '';
+      return `  ${element.text}${comma}${element.comment ? ` -- ${element.comment}` : ''}`;
+    })
+    .join('\n');
+  const suffix = parseDDLTableSuffix(ddl);
+  return `CREATE TABLE ${tableName} (\n${body}\n)${suffix ? ` ${suffix}` : ''};`;
+}
+
+function currentDDLColumns(ddl: string): RebuiltDDLColumn[] {
+  const infos = parseDDLColumnInfos(ddl);
+  return infos.map((info) => ({
+    definition: info.normalizedDefinition || `${info.sqlName} TEXT`,
+    comment: info.comment,
+  }));
+}
+
+/**
+ * Patches an existing custom DDL by appending one column definition, keeping
+ * every existing column definition, inline comment and table constraint
+ * verbatim. Returns null when the DDL cannot be patched safely (callers fall
+ * back or fail closed). Baseline parity: `compiler.ts` at d681465c patched the
+ * working DDL instead of regenerating it from headers.
+ */
+export function patchDDLForAddedColumn(ddl: string, displayHeader: string, sqlColumn: string): string | null {
+  const target = decodeSqlIdentifier(sqlColumn).toLowerCase();
+  if (!target || !ddl.trim()) return null;
+  const existing = parseDDLColumnNames(ddl).map((name) => decodeSqlIdentifier(name).toLowerCase());
+  if (existing.includes(target)) return null;
+  const headerComment = displayHeader.replace(/[\r\n]+/g, ' ').trim();
+  const lines = ddl.split('\n');
+  if (lines.length >= 3) {
+    const known = new Set(existing);
+    let lastColumnLine = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      const owner = ddlLineColumnName(lines[i]!);
+      if (owner && known.has(owner)) lastColumnLine = i;
+    }
+    if (lastColumnLine >= 0) {
+      let constraintsFollow = false;
+      for (let i = lastColumnLine + 1; i < lines.length; i += 1) {
+        const trimmed = lines[i]!.trim();
+        if (!trimmed || trimmed.startsWith(')')) break;
+        constraintsFollow = true;
+        break;
+      }
+      const out = lines.slice();
+      out[lastColumnLine] = ensureDDLLineTrailingComma(out[lastColumnLine]!);
+      const newLine = `  ${sqlColumn} TEXT${constraintsFollow ? ',' : ''}${headerComment ? ` -- ${headerComment}` : ''}`;
+      out.splice(lastColumnLine + 1, 0, newLine);
+      return out.join('\n');
+    }
+  }
+  const columns = [...currentDDLColumns(ddl), { definition: `${sqlColumn} TEXT`, comment: headerComment || null }];
+  return rebuildDDLPreservingDefinitions(ddl, columns);
+}
+
+/**
+ * Patches an existing custom DDL by removing one column definition line,
+ * preserving all other definitions/comments/constraints verbatim.
+ * Returns null when the column cannot be located.
+ */
+export function patchDDLForDroppedColumn(ddl: string, sqlColumn: string): string | null {
+  const target = decodeSqlIdentifier(sqlColumn).toLowerCase();
+  if (!target || !ddl.trim()) return null;
+  const lines = ddl.split('\n');
+  if (lines.length >= 3) {
+    const index = lines.findIndex((line) => ddlLineColumnName(line) === target);
+    if (index >= 0) {
+      const out = lines.slice();
+      out.splice(index, 1);
+      let nextNonEmpty = -1;
+      for (let i = index; i < out.length; i += 1) {
+        if (out[i]!.trim()) { nextNonEmpty = i; break; }
+      }
+      const nextIsClosing = nextNonEmpty >= 0 && out[nextNonEmpty]!.trim().startsWith(')');
+      if (nextIsClosing) {
+        for (let i = index - 1; i >= 0; i -= 1) {
+          if (!out[i]!.trim()) continue;
+          out[i] = stripDDLLineTrailingComma(out[i]!);
+          break;
+        }
+      }
+      return out.join('\n');
+    }
+  }
+  const infos = parseDDLColumnInfos(ddl);
+  if (!infos.some((info) => decodeSqlIdentifier(info.sqlName).toLowerCase() === target)) return null;
+  const columns = currentDDLColumns(ddl).filter(
+    (col) => decodeSqlIdentifier(col.definition.trim().split(/\s+/)[0] ?? '').toLowerCase() !== target,
+  );
+  if (columns.length === 0) return null;
+  return rebuildDDLPreservingDefinitions(ddl, columns);
 }
 
 // ─── Operation & Draft Types (V1/V2/V3) ─────────────────────────────────────
@@ -823,10 +971,12 @@ function applySheetSchemaPatch(sheet: TableSheet, patch: TemplateAssistantPatchS
   const hasExistingDdl = typeof sheet.sourceData.ddl === 'string' && sheet.sourceData.ddl.trim() !== '';
   let workingDdl = hasExistingDdl ? String(sheet.sourceData.ddl) : '';
   let ddlCommentChanged = false;
+  let ddlPatched = false;
 
-  if (hasExistingDdl && !nextDdl && (addColumns.length > 0 || deleteColumns.length > 0)) {
-    throw new Error('DDL 表执行增删列时必须同时提供 patch.ddl');
-  }
+  // Baseline parity (compiler.ts at d681465c): when the model does not supply
+  // a replacement DDL, patch the existing custom DDL in place — append or
+  // remove single column definitions — so custom types/constraints/comments
+  // survive instead of being regenerated from headers.
 
   for (let index = 0; index < renameColumns.length; index += 1) {
     const renamePatch = renameColumns[index]!;
@@ -865,10 +1015,17 @@ function applySheetSchemaPatch(sheet: TableSheet, patch: TemplateAssistantPatchS
     })
     .sort((a, b) => b.colIndex - a.colIndex);
   for (const { name, colIndex } of deleteWithIndex) {
+    const droppedSqlColumn = workingDdl ? parseDDLColumnNames(workingDdl)[colIndex + offset] : undefined;
     headerRow.splice(colIndex + offset, 1);
     for (const row of sheet.content.slice(1)) row.splice(colIndex + offset, 1);
     changes.push(`删除列: ${name}`);
     highRiskLabels.push(`删除列: ${sheet.name}.${name}`);
+    if (!nextDdl && workingDdl && droppedSqlColumn) {
+      const patched = patchDDLForDroppedColumn(workingDdl, droppedSqlColumn);
+      if (!patched) throw new Error(`patch_sheet_schema.deleteColumns 无法在既有 DDL 中删除列: ${name}`);
+      workingDdl = patched;
+      ddlPatched = true;
+    }
   }
 
   for (let index = 0; index < addColumns.length; index += 1) {
@@ -882,6 +1039,14 @@ function applySheetSchemaPatch(sheet: TableSheet, patch: TemplateAssistantPatchS
     const defaultValue = columnPatch.defaultValue ?? '';
     for (const row of sheet.content.slice(1)) row.push(defaultValue);
     changes.push(`新增列: ${name}`);
+    if (!nextDdl && workingDdl) {
+      const mappings = mapSqlColumnIdentifiers(fullHeaderRow(sheet)).mappings;
+      const sqlColumn = mappings[mappings.length - 1]?.sqlName ?? '';
+      const patched = sqlColumn ? patchDDLForAddedColumn(workingDdl, name, sqlColumn) : null;
+      if (!patched) throw new Error(`patch_sheet_schema.addColumns 无法在既有 DDL 中新增列: ${name}`);
+      workingDdl = patched;
+      ddlPatched = true;
+    }
   }
 
   assertHeadersUnique(businessHeaders(sheet));
@@ -892,9 +1057,11 @@ function applySheetSchemaPatch(sheet: TableSheet, patch: TemplateAssistantPatchS
     sheet.sourceData.ddl = nextDdl;
     changes.push('DDL 已更新');
     highRiskLabels.push(`更新 DDL: ${sheet.name}`);
-  } else if (workingDdl && ddlCommentChanged) {
+  } else if (workingDdl && (ddlCommentChanged || ddlPatched)) {
+    const validation = validateDDLTextAgainstHeaders(workingDdl, fullHeaderRow(sheet));
+    if (!validation.valid) throw new Error(`patch_sheet_schema 在既有 DDL 上增删列后 DDL 非法: ${validation.message}`);
     sheet.sourceData.ddl = workingDdl;
-    changes.push('DDL 注释已同步');
+    changes.push(ddlPatched ? 'DDL 已更新' : 'DDL 注释已同步');
   }
 
   return { changes, highRiskLabels };

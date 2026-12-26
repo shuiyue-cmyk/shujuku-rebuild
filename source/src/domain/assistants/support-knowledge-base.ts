@@ -238,6 +238,57 @@ const ARTICLE_BY_ID: ReadonlyMap<string, SupportKbArticle> = new Map(
   SUPPORT_KB_ARTICLES.map(article => [article.id, article]),
 );
 
+/**
+ * Legacy (d681465c) topic IDs mapped to their current KB topic IDs.
+ * Models/users referencing an old topic ID resolve here seamlessly instead
+ * of missing the article entirely.
+ */
+export const SUPPORT_LEGACY_TOPIC_ALIASES: Readonly<Record<string, string>> = {
+  overview: 'overview',
+  api: 'api-presets-opencode',
+  'form-fill': 'table-fill-modes',
+  'table-worldbook': 'worldbook-agent-skill',
+  plot: 'plot-and-time-recall',
+  'decision-recall': 'decision-recall',
+  agent: 'worldbook-agent-skill',
+  continuation: 'smart-continuation',
+  'vector-index': 'vector-crossfire',
+  'content-replace': 'content-optimization',
+  'token-savings': 'token-savings',
+  'data-mgmt': 'sql-tables-storage',
+  'advanced-tools': 'debug-diagnostics',
+  troubleshooting: 'tauritavern-troubleshooting',
+};
+
+/** The 14 legacy topic IDs (d681465c), in catalog order. */
+export const SUPPORT_LEGACY_TOPIC_IDS: readonly string[] = [
+  'overview',
+  'api',
+  'form-fill',
+  'table-worldbook',
+  'plot',
+  'decision-recall',
+  'agent',
+  'continuation',
+  'vector-index',
+  'content-replace',
+  'token-savings',
+  'data-mgmt',
+  'advanced-tools',
+  'troubleshooting',
+];
+
+/** Resolves a (possibly legacy) topic ID to its canonical current ID. */
+export function resolveSupportKbTopicId(topicId: string): string {
+  const key = String(topicId ?? '').trim().toLowerCase();
+  return SUPPORT_LEGACY_TOPIC_ALIASES[key] ?? key;
+}
+
+/** Current topic IDs eligible for on-demand lookup (overview rides in the system prompt). */
+export function getSupportDetailTopicIds(): string[] {
+  return SUPPORT_KB_ARTICLES.filter(article => article.id !== 'overview').map(article => article.id);
+}
+
 function toTopicMeta(article: SupportKbArticle): SupportKbTopicMeta {
   return {
     id: article.id,
@@ -258,9 +309,9 @@ export function getSupportOverviewTopic(): SupportKbArticle | null {
   return getSupportKbArticle('overview');
 }
 
-/** Returns a single full KB article by ID (case-insensitive), or null if unknown. */
+/** Returns a single full KB article by ID (case-insensitive, legacy IDs aliased), or null if unknown. */
 export function getSupportKbArticle(topicId: string): SupportKbArticle | null {
-  const key = String(topicId ?? '').trim().toLowerCase();
+  const key = resolveSupportKbTopicId(topicId);
   if (!key) return null;
   const article = ARTICLE_BY_ID.get(key);
   if (!article) return null;
@@ -289,7 +340,7 @@ export function searchSupportKbTopics(query: string, limit = 5): readonly Suppor
     const keywordsLower = article.keywords.map(k => k.toLowerCase());
 
     let score = 0;
-    if (idLower === normalizedQuery) score += 100;
+    if (idLower === normalizedQuery || idLower === resolveSupportKbTopicId(normalizedQuery)) score += 100;
     else if (idLower.includes(normalizedQuery)) score += 30;
     if (titleLower.includes(normalizedQuery)) score += 25;
     if (summaryLower.includes(normalizedQuery)) score += 12;

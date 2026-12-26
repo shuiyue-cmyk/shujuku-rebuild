@@ -17,7 +17,7 @@ function makePreset(overrides: Partial<ApiPresetConfig> = {}): ApiPresetConfig {
     id: 'preset-main',
     name: 'Main OpenAI',
     protocol: 'openai',
-    endpoint: 'https://user:pass@api.example.com/v1?secret=query-token',
+    endpoint: 'https://api.example.com/v1?secret=query-token',
     apiKey: 'sk-live-1234567890abcdef',
     model: 'gpt-4o-mini',
     stream: false,

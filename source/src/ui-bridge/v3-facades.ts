@@ -292,42 +292,42 @@ function normalizeMappedIpv6Host(host: string): string {
 export function assertSafeHttpEndpoint(endpoint: string): void {
   const raw = String(endpoint ?? '').trim();
   if (!raw) {
-    throw new Error('Endpoint URL is empty.');
+    throw new Error('端点地址为空。');
   }
   if (raw.includes('\\')) {
-    throw new Error('Endpoint URL must not contain backslashes.');
+    throw new Error('端点地址不能包含反斜杠，请使用正斜杠。');
   }
   if (raw.startsWith('//') || raw.startsWith('/\\')) {
-    throw new Error('Protocol-relative URLs are not allowed.');
+    throw new Error('端点不能使用协议相对 URL（//host），请使用完整 http(s):// 地址。');
   }
   if (!/^https?:/i.test(raw)) {
     const schemeMatch = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
     if (schemeMatch) {
-      throw new Error(`Unsupported endpoint protocol "${schemeMatch[1]}". Only http: and https: are allowed.`);
+      throw new Error(`端点仅支持 http:// 或 https://，检测到不支持的协议「${schemeMatch[1]}」。`);
     }
     return;
   }
 
   const check = validateHttpEndpoint(raw);
   if (!check.valid) {
-    throw new Error(check.reason ?? 'Endpoint URL is invalid.');
+    throw new Error(check.reason ?? '端点地址不合法，请填写完整 http(s):// 地址。');
   }
 
   const url = new URL(raw);
   if (url.username || url.password) {
-    throw new Error('Endpoint URL must not contain embedded credentials; put the key in the API key field.');
+    throw new Error('端点地址不能内嵌用户名/密码（凭据），请把密钥填入 API Key 栏。');
   }
   const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
   if (BLOCKED_METADATA_HOSTS.has(host)) {
-    throw new Error(`Cloud metadata endpoint "${host}" is not permitted.`);
+    throw new Error(`端点指向云元数据地址「${host}」，已拒绝（存在 SSRF 风险）。`);
   }
 
   const numericHost = normalizeMappedIpv6Host(host);
   if (isBlockedIpv4Address(numericHost)) {
-    throw new Error(`Blocked metadata or reserved IP endpoint "${host}" is not permitted.`);
+    throw new Error(`端点指向被拒绝的元数据/保留地址「${host}」，已拒绝（存在 SSRF 风险）。`);
   }
   if (numericHost.includes(':') && isBlockedIpv6Address(numericHost)) {
-    throw new Error(`Blocked metadata or reserved IP endpoint "${host}" is not permitted.`);
+    throw new Error(`端点指向被拒绝的元数据/保留地址「${host}」，已拒绝（存在 SSRF 风险）。`);
   }
 }
 

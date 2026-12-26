@@ -17,10 +17,11 @@ import {
   detectEmbeddedProviderError,
   sanitizeProviderErrorText,
 } from '../../domain/ai/protocol-adapter';
-import type { AiUsageMetadata } from '../../domain/contracts';
+import type { ApiPresetConfig } from '../../domain/contracts';
 import {
   createDefaultSupportAssistantSettings,
   redactDiagnosticsForSupport,
+  type SupportAccumulatedUsage,
 } from '../../domain/assistants/support-assistant';
 import { normalizeApiPreset } from '../../domain/settings/api-preset-manager';
 import { resolveLogErrorHint, type LogErrorHint } from '../composables/log-error-hints';
@@ -73,7 +74,7 @@ export interface SupportUiMessage {
   usedDiagnostics?: boolean;
   apiLabel?: string;
   model?: string;
-  usage?: AiUsageMetadata;
+  usage?: SupportAccumulatedUsage;
   isError?: boolean;
 }
 
@@ -153,6 +154,55 @@ function extractModelIdsFromPayload(payload: unknown): string[] {
   return Array.from(new Set(models));
 }
 
+/** Timeout for manual model-list fetches; a hung endpoint must never spin forever. */
+export const SUPPORT_FETCH_MODELS_TIMEOUT_MS = 15_000;
+
+/** Minimal shape needed to resolve a stored preset reference. */
+export interface SupportApiPresetRefLike {
+  readonly id: string;
+  readonly name: string;
+}
+
+/**
+ * Finds a preset by EITHER `id` or `name` (trimmed, exact). Migrated
+ * settings may store either form (`preset_*` IDs after migration, names in
+ * the picker), so resolution must accept both.
+ */
+export function findSupportApiPresetByRef<T extends SupportApiPresetRefLike>(
+  presets: readonly T[],
+  ref: string | undefined | null,
+): T | null {
+  const trimmed = typeof ref === 'string' ? ref.trim() : '';
+  if (!trimmed) return null;
+  return presets.find(preset => preset.id === trimmed || preset.name === trimmed) ?? null;
+}
+
+/**
+ * Normalizes a stored `apiPresetName` reference to the preset's display
+ * name. A migrated `preset_*` ID resolves to its preset name so the
+ * name-valued picker never renders blank; unknown references are kept
+ * verbatim (trimmed) so stale-preset errors stay meaningful.
+ */
+export function resolveSupportApiPresetName(
+  ref: string | undefined | null,
+  presets: readonly SupportApiPresetRefLike[],
+): string {
+  const trimmed = typeof ref === 'string' ? ref.trim() : '';
+  if (!trimmed) return '';
+  return findSupportApiPresetByRef(presets, trimmed)?.name ?? trimmed;
+}
+
+function getBridgeApiPresets(): readonly ApiPresetConfig[] {
+  try {
+    const settings = getUiBridge()?.runtime.services.settings;
+    if (!settings || typeof settings.listApiPresets !== 'function') return [];
+    const presets = settings.listApiPresets();
+    return Array.isArray(presets) ? presets : [];
+  } catch {
+    return [];
+  }
+}
+
 let messageSeq = 0;
 
 function nextMessageId(): string {
@@ -208,7 +258,16 @@ function normalizeSettings(raw: unknown): SupportAssistantSettings {
 function readSettingsFromRuntime(): SupportAssistantSettings {
   if (!getUiBridge()) return normalizeSettings(fallbackSettings);
   const raw = readSectionFromSettings<unknown>(SECTION_KEY, undefined);
-  return normalizeSettings(raw);
+  const normalized = normalizeSettings(raw);
+  if (normalized.apiSource === 'preset' && normalized.apiPresetName) {
+    // Migrated references may hold a `preset_*` ID while the picker is
+    // name-valued: normalize to the preset name so it never shows blank.
+    return {
+      ...normalized,
+      apiPresetName: resolveSupportApiPresetName(normalized.apiPresetName, getBridgeApiPresets()),
+    };
+  }
+  return normalized;
 }
 
 function cloneSettingsValue(settings: SupportAssistantSettings): SupportAssistantSettings {
@@ -308,8 +367,18 @@ function resolveApiTarget(settings: SupportAssistantSettings): { ok: true; label
     }
     return { ok: true, label: '独立 API', model };
   }
-  const bridge = getUiBridge();
-  const preset = bridge?.runtime.services.settings.resolveApiPreset('supportAssistant', settings.apiPresetName || undefined);
+  const presetName = settings.apiPresetName.trim();
+  const bridgePreset = getUiBridge()?.runtime.services.settings.resolveApiPreset('supportAssistant', presetName || undefined) ?? null;
+  // An explicit reference must match THAT preset by id OR name; the generic
+  // resolver's fallbacks (role/active/first) must never green-light a dead ref.
+  let preset: ApiPresetConfig | null = null;
+  if (presetName) {
+    const direct = findSupportApiPresetByRef(getBridgeApiPresets(), presetName);
+    preset = direct
+      ?? (bridgePreset && (bridgePreset.id === presetName || bridgePreset.name === presetName) ? bridgePreset : null);
+  } else {
+    preset = bridgePreset;
+  }
   if (preset && preset.endpoint && preset.model) {
     return { ok: true, label: `预设：${preset.name}`, model: preset.model };
   }
@@ -373,11 +442,16 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
 
     async updateSettings(patch: Partial<Omit<SupportAssistantSettings, 'customApiConfig'>>): Promise<boolean> {
       const previous = cloneSettingsValue(this.settings);
-      const next = normalizeSettings({
+      const normalized = normalizeSettings({
         ...this.settings,
         ...patch,
         customApiConfig: this.settings.customApiConfig,
       });
+      // Persist the display name (not a migrated `preset_*` ID) so the
+      // name-valued picker and later reads stay in sync.
+      const next = normalized.apiSource === 'preset' && normalized.apiPresetName
+        ? { ...normalized, apiPresetName: resolveSupportApiPresetName(normalized.apiPresetName, getBridgeApiPresets()) }
+        : normalized;
       this.settings = next;
       const saved = await persistSettings(next);
       if (!saved) {
@@ -488,6 +562,7 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
             question: string;
             history: readonly { role: 'user' | 'assistant'; content: string }[];
             diagnosticsProvider?: () => Record<string, unknown>;
+            uiModeLabel?: string;
             signal?: AbortSignal;
             settingsOverride?: SupportAssistantSettings;
           }) => Promise<{
@@ -499,13 +574,14 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
             rounds?: number;
             apiLabel?: string;
             model?: string;
-            usage?: AiUsageMetadata;
+            usage?: SupportAccumulatedUsage;
           }>;
         };
         const result = await support.ask({
           question,
           history,
           diagnosticsProvider: this.settings.includeDiagnostics ? () => buildDiagnosticsSnapshot().raw : undefined,
+          uiModeLabel: getUiModeLabel(),
           signal: controller.signal,
           settingsOverride: cloneSettingsValue(this.settings),
         });
@@ -576,24 +652,34 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
           toast.error(fail.error!, { muteable: false });
           return;
         }
-        const preset = this.settings.apiSource === 'custom'
-          ? normalizeApiPreset({
-              id: '__support_test__',
-              name: '__support_test__',
-              protocol: this.settings.customApiConfig.customApiFormat === 'claude_messages'
-                ? 'anthropic'
-                : this.settings.customApiConfig.customApiFormat.startsWith('gemini_')
-                  ? 'gemini'
-                  : 'openai',
-              customApiFormat: this.settings.customApiConfig.customApiFormat,
-              sendChannel: this.settings.customApiConfig.sendChannel,
-              endpoint: this.settings.customApiConfig.url,
-              apiKey: this.settings.customApiConfig.apiKey,
-              model: this.settings.customApiConfig.model,
-              maxTokens: this.settings.customApiConfig.maxTokens,
-              temperature: this.settings.customApiConfig.temperature,
-            })
-          : bridge.runtime.services.settings.resolveApiPreset('supportAssistant', this.settings.apiPresetName || undefined);
+        let preset: ApiPresetConfig | null;
+        if (this.settings.apiSource === 'custom') {
+          preset = normalizeApiPreset({
+            id: '__support_test__',
+            name: '__support_test__',
+            protocol: this.settings.customApiConfig.customApiFormat === 'claude_messages'
+              ? 'anthropic'
+              : this.settings.customApiConfig.customApiFormat.startsWith('gemini_')
+                ? 'gemini'
+                : 'openai',
+            customApiFormat: this.settings.customApiConfig.customApiFormat,
+            sendChannel: this.settings.customApiConfig.sendChannel,
+            endpoint: this.settings.customApiConfig.url,
+            apiKey: this.settings.customApiConfig.apiKey,
+            model: this.settings.customApiConfig.model,
+            maxTokens: this.settings.customApiConfig.maxTokens,
+            temperature: this.settings.customApiConfig.temperature,
+          });
+        } else {
+          // Resolve the stored reference by preset id OR name (migrated IDs included).
+          const presetName = this.settings.apiPresetName.trim();
+          const resolved = bridge.runtime.services.settings.resolveApiPreset('supportAssistant', presetName || undefined);
+          const direct = presetName ? findSupportApiPresetByRef(getBridgeApiPresets(), presetName) : null;
+          preset = direct
+            ?? (presetName
+              ? (resolved && (resolved.id === presetName || resolved.name === presetName) ? resolved : null)
+              : resolved);
+        }
 
         if (!preset) {
           const fail: SupportConnectionTestResult = { ok: false, elapsedMs: 0, error: '未找到可用的 API 预设。' };
@@ -649,6 +735,15 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
         });
       };
 
+      // 15s ceiling via AbortController: a hung endpoint must never leave
+      // `fetchingModels` stuck on forever (d681465c parity).
+      const fetchController = new AbortController();
+      let fetchTimedOut = false;
+      const fetchTimeoutTimer = globalThis.setTimeout(() => {
+        fetchTimedOut = true;
+        fetchController.abort();
+      }, SUPPORT_FETCH_MODELS_TIMEOUT_MS);
+
       try {
         const rawUrl = this.settings.customApiConfig.url.trim();
         if (!rawUrl) throw new Error('请先填写独立 API 地址。');
@@ -696,6 +791,7 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(statusBody),
+            signal: fetchController.signal,
           });
         } else {
           const direct = buildDirectModelListRequest(rawUrl, apiKey, format);
@@ -718,6 +814,7 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
             redirect: 'error',
             credentials: 'omit',
             headers: new Headers(direct.headers),
+            signal: fetchController.signal,
           });
         }
 
@@ -778,10 +875,13 @@ export const useSupportAssistantStore = defineStore('acu-v2-support-assistant', 
           toast.error(EMPTY_MODEL_LIST_MSG, { muteable: false });
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '未拉取到可用模型列表，请直接手动填写模型名。';
+        const msg = fetchTimedOut
+          ? '拉取模型列表超时（15 秒），请检查接口地址与网络后重试。'
+          : err instanceof Error ? err.message : '未拉取到可用模型列表，请直接手动填写模型名。';
         finishLog('error', { httpStatus: lastHttpStatus, error: msg });
         toast.error(msg, { muteable: false });
       } finally {
+        globalThis.clearTimeout(fetchTimeoutTimer);
         this.fetchingModels = false;
       }
     },

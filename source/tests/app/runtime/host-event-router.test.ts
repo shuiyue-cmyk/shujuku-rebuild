@@ -1201,10 +1201,19 @@ describe('HostEventRouter', () => {
       'main_wb',
       expect.objectContaining({ isolationKey: h.settings.getActiveIsolationCode() }),
     );
+    // TB-08: write-back persists `_acu_original_content` on the message extra.
     expect(h.host.setChatMessages).toHaveBeenCalledWith(
       [
         { name: 'User', is_user: true, mes: 'Hi' },
-        { name: 'AI', is_user: false, mes: '润色后的回复内容。' },
+        expect.objectContaining({
+          name: 'AI',
+          is_user: false,
+          mes: '润色后的回复内容。',
+          extra: expect.objectContaining({
+            _acu_original_content: '原始回复内容长度足够触发优化。',
+            _acu_last_optimized_at: expect.any(Number),
+          }),
+        }),
       ],
       { refresh: 'affected' },
     );
@@ -3260,5 +3269,313 @@ describe('HostEventRouter Wave9-F fixes', () => {
 
     expect(h.optimization.compressChronicleEntries).toHaveBeenCalledTimes(1);
     expect(h.table.batchUpdateRows).not.toHaveBeenCalled();
+  });
+});
+
+// ─── Wave 11-E (TB-05..TB-08) optimization feedback / gate / manual loops ───
+
+describe('HostEventRouter W11-E optimization remediation', () => {
+  // Fresh literals (not AI_CHAT): earlier tests in this file mutate AI_CHAT floors.
+  const freshChat = (): ChatMessageRecord[] => [
+    { name: 'User', is_user: true, mes: 'Hi' },
+    { name: 'AI', is_user: false, mes: '林风抵达青云山，准备闭关突破。' },
+  ];
+
+  function stubOptSettings(h: ReturnType<typeof createHarness>, overrides: Record<string, unknown>): void {
+    vi.mocked(h.optimization.getOptimizationSettings).mockReturnValue({
+      enabled: true,
+      autoApply: true,
+      parallelCount: 1,
+      parallelMode: false,
+      loopCount: 1,
+      minContentLength: 5,
+      systemPrompt: '',
+      userPromptTemplate: '',
+      decisionGate: {
+        enabled: false,
+        provider: 'custom' as const,
+        endpoint: '',
+        apiKey: '',
+        model: '',
+        timeoutMs: 1000,
+        directive: '',
+      },
+      ...overrides,
+    } as never);
+  }
+
+  it('TB-05 showDiff&&!seamless: invokes onOptimizationApplied and emits no completion toast', async () => {
+    const onNotice = vi.fn();
+    const onApplied = vi.fn();
+    const h = createHarness({
+      chat: freshChat(),
+      endedDebounceMs: 0,
+      onNotice,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.setOptimizationAppliedHandler(onApplied);
+    stubOptSettings(h, { showDiff: true, seamlessMode: false, autoApply: true });
+    vi.mocked(h.optimization.optimizeContent).mockResolvedValue({
+      status: 'ok', selectedContent: '优化后的正文内容足够长。', appliedCount: 3, candidates: [],
+    } as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(onApplied).toHaveBeenCalledTimes(1);
+    expect(onApplied).toHaveBeenCalledWith(expect.objectContaining({
+      floorIndex: 1, showDiff: true, seamlessMode: false, improvementCount: 3,
+    }));
+    const noticeTexts = onNotice.mock.calls.map(c => String(c[1]));
+    expect(noticeTexts).not.toContain('正文优化已完成，可在正文替换页查看对比。');
+    expect(noticeTexts.some(t => t.startsWith('正文优化完成'))).toBe(false);
+    expect(h.host.getChat()[1]?.mes).toBe('优化后的正文内容足够长。');
+    h.router.dispose();
+  });
+
+  it('TB-05 showDiff&&seamless: success toast with muteable:false 查看对比 action opening the review', async () => {
+    const onNotice = vi.fn();
+    const onApplied = vi.fn();
+    const h = createHarness({
+      chat: freshChat(),
+      endedDebounceMs: 0,
+      onNotice,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    h.router.setOptimizationAppliedHandler(onApplied);
+    stubOptSettings(h, { showDiff: true, seamlessMode: true, autoApply: false });
+    vi.mocked(h.optimization.optimizeContent).mockResolvedValue({
+      status: 'ok', selectedContent: '优化后的正文内容。', appliedCount: 2, candidates: [],
+    } as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    const call = onNotice.mock.calls.find(c =>
+      c[0] === 'success'
+      && String(c[1]).includes('累计 2 处改进')
+      && (c[3] as { action?: { label?: string } } | undefined)?.action?.label === '查看对比');
+    expect(call).toBeTruthy();
+    expect((call?.[3] as { muteable?: boolean }).muteable).toBe(false);
+    const action = (call?.[3] as { action: { onClick: () => Promise<void> } }).action;
+    await action.onClick();
+    expect(onApplied).toHaveBeenCalledWith(expect.objectContaining({ openReview: true, seamlessMode: true }));
+    h.router.dispose();
+  });
+
+  it('TB-05 !showDiff: clear completion success toast including improvement count', async () => {
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: freshChat(),
+      endedDebounceMs: 0,
+      onNotice,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    stubOptSettings(h, { showDiff: false, seamlessMode: false, autoApply: true });
+    vi.mocked(h.optimization.optimizeContent).mockResolvedValue({
+      status: 'ok', selectedContent: '优化后的正文内容。', appliedCount: 4, candidates: [],
+    } as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(onNotice).toHaveBeenCalledWith('success', '正文优化完成，累计 4 处改进。', '正文替换', expect.anything());
+    h.router.dispose();
+  });
+
+  it('TB-06 gate failure: warning toast while replacement still proceeds', async () => {
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: freshChat(),
+      endedDebounceMs: 0,
+      onNotice,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    stubOptSettings(h, { showDiff: false });
+    vi.mocked(h.optimization.optimizeContent).mockResolvedValue({
+      status: 'ok',
+      selectedContent: '优化后的正文内容。',
+      appliedCount: 1,
+      candidates: [],
+      gateOutcome: { shouldOptimize: true, reason: 'error: decision exploded', skipped: false, durationMs: 5 },
+    } as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(onNotice).toHaveBeenCalledWith('warning', '决策判定失败（decision exploded），本楼照常替换', '正文替换');
+    expect(h.host.getChat()[1]?.mes).toBe('优化后的正文内容。');
+    h.router.dispose();
+  });
+
+  it('TB-06 gate quality skip: info toast, floor recorded processed, duplicate ENDED does not re-run', async () => {
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: freshChat(),
+      endedDebounceMs: 0,
+      onNotice,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    stubOptSettings(h, { showDiff: false });
+    vi.mocked(h.optimization.optimizeContent).mockResolvedValue({
+      status: 'skipped_by_gate',
+      selectedContent: null,
+      candidates: [],
+      gateOutcome: { shouldOptimize: false, reason: '不好（好=10.0%，阈值=50%）', skipped: false, durationMs: 5 },
+    } as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(onNotice).toHaveBeenCalledWith('info', '替换前判定：本楼正文质量良好，无需替换。', '正文替换');
+    expect(h.host.getChat()[1]?.mes).toBe('林风抵达青云山，准备闭关突破。');
+    expect(h.optimization.optimizeContent).toHaveBeenCalledTimes(1);
+
+    // Duplicate (paired) ENDED for the same unchanged floor: no re-judge.
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+    expect(h.optimization.optimizeContent).toHaveBeenCalledTimes(1);
+    h.router.dispose();
+  });
+
+  it('TB-07 manual: skipping loop 1 does not skip loop 2 (working content preserved)', async () => {
+    const seen: Array<{ currentLoop?: number; totalLoops?: number }> = [];
+    const handler = vi.fn(async (event: { currentLoop?: number; totalLoops?: number; runOptimization?: () => Promise<string | null> }) => {
+      seen.push({ currentLoop: event.currentLoop, totalLoops: event.totalLoops });
+      const ran = await event.runOptimization?.();
+      if (event.currentLoop === 1) return 'skip' as const;
+      return { action: 'apply' as const, content: ran ?? undefined };
+    });
+    const h = createHarness({
+      chat: freshChat(),
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: false,
+      onManualOptimizationReview: handler as never,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    stubOptSettings(h, { autoApply: false, seamlessMode: false, showDiff: true, loopCount: 2 });
+    const onApplied = vi.fn();
+    h.router.setOptimizationAppliedHandler(onApplied);
+    vi.mocked(h.optimization.optimizeContent).mockImplementation((async (req: { content: string }) => ({
+      status: 'ok', selectedContent: `${req.content}【优化】`, appliedCount: 1, candidates: [],
+    })) as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    // Manual write-back is flagged so the handler does not auto-present a
+    // second read-only review on top of the per-loop confirm dialogs.
+    expect(onApplied).toHaveBeenCalledWith(expect.objectContaining({ manualMode: true }));
+    expect(seen).toEqual([
+      { currentLoop: 1, totalLoops: 2 },
+      { currentLoop: 2, totalLoops: 2 },
+    ]);
+    const reqs = vi.mocked(h.optimization.optimizeContent).mock.calls.map(c => c[0] as unknown as { content: string; loopCount?: number; manual?: boolean });
+    expect(reqs).toHaveLength(2);
+    expect(reqs[0]).toMatchObject({ content: '林风抵达青云山，准备闭关突破。', loopCount: 1, manual: true });
+    // Loop 2 ran from the ORIGINAL working content (loop 1 was skipped).
+    expect(reqs[1]?.content).toBe('林风抵达青云山，准备闭关突破。');
+    expect(h.host.getChat()[1]?.mes).toBe('林风抵达青云山，准备闭关突破。【优化】');
+    h.router.dispose();
+  });
+
+  it('TB-07 manual: applying loop 1 then skipping loop 2 writes back the confirmed loop-1 content', async () => {
+    const handler = vi.fn(async (event: { currentLoop?: number; runOptimization?: () => Promise<string | null> }) => {
+      const ran = await event.runOptimization?.();
+      if (event.currentLoop === 1) return { action: 'apply' as const, content: ran ?? undefined };
+      return 'skip' as const;
+    });
+    const h = createHarness({
+      chat: freshChat(),
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: false,
+      onManualOptimizationReview: handler as never,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    stubOptSettings(h, { autoApply: false, seamlessMode: false, showDiff: true, loopCount: 2 });
+    vi.mocked(h.optimization.optimizeContent).mockImplementation((async (req: { content: string }) => ({
+      status: 'ok', selectedContent: `${req.content}【优化】`, appliedCount: 1, candidates: [],
+    })) as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(h.optimization.optimizeContent).toHaveBeenCalledTimes(2);
+    // Exactly one【优化】suffix: loop-1 confirmed content, loop-2 run discarded.
+    expect(h.host.getChat()[1]?.mes).toBe('林风抵达青云山，准备闭关突破。【优化】');
+    h.router.dispose();
+  });
+
+  it('TB-07 manual: reoptimize decision re-runs the same loop', async () => {
+    let calls = 0;
+    const handler = vi.fn(async (event: { currentLoop?: number; runOptimization?: () => Promise<string | null> }) => {
+      calls += 1;
+      if (calls === 1) return 'reoptimize' as const;
+      const ran = await event.runOptimization?.();
+      return { action: 'apply' as const, content: ran ?? undefined };
+    });
+    const h = createHarness({
+      chat: freshChat(),
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: false,
+      onManualOptimizationReview: handler as never,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    stubOptSettings(h, { autoApply: false, seamlessMode: false, showDiff: true, loopCount: 1 });
+    vi.mocked(h.optimization.optimizeContent).mockImplementation((async (req: { content: string }) => ({
+      status: 'ok', selectedContent: `${req.content}【优化】`, appliedCount: 1, candidates: [],
+    })) as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(h.host.getChat()[1]?.mes).toBe('林风抵达青云山，准备闭关突破。【优化】');
+    h.router.dispose();
+  });
+
+  it('TB-08 router write-back persists extra original (and never overwrites an existing one)', async () => {
+    const h = createHarness({
+      chat: [
+        { name: 'User', is_user: true, mes: 'Hi' },
+        {
+          name: 'AI', is_user: false, mes: '当前正文内容',
+          extra: { _acu_original_content: '最初原文', keep: 'x' },
+        },
+      ],
+      endedDebounceMs: 0,
+      optimizationEnabled: true,
+      optimizationAutoApply: true,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    stubOptSettings(h, { showDiff: false });
+    vi.mocked(h.optimization.optimizeContent).mockResolvedValue({
+      status: 'ok', selectedContent: '优化后的正文内容。', appliedCount: 1, candidates: [],
+    } as never);
+    h.router.start();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.GENERATION_STARTED, 'normal');
+    await h.router.handleGenerationEnded();
+
+    const written = h.host.getChat()[1];
+    expect(written?.mes).toBe('优化后的正文内容。');
+    expect(written?.extra).toMatchObject({
+      _acu_original_content: '最初原文',
+      keep: 'x',
+    });
+    expect(typeof written?.extra?.['_acu_last_optimized_at']).toBe('number');
+    h.router.dispose();
   });
 });

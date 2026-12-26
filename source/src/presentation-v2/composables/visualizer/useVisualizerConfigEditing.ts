@@ -1,14 +1,20 @@
 import { computed } from 'vue';
-import {
-  canonicalizeDisplayName,
-  resolvePhysicalTableName,
-} from '../../../core/sheet-identity';
-import {
-  generateFallbackDDL,
-  parseDDLColumnInfos,
-  parseDDLColumnNames,
-} from '../../../core/sql-ddl';
+import { canonicalizeDisplayName } from '../../../core/sheet-identity';
+import { parseDDLColumnNames } from '../../../core/sql-ddl';
 import type { PlacementConfig, TableSheet } from '../../../core/table-model';
+import {
+  appendVisualizerDDLColumn,
+  removeVisualizerDDLColumnAtIndex,
+  updateVisualizerDDLColumnComment,
+  validateVisualizerDDLAgainstHeaders,
+} from '../../../domain/assistants/visualizer-domain';
+import {
+  DEFAULT_ENTRY_PLACEMENT,
+  DEFAULT_EXTRA_INDEX_PLACEMENT,
+  LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT,
+  LEGACY_GLOBAL_WRAPPER_PLACEMENT,
+  getFixedPlacementDefaultsForTable,
+} from '../../../domain/worldbook/injection-engine';
 import {
   applySummaryIndexSequence,
   getSummaryIndexColumnIndex,
@@ -38,11 +44,41 @@ const DEFAULT_PLACEMENT: PlacementConfig = {
   order: 10000,
 };
 
-const VALID_POSITIONS = new Set([
-  'at_depth_as_system',
-  'before_character_definition',
-  'after_character_definition',
-]);
+/** Baseline (`d681465c`) global injection defaults: readable 99981 / wrapper 99980. */
+export function buildVisualizerDefaultGlobalInjectionConfig(): {
+  readableEntryPlacement: VisualizerPlacementDraft;
+  wrapperPlacement: VisualizerPlacementDraft;
+} {
+  return {
+    readableEntryPlacement: { ...LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT },
+    wrapperPlacement: { ...LEGACY_GLOBAL_WRAPPER_PLACEMENT },
+  };
+}
+
+/**
+ * Per-table-type placement fallbacks (AI-29, baseline
+ * `getFixedPlacementDefaultsForTable_ACU`): fixed entry/index placements
+ * differ for 总结表/纪要表 (99987/99988), 总体大纲 (99985/99986),
+ * 重要人物表 (99983/99984) and 全局数据表 (99981/99982); generic tables
+ * use the fixed pair 99990/99991. Entry/extra-index placements use the
+ * generic defaults (10000 / 10010), not a blanket hardcoded placement.
+ */
+export function getVisualizerPlacementFallback(
+  key: PlacementKey,
+  tableName: string,
+): VisualizerPlacementDraft {
+  const fixedDefaults = getFixedPlacementDefaultsForTable(tableName);
+  const fallback: PlacementConfig = key === 'extraIndexPlacement'
+    ? DEFAULT_EXTRA_INDEX_PLACEMENT
+    : key === 'fixedEntryPlacement'
+      ? fixedDefaults.entry
+      : key === 'fixedIndexPlacement'
+        ? fixedDefaults.index
+        : DEFAULT_ENTRY_PLACEMENT;
+  return { position: fallback.position, depth: fallback.depth, order: fallback.order };
+}
+
+export { getFixedPlacementDefaultsForTable };
 
 function intValue(value: unknown, fallback = -1): number {
   const parsed = Number.parseInt(String(value ?? ''), 10);
@@ -53,17 +89,35 @@ function stringValue(value: unknown): string {
   return String(value ?? '');
 }
 
+function finiteNumber(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
+}
+
 function normalizePosition(value: unknown, fallback = 'at_depth_as_system'): string {
-  const raw = String(value ?? '').trim();
-  return VALID_POSITIONS.has(raw) ? raw : fallback;
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (raw === 'at_depth_as_system' || raw === 'system' || raw === 'at_depth') return 'at_depth_as_system';
+  if (raw === 'before_character_definition' || raw === 'before_char' || raw === 'before_character' || raw === '0') {
+    return 'before_character_definition';
+  }
+  if (raw === 'after_character_definition' || raw === 'after_char' || raw === 'after_character' || raw === '1') {
+    return 'after_character_definition';
+  }
+  return fallback;
 }
 
 function normalizePlacement(value: unknown, fallback: PlacementConfig = DEFAULT_PLACEMENT): VisualizerPlacementDraft {
   const record = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  const depth = finiteNumber(record.depth);
+  const order = finiteNumber(record.order);
   return {
     position: normalizePosition(record.position, fallback.position),
-    depth: Number.isFinite(Number(record.depth)) ? Math.trunc(Number(record.depth)) : fallback.depth,
-    order: Number.isFinite(Number(record.order)) ? Math.trunc(Number(record.order)) : fallback.order,
+    depth: Number.isFinite(depth) ? Math.trunc(depth) : fallback.depth,
+    order: Number.isFinite(order) ? Math.trunc(order) : fallback.order,
   };
 }
 
@@ -89,36 +143,19 @@ function ensureEditableExportConfig(sheet: any): any {
   if (!Array.isArray(target.extraIndexColumns)) target.extraIndexColumns = [];
   if (!target.extraIndexColumnModes || typeof target.extraIndexColumnModes !== 'object') target.extraIndexColumnModes = {};
   if (typeof target.extraIndexInjectionTemplate !== 'string') target.extraIndexInjectionTemplate = '';
-  target.entryPlacement = normalizePlacement(target.entryPlacement);
-  target.extraIndexPlacement = normalizePlacement(target.extraIndexPlacement);
-  target.fixedEntryPlacement = normalizePlacement(target.fixedEntryPlacement);
-  target.fixedIndexPlacement = normalizePlacement(target.fixedIndexPlacement);
+  const tableName = stringValue(sheet.name || sheet.uid || '');
+  target.entryPlacement = normalizePlacement(target.entryPlacement, getVisualizerPlacementFallback('entryPlacement', tableName));
+  target.extraIndexPlacement = normalizePlacement(target.extraIndexPlacement, getVisualizerPlacementFallback('extraIndexPlacement', tableName));
+  target.fixedEntryPlacement = normalizePlacement(target.fixedEntryPlacement, getVisualizerPlacementFallback('fixedEntryPlacement', tableName));
+  target.fixedIndexPlacement = normalizePlacement(target.fixedIndexPlacement, getVisualizerPlacementFallback('fixedIndexPlacement', tableName));
   return target;
 }
 
 function validateDdlAgainstHeaders(ddl: string, headers: readonly unknown[]): { valid: boolean; message: string } {
-  const trimmed = ddl.trim();
-  if (!trimmed) return { valid: false, message: 'DDL 为空。' };
-  const cols = parseDDLColumnInfos(trimmed);
-  if (cols.length === 0) return { valid: false, message: 'DDL 中未解析到列定义。' };
-  if (cols.length !== headers.length) {
-    return {
-      valid: false,
-      message: `DDL 列数（${cols.length}）与表头列数（${headers.length}）不一致。`,
-    };
-  }
-  return { valid: true, message: 'DDL 与表头匹配。' };
-}
-
-function rebuildDdlFromHeaders(sheet: any, sheetKey: string | null): string | null {
-  try {
-    const headers = ensureSheetContent(sheet)[0] as Array<string | number | null | undefined>;
-    const name = stringValue(sheet.name || sheetKey || 'table');
-    const physicalName = resolvePhysicalTableName(name, sheetKey || 'sheet_table');
-    return generateFallbackDDL(physicalName, headers, name);
-  } catch {
-    return null;
-  }
+  // Column names AND order must match the headers position-by-position
+  // (AI-21) — a bare column-count comparison let swapped/renamed DDL
+  // columns through and then broke template saves downstream.
+  return validateVisualizerDDLAgainstHeaders(ddl, headers);
 }
 
 function renameExtraIndexColumn(sheet: any, previousName: string, nextName: string): void {
@@ -228,9 +265,10 @@ export function useVisualizerConfigEditing() {
     const mate = visualizer.tempData?.mate;
     const raw = mate && typeof mate === 'object' ? (mate as Record<string, unknown>).globalInjectionConfig : null;
     const cfg = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    const defaults = buildVisualizerDefaultGlobalInjectionConfig();
     return {
-      readableEntryPlacement: normalizePlacement(cfg.readableEntryPlacement),
-      wrapperPlacement: normalizePlacement(cfg.wrapperPlacement),
+      readableEntryPlacement: normalizePlacement(cfg.readableEntryPlacement, defaults.readableEntryPlacement),
+      wrapperPlacement: normalizePlacement(cfg.wrapperPlacement, defaults.wrapperPlacement),
     };
   });
 
@@ -322,11 +360,17 @@ export function useVisualizerConfigEditing() {
       const nextHeader = stringValue(value);
       content[0][headerIndex] = nextHeader;
       renameExtraIndexColumn(sheet, previousHeader, nextHeader);
-      if (String(sheet.sourceData?.ddl || '').trim()) {
-        const ddlColumns = parseDDLColumnNames(sheet.sourceData.ddl);
-        if (ddlColumns[headerIndex]) {
-          const rebuilt = rebuildDdlFromHeaders(sheet, visualizer.currentSheetKey);
-          if (rebuilt) sheet.sourceData.ddl = rebuilt;
+      // AI-21: preserve the existing DDL — only the renamed column's
+      // inline `-- comment` changes; types, constraints and every other
+      // column definition stay byte-for-byte intact. (Baseline updated
+      // the comment via updateDDLColumnComment; regenerating the whole
+      // DDL from headers discarded custom comments/constraints.)
+      const ddl = String(sheet.sourceData?.ddl || '');
+      if (ddl.trim()) {
+        const ddlColumn = parseDDLColumnNames(ddl)[headerIndex];
+        if (ddlColumn && ddlColumn.toLowerCase() !== 'row_id') {
+          if (!sheet.sourceData || typeof sheet.sourceData !== 'object') sheet.sourceData = {};
+          sheet.sourceData.ddl = updateVisualizerDDLColumnComment(ddl, ddlColumn, nextHeader);
         }
       }
     });
@@ -337,16 +381,42 @@ export function useVisualizerConfigEditing() {
     if (!normalizedName) return;
     const sheet = currentSheet.value;
     if (!sheet) return;
+    // AI-21 (baseline): when the sheet carries DDL, the column is added
+    // to the DDL first (append one definition, preserving everything
+    // else). A DDL that does not already match the headers, or a result
+    // that would not validate against the new headers, rejects the add
+    // and leaves the draft untouched.
+    let nextDDL: string | null = null;
+    const currentDdl = String(sheet.sourceData?.ddl || '');
+    if (currentDdl.trim()) {
+      const headers = ensureSheetContent(sheet)[0] as unknown[];
+      const currentValidation = validateDdlAgainstHeaders(currentDdl, headers);
+      if (!currentValidation.valid) {
+        toastStore.error(`新增列已拒绝：当前 DDL 与表头不一致：${currentValidation.message}`, { muteable: false });
+        return;
+      }
+      try {
+        nextDDL = appendVisualizerDDLColumn(currentDdl, normalizedName);
+      } catch (error) {
+        toastStore.error(`新增列已拒绝：${error instanceof Error ? error.message : String(error)}`, { muteable: false });
+        return;
+      }
+      const nextValidation = validateDdlAgainstHeaders(nextDDL, [...headers, normalizedName]);
+      if (!nextValidation.valid) {
+        toastStore.error(`新增列已拒绝：追加列后的 DDL 非法：${nextValidation.message}`, { muteable: false });
+        return;
+      }
+    }
     withSheet(current => {
       const content = ensureSheetContent(current);
+      if (nextDDL !== null) {
+        if (!current.sourceData || typeof current.sourceData !== 'object') current.sourceData = {};
+        current.sourceData.ddl = nextDDL;
+      }
       content[0].push(normalizedName);
       content.slice(1).forEach((row: unknown) => {
         if (Array.isArray(row)) row.push(null);
       });
-      if (String(current.sourceData?.ddl || '').trim()) {
-        const rebuilt = rebuildDdlFromHeaders(current, visualizer.currentSheetKey);
-        if (rebuilt) current.sourceData.ddl = rebuilt;
-      }
     });
   }
 
@@ -356,15 +426,41 @@ export function useVisualizerConfigEditing() {
     const content = ensureSheetContent(sheet);
     const targetIndex = Math.trunc(index) + 1;
     if (targetIndex < 1 || targetIndex >= content[0].length) return;
+    // AI-21 (baseline): remove the column definition from the DDL first,
+    // preserving every other definition; fail closed (draft untouched)
+    // when the current DDL does not match the headers or the result
+    // would not validate against the remaining headers.
+    let nextDDL: string | null = null;
+    const currentDdl = String(sheet.sourceData?.ddl || '');
+    if (currentDdl.trim()) {
+      const headers = content[0] as unknown[];
+      const currentValidation = validateDdlAgainstHeaders(currentDdl, headers);
+      if (!currentValidation.valid) {
+        toastStore.error(`删除列已拒绝：当前 DDL 与表头不一致：${currentValidation.message}`, { muteable: false });
+        return;
+      }
+      try {
+        nextDDL = removeVisualizerDDLColumnAtIndex(currentDdl, targetIndex);
+      } catch (error) {
+        toastStore.error(`删除列已拒绝：${error instanceof Error ? error.message : String(error)}`, { muteable: false });
+        return;
+      }
+      const remainingHeaders = headers.filter((_: unknown, idx: number) => idx !== targetIndex);
+      const nextValidation = validateDdlAgainstHeaders(nextDDL, remainingHeaders);
+      if (!nextValidation.valid) {
+        toastStore.error(`删除列已拒绝：删除列后的 DDL 非法：${nextValidation.message}`, { muteable: false });
+        return;
+      }
+    }
     withSheet(current => {
       const currentContent = ensureSheetContent(current);
+      if (nextDDL !== null) {
+        if (!current.sourceData || typeof current.sourceData !== 'object') current.sourceData = {};
+        current.sourceData.ddl = nextDDL;
+      }
       currentContent.forEach((row: unknown) => {
         if (Array.isArray(row)) row.splice(targetIndex, 1);
       });
-      if (String(current.sourceData?.ddl || '').trim()) {
-        const rebuilt = rebuildDdlFromHeaders(current, visualizer.currentSheetKey);
-        if (rebuilt) current.sourceData.ddl = rebuilt;
-      }
     });
     visualizer.shiftLockDraftAfterDelete(visualizer.currentSheetKey, 'col', targetIndex - 1);
   }
@@ -457,14 +553,18 @@ export function useVisualizerConfigEditing() {
     });
   }
 
+  function placementFallbackForCurrentSheet(key: PlacementKey): VisualizerPlacementDraft {
+    return getVisualizerPlacementFallback(key, stringValue(currentSheet.value?.name || currentSheet.value?.uid || ''));
+  }
+
   function getPlacement(key: PlacementKey): VisualizerPlacementDraft {
     const config = exportConfig.value || {};
-    return normalizePlacement(config[key]);
+    return normalizePlacement(config[key], placementFallbackForCurrentSheet(key));
   }
 
   function updatePlacement(key: PlacementKey, field: keyof VisualizerPlacementDraft, value: string | number): void {
     withExportConfig(config => {
-      const current = normalizePlacement(config[key]);
+      const current = normalizePlacement(config[key], placementFallbackForCurrentSheet(key));
       config[key] = normalizePlacement({
         ...current,
         [field]: field === 'position'
@@ -533,7 +633,7 @@ export function useVisualizerConfigEditing() {
     const mate = visualizer.tempData.mate as Record<string, unknown>;
     const existing = mate.globalInjectionConfig && typeof mate.globalInjectionConfig === 'object'
       ? { ...(mate.globalInjectionConfig as Record<string, unknown>) }
-      : { readableEntryPlacement: { ...DEFAULT_PLACEMENT }, wrapperPlacement: { ...DEFAULT_PLACEMENT } };
+      : buildVisualizerDefaultGlobalInjectionConfig();
     existing[key] = next;
     mate.globalInjectionConfig = existing;
     markDirty();
@@ -565,6 +665,7 @@ export function useVisualizerConfigEditing() {
     setTableApiPreset,
     updateExportConfig,
     getPlacement,
+    placementFallbackForCurrentSheet,
     updatePlacement,
     setExtraIndexColumn,
     setExtraIndexColumnMode,

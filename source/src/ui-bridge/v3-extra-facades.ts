@@ -2007,8 +2007,12 @@ export function resolveSupportApiTargetLive(
   }
   return resolveSupportApiTarget(settings, name => {
     if (!bridge) return null;
-    const preset = bridge.runtime.services.settings.resolveApiPreset('supportAssistant', name);
-    return preset ? { name: preset.name, model: preset.model, endpoint: preset.endpoint } : null;
+    try {
+      const preset = bridge.runtime.services.settings.resolveApiPreset('supportAssistant', name);
+      return preset ? { name: preset.name, model: preset.model, endpoint: preset.endpoint } : null;
+    } catch {
+      return null;
+    }
   });
 }
 

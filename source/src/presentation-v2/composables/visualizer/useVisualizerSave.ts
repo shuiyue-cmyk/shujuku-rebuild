@@ -1,6 +1,8 @@
 import { resolvePhysicalTableName } from '../../../core/sheet-identity';
 import { generateFallbackDDL } from '../../../core/sql-ddl';
-import type { TableSheet } from '../../../core/table-model';
+import { createEmptySheet, type PlacementConfig, type TableCatalog, type TableSheet } from '../../../core/table-model';
+import { replaceVisualizerTemporaryRowIds } from '../../../domain/assistants/visualizer-domain';
+import { LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT, LEGACY_GLOBAL_WRAPPER_PLACEMENT } from '../../../domain/worldbook/injection-engine';
 import { getLockScopeKey, normalizeLockBucket } from '../../../domain/table/table-lock-manager';
 import { getUiBridge, getUiLogger } from '../../../ui-bridge/runtime-context';
 import { useToastStore } from '../../stores/toast-store';
@@ -31,8 +33,80 @@ export interface VisualizerDestructiveSchemaChangeSummary {
   }>;
 }
 
+export { replaceVisualizerTemporaryRowIds };
+
 function cloneData<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finitePlacementNumber(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : Number.NaN;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
+}
+
+function normalizeMatePlacementPosition(value: unknown, fallback: string): string {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (raw === 'at_depth_as_system' || raw === 'system' || raw === 'at_depth') return 'at_depth_as_system';
+  if (raw === 'before_character_definition' || raw === 'before_char' || raw === 'before_character' || raw === '0') {
+    return 'before_character_definition';
+  }
+  if (raw === 'after_character_definition' || raw === 'after_char' || raw === 'after_character' || raw === '1') {
+    return 'after_character_definition';
+  }
+  return fallback;
+}
+
+function normalizeMatePlacement(raw: unknown, fallback: PlacementConfig): PlacementConfig {
+  const record = isRecord(raw) ? raw : {};
+  const depth = finitePlacementNumber(record['depth']);
+  const order = finitePlacementNumber(record['order']);
+  return {
+    position: normalizeMatePlacementPosition(record['position'], fallback.position),
+    depth: Number.isFinite(depth) ? Math.trunc(depth) : fallback.depth,
+    order: Number.isFinite(order) ? Math.trunc(order) : fallback.order,
+  };
+}
+
+/**
+ * Normalized `mate` record for persistence (AI-26). Baseline
+ * (`d681465c` `ensureGlobalInjectionConfigDefaults_ACU` /
+ * `getGlobalInjectionConfigFromData_ACU`) filled missing global-injection
+ * placements with the legacy defaults (readable 99981 / wrapper 99980,
+ * `before_character_definition`) and kept the structural type/version
+ * fields; any other mate fields the draft carries are preserved verbatim.
+ */
+function normalizeMateFromData(data: UnknownRecord): UnknownRecord {
+  const rawMate = isRecord(data['mate']) ? data['mate'] : {};
+  const rawGlobal = isRecord(rawMate['globalInjectionConfig']) ? rawMate['globalInjectionConfig'] : {};
+  return {
+    ...cloneData(rawMate),
+    type: typeof rawMate['type'] === 'string' && String(rawMate['type']).trim()
+      ? String(rawMate['type'])
+      : 'chatSheets',
+    version: typeof rawMate['version'] === 'number' && Number.isFinite(rawMate['version'])
+      ? rawMate['version']
+      : 1,
+    globalInjectionConfig: {
+      readableEntryPlacement: normalizeMatePlacement(
+        rawGlobal['readableEntryPlacement'],
+        LEGACY_GLOBAL_READABLE_ENTRY_PLACEMENT,
+      ),
+      wrapperPlacement: normalizeMatePlacement(
+        rawGlobal['wrapperPlacement'],
+        LEGACY_GLOBAL_WRAPPER_PLACEMENT,
+      ),
+    },
+  };
 }
 
 function currentVisualizerContextKey(): string {
@@ -63,6 +137,10 @@ function buildOrderedData(
       orderedData[key] = sheet;
     }
   });
+  // AI-26: `mate` (incl. globalInjectionConfig placements) is part of the
+  // persisted payload on every save route, never dropped by the per-sheet
+  // upsert loop that only walks `sheet_*` keys.
+  orderedData['mate'] = normalizeMateFromData(source as UnknownRecord);
   return orderedData;
 }
 
@@ -158,7 +236,7 @@ function readCurrentChatTemplateOverride(): { overridden: boolean; presetName: s
  * default). Returns false when the settings write fails so callers never
  * toast success for a save that was not registered.
  */
-async function registerChatTemplateOverrideAfterSave(): Promise<boolean> {
+async function registerChatTemplateOverrideAfterSave(templateSnapshotJson?: string): Promise<boolean> {
   const bridge = getUiBridge();
   if (!bridge) return false;
   const settings = bridge.runtime.services.settings;
@@ -178,6 +256,18 @@ async function registerChatTemplateOverrideAfterSave(): Promise<boolean> {
       : {};
     map[chatId] = presetName;
     profile.sections.chatTemplateOverrides = map;
+    // TB-12: persist the actual template structure snapshot for this chat
+    // alongside the preset-name override, so the chat's saved structure
+    // (headers/DDL/mate) is recoverable as data, not just as a name that
+    // may point at a preset whose contents have since changed.
+    if (templateSnapshotJson) {
+      const currentSnapshots = profile.sections.chatTemplateSnapshots;
+      const snapshots = currentSnapshots && typeof currentSnapshots === 'object' && !Array.isArray(currentSnapshots)
+        ? { ...(currentSnapshots as Record<string, unknown>) }
+        : {};
+      snapshots[chatId] = templateSnapshotJson;
+      profile.sections.chatTemplateSnapshots = snapshots;
+    }
   });
   return result.ok;
 }
@@ -375,6 +465,203 @@ async function syncWorldbookAfterVisualizerSave(): Promise<void> {
   }
 }
 
+interface TemplateCatalogApplier {
+  applyTemplateCatalog(
+    templateCatalog: TableCatalog,
+    options?: { preserveExistingRows?: boolean },
+  ): Promise<{ ok: boolean }>;
+}
+
+function asTemplateCatalogApplier(table: unknown): TemplateCatalogApplier | null {
+  if (!table || typeof table !== 'object') return null;
+  const candidate = (table as UnknownRecord)['applyTemplateCatalog'];
+  return typeof candidate === 'function' ? (table as unknown as TemplateCatalogApplier) : null;
+}
+
+/**
+ * Persists the normalized `mate` (AI-26) into the live catalog. The table
+ * domain has no mate-only setter and per-sheet `upsertSheet` preserves the
+ * previous catalog's mate, so the only catalog-level write that carries
+ * mate is `applyTemplateCatalog` (the same mechanism template-preset
+ * application uses): re-apply the just-saved catalog with the new mate and
+ * existing rows preserved. Stub table domains without that method get a
+ * best-effort direct mate assignment on their catalog object.
+ */
+async function persistMateIntoCatalog(orderedData: Record<string, any>): Promise<void> {
+  const bridge = getUiBridge();
+  if (!bridge) throw new Error('运行时未绑定，无法保存全局注入配置。');
+  const table = bridge.runtime.services.table;
+  const mate = normalizeMateFromData(orderedData as UnknownRecord);
+  orderedData['mate'] = cloneData(mate);
+  const applier = asTemplateCatalogApplier(table);
+  // `applyTemplateCatalog` commits a frame and needs a chat message to
+  // attach to (same gate other callers use); on an empty chat the save's
+  // own upserts are the write surface, so fall through to the direct
+  // assignment below instead of failing the whole save.
+  const hostRecord = bridge.runtime.services.host as unknown as UnknownRecord;
+  const getChatLength = hostRecord['getChatLength'];
+  const chatLength = typeof getChatLength === 'function'
+    ? Number((getChatLength as () => unknown).call(hostRecord))
+    : Number.NaN;
+  const canApplyTemplateCatalog = !!applier && (!Number.isFinite(chatLength) || chatLength > 0);
+  if (applier && canApplyTemplateCatalog) {
+    const current = table.getCatalog() as unknown as UnknownRecord | null;
+    const candidate: UnknownRecord = current ? cloneData(current) : cloneData(orderedData as UnknownRecord);
+    // Catalogs yielded by partial/stub table domains may carry sheets
+    // without full sourceData/updateConfig/exportConfig records, which
+    // the domain's sheet cloning cannot read. Fill missing sub-records
+    // from the canonical empty-sheet defaults underneath existing data.
+    for (const key of Object.keys(candidate)) {
+      if (!key.startsWith('sheet_')) continue;
+      const sheet = candidate[key];
+      if (!isRecord(sheet)) continue;
+      const headers = Array.isArray(sheet['content']) && Array.isArray(sheet['content'][0])
+        ? (sheet['content'][0] as Array<string | number | null>)
+        : ['row_id'];
+      const defaults = createEmptySheet({
+        uid: typeof sheet['uid'] === 'string' && sheet['uid'] ? sheet['uid'] : key,
+        name: typeof sheet['name'] === 'string' && sheet['name'] ? sheet['name'] : key,
+        headers,
+        orderNo: typeof sheet['orderNo'] === 'number' ? sheet['orderNo'] : 0,
+        ddl: isRecord(sheet['sourceData']) && typeof sheet['sourceData']['ddl'] === 'string'
+          ? String(sheet['sourceData']['ddl'])
+          : undefined,
+      });
+      candidate[key] = {
+        ...defaults,
+        ...sheet,
+        content: Array.isArray(sheet['content']) && sheet['content'].length > 0 ? sheet['content'] : defaults.content,
+        sourceData: { ...defaults.sourceData, ...(isRecord(sheet['sourceData']) ? sheet['sourceData'] : {}) },
+        updateConfig: { ...defaults.updateConfig, ...(isRecord(sheet['updateConfig']) ? sheet['updateConfig'] : {}) },
+        exportConfig: { ...defaults.exportConfig, ...(isRecord(sheet['exportConfig']) ? sheet['exportConfig'] : {}) },
+      };
+    }
+    candidate['mate'] = cloneData(mate);
+    const result = await applier.applyTemplateCatalog(candidate as unknown as TableCatalog, {
+      preserveExistingRows: true,
+    });
+    if (result && typeof result === 'object' && 'ok' in result && result.ok === false) {
+      throw new Error('全局注入配置持久化失败。');
+    }
+    return;
+  }
+  const current = table.getCatalog() as unknown as UnknownRecord | null;
+  if (!current) throw new Error('当前聊天目录未载入，无法保存全局注入配置。');
+  current['mate'] = cloneData(mate);
+}
+
+const SUMMARY_OR_OUTLINE_NAME_PATTERN = /纪要|总结|大纲|chronicle|summary|outline/i;
+
+function isSummaryOrOutlineSheetName(name: unknown): boolean {
+  const trimmed = String(name ?? '').trim();
+  return trimmed === '纪要表' || trimmed === '总结表' || trimmed === '总体大纲'
+    || SUMMARY_OR_OUTLINE_NAME_PATTERN.test(trimmed);
+}
+
+function sheetNameFromData(data: Record<string, any> | null, sheetKey: string): string {
+  const sheet = data?.[sheetKey] as Record<string, unknown> | undefined;
+  return String(sheet?.['name'] ?? '');
+}
+
+function collectChangedSummarySheetKeys(
+  baseData: Record<string, any> | null,
+  orderedData: Record<string, any>,
+): string[] {
+  const changed: string[] = [];
+  for (const key of Object.keys(orderedData)) {
+    if (!key.startsWith('sheet_')) continue;
+    const isSummary = isSummaryOrOutlineSheetName(sheetNameFromData(orderedData, key))
+      || isSummaryOrOutlineSheetName(sheetNameFromData(baseData, key));
+    if (!isSummary) continue;
+    const baseSheet = baseData?.[key];
+    if (!baseSheet || JSON.stringify(baseSheet) !== JSON.stringify(orderedData[key])) {
+      changed.push(key);
+    }
+  }
+  return changed;
+}
+
+function isVectorIndexEnabled(bridge: ReturnType<typeof getUiBridge>): boolean {
+  if (!bridge) return false;
+  try {
+    const vector = bridge.runtime.services.vector as unknown as UnknownRecord;
+    const getConfig = vector['getConfig'];
+    if (typeof getConfig === 'function') {
+      const config = (getConfig as () => unknown).call(vector);
+      if (isRecord(config) && config['enabled'] === true) return true;
+    }
+  } catch {
+    // Fall through to the settings flag below.
+  }
+  try {
+    const settings = bridge.runtime.services.settings as unknown as UnknownRecord;
+    const getSnapshot = settings['getSnapshot'];
+    if (typeof getSnapshot === 'function') {
+      const snapshot = (getSnapshot as () => unknown).call(settings);
+      const globalMeta = isRecord(snapshot) && isRecord(snapshot['globalMeta']) ? snapshot['globalMeta'] : {};
+      if (globalMeta['summaryVectorIndexModeGlobal'] === true) return true;
+    }
+  } catch {
+    // Disabled by default when neither source can be read.
+  }
+  return false;
+}
+
+/**
+ * AI-27 / PW-30 (baseline `enqueueSummaryVectorIndexFlush_ACU` +
+ * delete-cleanup on template save): after a successful save, refresh the
+ * chronicle vector index when a summary/outline sheet changed and vector
+ * indexing is enabled; when the last summary sheet was deleted, delete
+ * the chat's vector index scope instead. Vector failures never fail the
+ * save that already persisted — they are logged.
+ */
+async function syncVectorIndexAfterVisualizerSave(options: {
+  orderedData: Record<string, any>;
+  baseData: Record<string, any> | null;
+  deletedSheetKeys: readonly string[];
+}): Promise<void> {
+  const bridge = getUiBridge();
+  if (!bridge) return;
+  const vector = bridge.runtime.services.vector as unknown as UnknownRecord | undefined;
+  if (!vector || typeof vector['syncChronicleIndex'] !== 'function') return;
+  if (!isVectorIndexEnabled(bridge)) return;
+  const chatId = String(bridge.runtime.services.host.getChatId() ?? '');
+  if (!chatId) return;
+  const isolationKey = String(bridge.runtime.services.settings.getActiveIsolationCode() ?? '');
+  const deletedSummaryKeys = options.deletedSheetKeys.filter(key =>
+    isSummaryOrOutlineSheetName(sheetNameFromData(options.baseData, key)));
+  const hasRemainingSummarySheet = Object.keys(options.orderedData).some(key =>
+    key.startsWith('sheet_') && isSummaryOrOutlineSheetName(sheetNameFromData(options.orderedData, key)));
+  const changedSummaryKeys = collectChangedSummarySheetKeys(options.baseData, options.orderedData);
+  if (deletedSummaryKeys.length === 0 && changedSummaryKeys.length === 0) return;
+  try {
+    if (deletedSummaryKeys.length > 0 && !hasRemainingSummarySheet) {
+      const deleteScopeIndex = vector['deleteScopeIndex'];
+      if (typeof deleteScopeIndex === 'function') {
+        await (deleteScopeIndex as (chat: string, iso: string) => Promise<unknown>).call(vector, chatId, isolationKey);
+        return;
+      }
+      const deleteEverywhere = vector['deleteChatIndexEverywhere'];
+      if (typeof deleteEverywhere === 'function') {
+        await (deleteEverywhere as (chat: string, isos: readonly string[]) => Promise<unknown>).call(
+          vector,
+          chatId,
+          [isolationKey],
+        );
+        return;
+      }
+    }
+    const catalog = bridge.runtime.services.table.getCatalog() ?? (options.orderedData as TableCatalog);
+    await (vector['syncChronicleIndex'] as (syncOptions: {
+      chatId: string;
+      isolationKey: string;
+      catalog: TableCatalog;
+    }) => Promise<unknown>).call(vector, { chatId, isolationKey, catalog });
+  } catch (error) {
+    getUiLogger().warn('[UDB-V3 Visualizer] vector index sync after save failed:', error);
+  }
+}
+
 export function useVisualizerSave(interactions: VisualizerSaveInteractions = {}) {
   const visualizer = useVisualizerStore();
   const toastStore = useToastStore();
@@ -395,6 +682,51 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
     }
   }
 
+  async function rollbackPersistedCatalog(
+    previousCatalog: UnknownRecord,
+    orderedData: Record<string, any>,
+    deletedSheetKeys: readonly string[],
+  ): Promise<void> {
+    const bridge = getUiBridge();
+    if (!bridge) return;
+    const table = bridge.runtime.services.table;
+    const restoreSheet = async (key: string): Promise<void> => {
+      const previousSheet = previousCatalog[key];
+      if (previousSheet && typeof previousSheet === 'object') {
+        await table.upsertSheet(key, ensureSheetDdl(cloneData(previousSheet), key));
+      } else {
+        try {
+          await table.dropSheet(key);
+        } catch {
+          // Best-effort: the sheet may already be gone.
+        }
+      }
+    };
+    for (const key of Object.keys(orderedData)) {
+      if (!key.startsWith('sheet_')) continue;
+      try {
+        await restoreSheet(key);
+      } catch (rollbackError) {
+        logger.warn(`[UDB-V3 Visualizer] rollback failed for sheet ${key}:`, rollbackError);
+      }
+    }
+    for (const key of deletedSheetKeys) {
+      try {
+        await restoreSheet(key);
+      } catch (rollbackError) {
+        logger.warn(`[UDB-V3 Visualizer] rollback failed for deleted sheet ${key}:`, rollbackError);
+      }
+    }
+    try {
+      const previousMate = previousCatalog['mate'];
+      await persistMateIntoCatalog({
+        mate: previousMate ? cloneData(previousMate) : { type: 'chatSheets', version: 1 },
+      } as Record<string, any>);
+    } catch (rollbackError) {
+      logger.warn('[UDB-V3 Visualizer] rollback of mate failed:', rollbackError);
+    }
+  }
+
   async function persistAllSheets(orderedData: Record<string, any>, deletedSheetKeys: string[]): Promise<boolean> {
     const bridge = getUiBridge();
     if (!bridge) {
@@ -402,14 +734,39 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       return false;
     }
     const table = bridge.runtime.services.table;
-    for (const deletedKey of deletedSheetKeys) {
-      await table.dropSheet(deletedKey);
+    // TB-12: snapshot the previous catalog before touching anything, so a
+    // mid-save failure (one sheet of many failing) rolls every sheet —
+    // and mate — back instead of leaving a half-deleted/half-updated set.
+    let previousCatalog: UnknownRecord | null = null;
+    try {
+      const current = table.getCatalog() as unknown as UnknownRecord | null;
+      previousCatalog = current ? cloneData(current) : null;
+    } catch {
+      previousCatalog = null;
     }
-    for (const [key, sheet] of Object.entries(orderedData)) {
-      if (!key.startsWith('sheet_') || !sheet || typeof sheet !== 'object') continue;
-      await table.upsertSheet(key, ensureSheetDdl(sheet, key));
+    try {
+      for (const deletedKey of deletedSheetKeys) {
+        await table.dropSheet(deletedKey);
+      }
+      for (const [key, sheet] of Object.entries(orderedData)) {
+        if (!key.startsWith('sheet_') || !sheet || typeof sheet !== 'object') continue;
+        await table.upsertSheet(key, ensureSheetDdl(sheet, key));
+      }
+      // AI-26: mate/globalInjectionConfig rides along on EVERY save route
+      // (data, template-to-chat); it is not a sheet_* key, so the loop
+      // above would silently drop it without this step.
+      await persistMateIntoCatalog(orderedData);
+      return true;
+    } catch (error) {
+      if (previousCatalog) {
+        try {
+          await rollbackPersistedCatalog(previousCatalog, orderedData, deletedSheetKeys);
+        } catch (rollbackError) {
+          logger.warn('[UDB-V3 Visualizer] save rollback failed:', rollbackError);
+        }
+      }
+      throw error;
     }
-    return true;
   }
 
   async function confirmSchemaChangesIfNeeded(orderedData: Record<string, any>): Promise<boolean> {
@@ -462,12 +819,19 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         toastStore.error('删除整张表需要连同模板一起提交；请使用「保存模板到当前聊天」完成删表。', { muteable: false });
         return false;
       }
+      // AI-25: canonicalize temporary row_ids in the draft (and write them
+      // back into the store) BEFORE anything is persisted.
+      visualizer.replaceTemporaryRowIds();
       const orderedData = buildOrderedData(visualizer.tempData, visualizer.sheetOrder);
+      replaceVisualizerTemporaryRowIds(orderedData as UnknownRecord);
       if (!(await confirmSchemaChangesIfNeeded(orderedData))) {
         return false;
       }
       const ok = await persistAllSheets(orderedData, []);
       if (!ok) return false;
+      if (visualizer.tempData && orderedData['mate']) {
+        visualizer.tempData['mate'] = cloneData(orderedData['mate']);
+      }
       if (visualizer.lockDirty) {
         const locksOk = await saveLockDrafts(visualizer.tableLockDrafts, orderedData);
         if (!locksOk) {
@@ -475,6 +839,11 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         }
       }
       await syncWorldbookAfterVisualizerSave();
+      await syncVectorIndexAfterVisualizerSave({
+        orderedData,
+        baseData: visualizer.templateBaseData as Record<string, any> | null,
+        deletedSheetKeys: [],
+      });
       visualizer.markSaved('data');
       toastStore.success('数据增量已保存到当前消息。', { muteable: false });
       return true;
@@ -492,17 +861,25 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       const deletedSheetKeys = [...new Set(
         (visualizer.deletedSheetKeys || []).filter(key => typeof key === 'string' && key.startsWith('sheet_')),
       )];
+      // AI-25: canonicalize temporary row_ids BEFORE persisting (both routes).
+      visualizer.replaceTemporaryRowIds();
       const orderedData = buildOrderedData(visualizer.tempData, visualizer.sheetOrder);
+      replaceVisualizerTemporaryRowIds(orderedData as UnknownRecord);
       if (!(await confirmSchemaChangesIfNeeded(orderedData))) {
         return false;
       }
       const ok = await persistAllSheets(orderedData, deletedSheetKeys);
       if (!ok) return false;
+      if (visualizer.tempData && orderedData['mate']) {
+        visualizer.tempData['mate'] = cloneData(orderedData['mate']);
+      }
       // Saving the template to the current chat makes it a CHAT snapshot:
       // register the chat-level override so the UI (badge, preset lists,
       // follow-global prompts) reflects that this chat no longer simply
-      // follows the global preset.
-      const overrideOk = await registerChatTemplateOverrideAfterSave();
+      // follows the global preset. TB-12: also persist the actual
+      // template structure snapshot (not just the preset name string).
+      const templateSnapshotJson = JSON.stringify(cloneData(orderedData));
+      const overrideOk = await registerChatTemplateOverrideAfterSave(templateSnapshotJson);
       if (!overrideOk) {
         throw new Error('模板已写入当前聊天，但聊天模板覆盖登记失败；请重试保存。');
       }
@@ -527,6 +904,11 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
       }
       migrateTableApiPresetOverridesForRenames_ACU(visualizer.templateBaseData, visualizer.tempData);
       await syncWorldbookAfterVisualizerSave();
+      await syncVectorIndexAfterVisualizerSave({
+        orderedData,
+        baseData: visualizer.templateBaseData as Record<string, any> | null,
+        deletedSheetKeys,
+      });
       visualizer.markSaved('template-chat');
       toastStore.success(
         deletedSheetKeys.length > 0
@@ -552,7 +934,11 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         return false;
       }
       const settings = bridge.runtime.services.settings;
+      // AI-25/AI-26: canonicalize temp row_ids and normalize mate before
+      // the preset payload is built, on this route too.
+      visualizer.replaceTemporaryRowIds();
       const orderedData = buildOrderedData(visualizer.tempData, visualizer.sheetOrder);
+      replaceVisualizerTemporaryRowIds(orderedData as UnknownRecord);
       if (!(await confirmSchemaChangesIfNeeded(orderedData))) {
         return false;
       }
@@ -568,6 +954,9 @@ export function useVisualizerSave(interactions: VisualizerSaveInteractions = {})
         }
         templateObj[key] = sheet;
       }
+      // AI-26: the preset payload always carries the normalized mate
+      // (incl. globalInjectionConfig), even if the draft's mate was partial.
+      templateObj['mate'] = normalizeMateFromData(orderedData as UnknownRecord);
 
       // Target resolution: the draft being edited belongs to the EFFECTIVE
       // template of this chat. Under a chat override that is the override
