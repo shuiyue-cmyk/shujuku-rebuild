@@ -235,6 +235,8 @@ export function formatMergedPlotInjection(
     readonly userInput?: string;
     readonly injectOnlyTags?: ReadonlySet<string>;
     readonly appendUnreferenced?: boolean;
+    /** Raw task-response fallback used when no tags were extracted (legacy master parity). */
+    readonly rawFallbackText?: string;
   },
 ): string {
   const entries: Array<[string, string]> = [];
@@ -249,12 +251,13 @@ export function formatMergedPlotInjection(
   }
 
   const trimmedTemplate = typeof template === 'string' ? template.trim() : '';
+  const trimmedFallback = typeof options?.rawFallbackText === 'string' ? options.rawFallbackText.trim() : '';
   const injectOnly = options?.injectOnlyTags;
   const visibleEntries = injectOnly
     ? entries.filter(([tag]) => !injectOnly.has(tag.toLowerCase()))
     : entries;
 
-  if (visibleEntries.length === 0 && options?.userInput === undefined) {
+  if (visibleEntries.length === 0 && !trimmedFallback && options?.userInput === undefined) {
     return '';
   }
 
@@ -281,11 +284,15 @@ export function formatMergedPlotInjection(
     });
 
     if (options?.appendUnreferenced) {
-      const extras = visibleEntries
-        .filter(([tag]) => !referencedTags.has(tag.toLowerCase()))
-        .map(([tag, content]) => `<${tag}>\n${content}\n</${tag}>`);
-      if (extras.length > 0) {
-        rendered = `${rendered.trimEnd()}\n\n${extras.join('\n\n')}`;
+      if (visibleEntries.length > 0) {
+        const extras = visibleEntries
+          .filter(([tag]) => !referencedTags.has(tag.toLowerCase()))
+          .map(([tag, content]) => `<${tag}>\n${content}\n</${tag}>`);
+        if (extras.length > 0) {
+          rendered = `${rendered.trimEnd()}\n\n${extras.join('\n\n')}`;
+        }
+      } else if (trimmedFallback) {
+        rendered = `${rendered.trimEnd()}\n\n${trimmedFallback}`;
       }
     }
 
@@ -293,7 +300,7 @@ export function formatMergedPlotInjection(
   }
 
   if (visibleEntries.length === 0) {
-    return '';
+    return trimmedFallback;
   }
 
   return visibleEntries

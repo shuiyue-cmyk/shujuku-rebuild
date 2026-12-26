@@ -8,7 +8,10 @@
 import {
   getUiBridge,
   getUiLogger,
-  showHostToast,
+  readSectionFromSettings,
+  shouldShowToastByMutePolicy,
+  showHostToastWithHandle,
+  type UiToastHandle,
   type UiToastPayload,
 } from '../../ui-bridge';
 import { registerAcuV2MenuButton } from './menu-button';
@@ -30,20 +33,42 @@ import {
 export { openAcuV2App, closeAcuV2App } from './mount';
 export { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualizer-surface';
 
+function isToastMuteEnabledForHost_ACU(): boolean {
+  try {
+    const uiPrefs = readSectionFromSettings<Record<string, unknown> | null>('uiPreferences', null);
+    if (uiPrefs && typeof uiPrefs === 'object' && 'toastMuteEnabled' in uiPrefs) {
+      return uiPrefs['toastMuteEnabled'] === true;
+    }
+    return readSectionFromSettings<boolean>('toastMuteEnabled', false) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * showToast 实现：V2 shell 已挂载且打开时走 Pinia toast-store（可携带
- * "打开数据管理"等 action）；否则用酒馆页面上的插件提示框；再不可用只记日志。
- * 绝不抛错——toast 通道不允许反向破坏调用方（加载/合并）流程。
+ * showToast 实现：先统一按「静默提示框」策略判定是否展示；
+ * V2 shell 已挂载且打开时走 Pinia toast-store（可携带 "打开数据管理"/"终止" 等 action，并支持更新与关闭）；
+ * 否则用酒馆页面上的插件提示框（与面板内提示同一设计、跟随主题与皮肤）；再不可用只记日志。
+ * 绝不抛错——toast 通道不允许反向破坏调用方（加载/合并/填表/规划）流程。
  */
-function showAcuV2Toast_ACU(payload: UiToastPayload): void {
+function showAcuV2Toast_ACU(payload: UiToastPayload): UiToastHandle | void {
+  if (!shouldShowToastByMutePolicy(payload, isToastMuteEnabledForHost_ACU())) {
+    return;
+  }
   const logger = getUiLogger();
   try {
     const pinia = getAcuV2PiniaForBridge();
     if (pinia) {
       const shell = useRootShellStore(pinia);
       if (shell.isOpen) {
-        useToastStore(pinia).notify(payload.kind, payload.text, {
+        const toastStore = useToastStore(pinia);
+        const displayText = payload.title && !payload.text.startsWith(payload.title)
+          ? `${payload.title}：${payload.text}`
+          : payload.text;
+        const id = toastStore.notify(payload.kind, displayText, {
           muteable: false,
+          ...(payload.persistent ? { durationMs: 0, dismissible: false } : {}),
+          ...(payload.durationMs !== undefined ? { durationMs: payload.durationMs } : {}),
           ...(payload.action ? {
             action: {
               label: payload.action.label,
@@ -51,14 +76,29 @@ function showAcuV2Toast_ACU(payload: UiToastPayload): void {
             },
           } : {}),
         });
+        if (id) {
+          return {
+            update: (nextText: string, nextKind = payload.kind) => {
+              const formatted = payload.title && !nextText.startsWith(payload.title)
+                ? `${payload.title}：${nextText}`
+                : nextText;
+              toastStore.update(id, nextKind, formatted, {
+                muteable: false,
+                ...(payload.persistent ? { durationMs: 0, dismissible: false } : {}),
+              });
+            },
+            dismiss: () => toastStore.dismiss(id),
+          };
+        }
         return;
       }
     }
   } catch (error) {
     logger.warn('[ACU-V2] toast-store 通道不可用，回退酒馆页面提示框:', error);
   }
-  // 面板没打开：用酒馆页面上的插件提示框（与面板内提示同一设计、跟随主题）。
-  if (showHostToast(payload, getAcuHostDocument())) return;
+  // 面板没打开：用酒馆页面上的插件提示框（与面板内提示同一设计、跟随主题与皮肤）。
+  const hostHandle = showHostToastWithHandle(payload, getAcuHostDocument());
+  if (hostHandle) return hostHandle;
   logger.warn(`[ACU toast:${payload.kind}] ${payload.text}`);
 }
 
@@ -116,6 +156,21 @@ export function bootstrapAcuV2(): void {
       refreshVisualizer: requestVisualizerExternalRefresh_ACU,
       isVisualizerActive: isVisualizerSurfaceActive_ACU,
       showToast: showAcuV2Toast_ACU,
+    });
+    // Route ALL runtime notices (plot progression, recall, auto-fill,
+    // optimization, agent worldbook, completion compat) through the unified
+    // themed toast channel so "静默提示框" and host skins work consistently.
+    bridge.runtime.setNoticeHandler?.((level, message, title, options) => {
+      return showAcuV2Toast_ACU({
+        kind: level,
+        text: message,
+        title,
+        ...(options?.category !== undefined ? { category: options.category } : {}),
+        ...(options?.muteable !== undefined ? { muteable: options.muteable } : {}),
+        ...(options?.durationMs !== undefined ? { durationMs: options.durationMs } : {}),
+        ...(options?.persistent !== undefined ? { persistent: options.persistent } : {}),
+        ...(options?.action !== undefined ? { action: options.action } : {}),
+      });
     });
     bridge.runtime.setUiLauncherHooks({
       openVisualizer: async () => {

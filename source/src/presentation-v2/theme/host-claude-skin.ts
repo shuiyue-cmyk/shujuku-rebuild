@@ -14,7 +14,7 @@ export const HOST_CLAUDE_SKIN_STYLE_ID = 'acu-v2-host-claude-skin';
 
 const S = `.${ACU_HOST_SURFACE_CLASS_ACU}`;
 const DIALOG = `:is(${S}.acu-hd-dialog, ${S} .acu-hd-dialog)`;
-const TOAST = `#toast-container > .acu-toast.toast${S}`;
+const TOAST = `:is(#toast-container > .acu-toast.toast${S}, #acu-host-toast-container > .acu-toast${S})`;
 
 export function buildHostClaudeSkinCss(colorScheme: AcuV2ColorScheme): string {
   const dark = colorScheme === 'dark';

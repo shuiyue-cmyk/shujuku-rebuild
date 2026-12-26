@@ -730,7 +730,7 @@ describe('createUdbAppRuntime Wave5-A wiring', () => {
     vector?: UdbAppServices['vector'];
     recall?: UdbAppServices['recall'];
     getWindow?: () => Record<string, unknown> | null;
-    onNotice?: (level: 'info' | 'warning' | 'error', message: string, title: string) => void;
+    onNotice?: (level: 'info' | 'success' | 'warning' | 'error', message: string, title: string, options?: unknown) => void;
   }): UdbAppRuntime {
     const runtime = createUdbAppRuntime({
       getWindow: options.getWindow ?? (() => ({})),

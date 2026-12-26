@@ -100,7 +100,7 @@ function createHarness(options?: {
   getWindow?: () => Record<string, unknown> | null;
   tableReady?: boolean;
   endedDebounceMs?: number;
-  onNotice?: (level: 'info' | 'warning' | 'error', message: string, title: string) => void;
+  onNotice?: (level: 'info' | 'success' | 'warning' | 'error', message: string, title: string, options?: unknown) => void;
   onManualOptimizationReview?: (event: never) => unknown;
   mvuGate?: unknown;
   continuationBridge?: unknown;
@@ -989,7 +989,9 @@ describe('HostEventRouter', () => {
     resolvePlot();
     await (capturedReturn as Promise<void>);
     expect(settled).toBe(true);
-    expect(params['prompt']).toBe('出发\n\n<plot>PLAN</plot>');
+    // Replacement injection parity with master: finalInjectionText replaces
+    // the message cleanly without prepending userInput a second time.
+    expect(params['prompt']).toBe('<plot>PLAN</plot>');
   });
 
   it('Strategy 1 aborts, stops generation, deletes new user floor, and restores textarea on failed/exhausted planning', async () => {
@@ -1055,8 +1057,9 @@ describe('HostEventRouter', () => {
 
     const params: Record<string, unknown> = {};
     await h.router.handleGenerationAfterCommands('normal', params, false);
-    expect(textarea).toBe('前往森林\n\n<plot>森林伏击</plot>');
-    expect(params['prompt']).toBe('前往森林\n\n<plot>森林伏击</plot>');
+    // Replacement injection parity with master: never additive-prepend userInput.
+    expect(textarea).toBe('<plot>森林伏击</plot>');
+    expect(params['prompt']).toBe('<plot>森林伏击</plot>');
 
     // Manual abort -> stopGeneration + markStoppedSendForRetry
     vi.mocked(h.plot.runPlotProgression).mockResolvedValueOnce({
@@ -2255,10 +2258,10 @@ describe('HostEventRouter W5-A fixes', () => {
       'agent_done',
       'warm_blocked_start',
       'warm_blocked_done',
-      'set_textarea:我要推门进去\n\n<plot>门后隐藏着机关</plot>',
+      'set_textarea:<plot>门后隐藏着机关</plot>',
     ]);
-    expect(textarea).toBe('我要推门进去\n\n<plot>门后隐藏着机关</plot>');
-    expect(params['prompt']).toBe('我要推门进去\n\n<plot>门后隐藏着机关</plot>');
+    expect(textarea).toBe('<plot>门后隐藏着机关</plot>');
+    expect(params['prompt']).toBe('<plot>门后隐藏着机关</plot>');
   });
 
   it('Strategy 2 (disguise OFF): stopping generation during Agent never writes injected plot into #send_textarea', async () => {

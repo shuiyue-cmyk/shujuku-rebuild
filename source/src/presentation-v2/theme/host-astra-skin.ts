@@ -4,7 +4,7 @@ import type { AcuV2ColorScheme } from './theme-types';
 
 const S = `.${ACU_HOST_SURFACE_CLASS_ACU}`;
 const DIALOG = `:is(${S}.acu-hd-dialog, ${S} .acu-hd-dialog)`;
-const TOAST = `#toast-container > .acu-toast.toast${S}`;
+const TOAST = `:is(#toast-container > .acu-toast.toast${S}, #acu-host-toast-container > .acu-toast${S})`;
 
 export function applyHostAstraSkin(scheme: AcuV2ColorScheme | null): void {
   const gold = scheme === 'dark' ? '#EBC681' : '#A57A34';

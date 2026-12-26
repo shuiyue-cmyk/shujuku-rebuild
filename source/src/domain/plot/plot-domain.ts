@@ -46,6 +46,7 @@ import {
 import {
   DEFAULT_PLOT_CONCURRENCY,
   executePlotStages,
+  formatSummaryIndexFromCatalog,
   type PlotApiPresetResolutionInputs,
 } from './plot-task-scheduler';
 
@@ -1329,7 +1330,38 @@ export class PlotDomainService implements IPlotDomain {
         };
       }
 
-      const effectiveTemplate = preset.injectTemplate ?? preset.finalSystemDirective;
+      const rawHistoryText = buildPlotHistoryTextFromTaskResults(stageResult.taskResults);
+
+      const rawEffectiveTemplate = preset.injectTemplate ?? preset.finalSystemDirective;
+      // Resolve legacy master directive variables ($5/$6/$7/$U/$C/sulv1..4/zhaohui)
+      // while preserving `{{tag}}`, `$8`, and `{{userInput}}` for
+      // `formatMergedPlotInjection` so `appendUnreferenced` tracks tag usage accurately.
+      let effectiveTemplate = rawEffectiveTemplate;
+      if (effectiveTemplate && /(?:\$[567UC]|sulv[1-4]|zhaohui)/.test(effectiveTemplate)) {
+        const summaryText = formatSummaryIndexFromCatalog(catalog);
+        const recentText = (effectiveRecentMessages ?? []).filter(Boolean).join('\n\n');
+        const directiveVars: Readonly<Record<string, string>> = {
+          $5: summaryText,
+          $6: previousPlotHistory,
+          $7: recentText,
+          $U: userPersona,
+          $C: characterDescription,
+          sulv1: String(preset.rateMain ?? 1),
+          sulv2: String(preset.ratePersonal ?? 1),
+          sulv3: String(preset.rateErotic ?? 1),
+          sulv4: String(preset.rateCuckold ?? 1),
+          zhaohui: String(preset.recallCount ?? 20),
+        };
+        for (const [token, replacement] of Object.entries(directiveVars)) {
+          if (!effectiveTemplate.includes(token)) continue;
+          const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const pattern = token.startsWith('$')
+            ? new RegExp(`${escaped}(?![0-9A-Za-z_])`, 'g')
+            : new RegExp(`\\b${escaped}\\b`, 'g');
+          effectiveTemplate = effectiveTemplate.replace(pattern, () => replacement);
+        }
+      }
+
       const finalInjectionText = formatMergedPlotInjection(
         stageResult.mergedTags,
         effectiveTemplate,
@@ -1337,6 +1369,7 @@ export class PlotDomainService implements IPlotDomain {
           userInput: request.userInput,
           injectOnlyTags: stageResult.injectOnlyTags,
           appendUnreferenced: !preset.injectTemplate && Boolean(preset.finalSystemDirective),
+          rawFallbackText: rawHistoryText,
         },
       );
 
@@ -1344,7 +1377,6 @@ export class PlotDomainService implements IPlotDomain {
       // final injected directive text), tagged with this preset, in host
       // chat + per-chat settings + memory. Best-effort: never fails the run.
       // Skipped when the chat changed underneath us mid-run.
-      const rawHistoryText = buildPlotHistoryTextFromTaskResults(stageResult.taskResults);
       if (rawHistoryText && this.getHistoryScopeKey() === historyScopeKey) {
         const tasksRecord: Record<string, string> = {};
         for (const result of stageResult.taskResults) {

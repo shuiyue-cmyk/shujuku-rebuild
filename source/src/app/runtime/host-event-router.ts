@@ -51,8 +51,10 @@ import {
   type ManualOptimizationReviewDecision,
   type ManualOptimizationReviewEventContract,
   type ManualOptimizationReviewHandler,
+  type UdbNoticeHandle,
   type UdbNoticeHandler,
   type UdbNoticeLevel,
+  type UdbNoticeOptions,
 } from '../contracts';
 import {
   findChronicleCompressionColumnIndex,
@@ -980,11 +982,20 @@ export class HostEventRouter implements IHostEventRouter {
     }
   }
 
-  private notify(level: RouterNoticeLevel, message: string, title: string): void {
+  private notify(
+    level: RouterNoticeLevel,
+    message: string,
+    title: string,
+    options?: UdbNoticeOptions,
+  ): UdbNoticeHandle | undefined {
     try {
-      this.onNotice?.(level, message, title);
+      const handle = options !== undefined
+        ? this.onNotice?.(level, message, title, options)
+        : this.onNotice?.(level, message, title);
+      return handle && typeof handle.dismiss === 'function' ? handle : undefined;
     } catch (error: unknown) {
       this.logger.warn(`[HostEventRouter] onNotice handler failed: ${errorMessage(error)}`);
+      return undefined;
     }
   }
 
@@ -1697,12 +1708,39 @@ export class HostEventRouter implements IHostEventRouter {
         }> => {
           if (standaloneActive) {
             extraMeta['mode'] = 'standalone_recall';
-            const recallResult = await this.recall.runRecall({
-              userInput,
-              recentMessages: recentAiMessages,
-              catalog,
-              signal: preGenAbort.signal,
-            });
+            const recallEngine = typeof this.recall.getSettings === 'function'
+              ? this.recall.getSettings()?.engine
+              : undefined;
+            const recallProgressHandle = recallEngine !== 'local'
+              ? this.notify(
+                  'info',
+                  '正在用决策模型挑选相关纪要，请稍候...',
+                  '决策召回',
+                  {
+                    category: 'planning',
+                    durationMs: 0,
+                    persistent: true,
+                    action: {
+                      label: '终止',
+                      onClick: () => {
+                        preGenAbort.abort();
+                        this.notify('info', '决策召回已被用户终止。', '决策召回', { category: 'planning' });
+                      },
+                    },
+                  },
+                )
+              : undefined;
+            let recallResult: Awaited<ReturnType<IRecallDomain['runRecall']>>;
+            try {
+              recallResult = await this.recall.runRecall({
+                userInput,
+                recentMessages: recentAiMessages,
+                catalog,
+                signal: preGenAbort.signal,
+              });
+            } finally {
+              recallProgressHandle?.dismiss();
+            }
             extraMeta['recallStatus'] = recallResult.status;
             const recallDetail = recallResult as unknown as {
               readonly skipped?: boolean;
@@ -1728,10 +1766,22 @@ export class HostEventRouter implements IHostEventRouter {
             if (recallResult.status === 'error') {
               return { action: 'failed', apiRetriesExhausted: true, restoreText: userInput };
             }
+            const recallTitle = recallResult.engine === 'local' ? '本地算法召回' : '决策召回';
             if (recallDetail.warning && recallResult.formattedBlock.trim().length > 0) {
-              this.notify('warning', recallDetail.warning, '决策召回');
+              this.notify('warning', recallDetail.warning, recallTitle);
             }
             if (recallResult.formattedBlock.trim().length > 0) {
+              const selectedList = Array.isArray(recallResult.selected) ? recallResult.selected : [];
+              const fixedCount = selectedList.filter(item => item.pinned).length;
+              const pickedCount = Math.max(0, selectedList.length - fixedCount);
+              if (selectedList.length > 0) {
+                this.notify(
+                  'success',
+                  `已带上 ${selectedList.length} 条纪要（最新 ${fixedCount} 条 + 挑选 ${pickedCount} 条）。`,
+                  recallTitle,
+                  { category: 'plan_ok' },
+                );
+              }
               // `formattedBlock` already embeds `userInput` exactly once (see
               // `buildDecisionRecallFinalMessage`) — never prepend it again.
               return {
@@ -1764,12 +1814,35 @@ export class HostEventRouter implements IHostEventRouter {
           } catch {
             // Preset unreadable: the domain re-derives $7 from host chat itself.
           }
-          const plotResult = await this.plot.runPlotProgression({
-            userInput,
-            recentMessages: plotRecentMessages,
-            catalog,
-            signal: preGenAbort.signal,
-          });
+          const plotProgressHandle = this.notify(
+            'info',
+            '正在读取过往的记忆并分析，请稍后...',
+            '剧情推进',
+            {
+              category: 'planning',
+              durationMs: 0,
+              persistent: true,
+              action: {
+                label: '终止',
+                onClick: () => {
+                  preGenAbort.abort();
+                  this.plot.abortActiveRun?.();
+                  this.notify('info', '规划任务已被用户中止。', '剧情推进', { category: 'planning' });
+                },
+              },
+            },
+          );
+          let plotResult: Awaited<ReturnType<IPlotDomain['runPlotProgression']>>;
+          try {
+            plotResult = await this.plot.runPlotProgression({
+              userInput,
+              recentMessages: plotRecentMessages,
+              catalog,
+              signal: preGenAbort.signal,
+            });
+          } finally {
+            plotProgressHandle?.dismiss();
+          }
           extraMeta['plotStatus'] = plotResult.status;
           if (plotResult.status === 'aborted') {
             return { action: 'aborted', manual: true, restoreText: userInput };
@@ -1783,11 +1856,49 @@ export class HostEventRouter implements IHostEventRouter {
             };
           }
           if (plotResult.finalInjectionText.trim().length > 0) {
+            // Match legacy master `plot-planning-ui.ts`: report aggregated tags
+            // and task completion summary once planning succeeds.
+            const mergedTagNames = plotResult.mergedTags && typeof plotResult.mergedTags === 'object'
+              ? Object.keys(plotResult.mergedTags).filter(k => String(plotResult.mergedTags[k] ?? '').trim().length > 0)
+              : [];
+            if (mergedTagNames.length > 0) {
+              this.notify(
+                'info',
+                `已成功聚合 [${mergedTagNames.join(', ')}] 标签内容并注入。`,
+                '标签摘取',
+                { muteable: true },
+              );
+            }
+            const taskResults = Array.isArray(plotResult.taskResults) ? plotResult.taskResults : [];
+            if (taskResults.length > 0) {
+              const okCount = taskResults.filter(
+                item => item.status === 'ok' || item.status === 'delegated_recall',
+              ).length;
+              const hasPartialFailure = okCount < taskResults.length;
+              if (hasPartialFailure) {
+                this.notify(
+                  'warning',
+                  `剧情规划完成，${okCount}/${taskResults.length} 个任务成功。`,
+                  '部分成功',
+                  { category: 'plan_ok' },
+                );
+              } else {
+                this.notify(
+                  'success',
+                  `剧情规划成功，共完成 ${okCount} 个任务。`,
+                  '规划成功',
+                  { category: 'plan_ok' },
+                );
+              }
+            }
+            // Legacy master parity: replacement injection — `finalInjectionText`
+            // IS the complete replacement message (rendered from
+            // `finalSystemDirective` / `injectTemplate`, which embeds `$8` /
+            // `{{userInput}}` wherever the preset wants the user's input).
+            // Never prepend `userInput` again as additive injection.
             return {
               action: 'planned',
-              finalMessage: userInput
-                ? `${userInput}\n\n${plotResult.finalInjectionText}`
-                : plotResult.finalInjectionText,
+              finalMessage: plotResult.finalInjectionText,
             };
           }
           return { action: 'skipped' };
@@ -2048,7 +2159,15 @@ export class HostEventRouter implements IHostEventRouter {
         // state, grant nothing, and tell the user.
         await this.restoreActiveGreenlights();
         this.completionCompat?.setTurnBlockedWorldbookKeys(new Set<string>());
-        this.lastAgentApprovals = {
+        if (decision.selectedEntries.length > 0) {
+        this.notify(
+          'info',
+          `Agent 世界书本轮已放行 ${decision.selectedEntries.length} 条条目。`,
+          'Agent 世界书',
+          { muteable: true },
+        );
+      }
+      this.lastAgentApprovals = {
           chatId: capturedChatId,
           isolationKey: capturedIsolation,
           userFloorKey,
@@ -2125,6 +2244,14 @@ export class HostEventRouter implements IHostEventRouter {
         }
       }
 
+      if (decision.selectedEntries.length > 0) {
+        this.notify(
+          'info',
+          `Agent 世界书本轮已放行 ${decision.selectedEntries.length} 条条目。`,
+          'Agent 世界书',
+          { muteable: true },
+        );
+      }
       this.lastAgentApprovals = {
         chatId: capturedChatId,
         isolationKey: capturedIsolation,
@@ -2430,6 +2557,8 @@ export class HostEventRouter implements IHostEventRouter {
         }
         if (optSettings.showDiff === true && optSettings.seamlessMode !== true) {
           this.notify('info', '正文优化已完成，可在正文替换页查看对比。', '正文替换');
+        } else {
+          this.notify('success', '正文优化完成。', '正文替换', { muteable: true });
         }
         return selectedContent;
       };
@@ -2457,6 +2586,9 @@ export class HostEventRouter implements IHostEventRouter {
           };
           const optResult = await this.optimization.optimizeContent(optRequest);
           extraMeta['optimizationStatus'] = optResult.status;
+          if (optResult.status === 'error' && optResult.error) {
+            this.notify('warning', `正文优化失败：${optResult.error}`, '正文替换');
+          }
           if (optResult.status !== 'ok' || !optResult.selectedContent) return null;
           return optResult.selectedContent;
         };
@@ -2508,7 +2640,29 @@ export class HostEventRouter implements IHostEventRouter {
           return applyOptimizedContent(selected);
         }
 
-        const selected = await runOptimizationOnce();
+        const optProgressHandle = this.notify(
+          'info',
+          '正在进行正文优化...',
+          '正文替换',
+          {
+            muteable: false,
+            durationMs: 0,
+            persistent: true,
+            action: {
+              label: '取消优化',
+              onClick: () => {
+                this.optimization.cancelContentOptimization?.('正文优化已取消。');
+                this.notify('warning', '正文优化已取消。', '正文替换');
+              },
+            },
+          },
+        );
+        let selected: string | null = null;
+        try {
+          selected = await runOptimizationOnce();
+        } finally {
+          optProgressHandle?.dismiss();
+        }
         if (!selected) return null;
         return applyOptimizedContent(selected);
       };
@@ -2601,6 +2755,30 @@ export class HostEventRouter implements IHostEventRouter {
         this.activeFillFloorIndex = floorIndex;
         this.fillInFlight = true;
 
+        const fillProgressHandle = this.notify(
+          'info',
+          `正在自动填表（共 ${decision.eligibleSheetKeys.length} 个表格），请稍候...`,
+          '自动填表',
+          {
+            category: 'table_ok',
+            durationMs: 0,
+            persistent: true,
+            action: {
+              label: '终止',
+              onClick: () => {
+                this.wasStoppedByUser = true;
+                controller.abort();
+                this.notify(
+                  'warning',
+                  '填表任务已由用户终止，当前任务与后续批次将立即停止。',
+                  '自动填表',
+                  { category: 'table_ok' },
+                );
+              },
+            },
+          },
+        );
+
         try {
           const fillSpan = this.tracer.startSpan(
             'table.auto_fill',
@@ -2608,6 +2786,8 @@ export class HostEventRouter implements IHostEventRouter {
             span.runId,
           );
           let fillOk = false;
+          let fillAborted = false;
+          let firstFillError = '';
           const revertedLockItems: RevertedLockItem[] = [];
           try {
             const fillResult = await this.table.runFillBatch({
@@ -2617,17 +2797,34 @@ export class HostEventRouter implements IHostEventRouter {
               signal: controller.signal,
             });
             fillOk = fillResult.ok;
-            if (Array.isArray(fillResult.results)) {
-              for (const res of fillResult.results) {
+            const fillDetail = fillResult as unknown as {
+              readonly aborted?: boolean;
+              readonly results?: readonly {
+                readonly ok?: boolean;
+                readonly error?: string;
+                readonly revertedLockItems?: readonly RevertedLockItem[];
+              }[];
+            };
+            fillAborted = fillDetail.aborted === true;
+            if (Array.isArray(fillDetail.results)) {
+              for (const res of fillDetail.results) {
                 if (Array.isArray(res.revertedLockItems)) {
                   revertedLockItems.push(...res.revertedLockItems);
+                }
+                if (!firstFillError && res.ok === false && typeof res.error === 'string' && res.error.trim()) {
+                  firstFillError = res.error.trim();
                 }
               }
             }
             fillSpan.end({ ok: fillResult.ok, groupsProcessed: fillResult.groupsProcessed });
           } catch (error: unknown) {
             fillSpan.end({ ok: false, error: errorMessage(error) });
+            if (!controller.signal.aborted && isScopeCurrent()) {
+              this.notify('error', `自动填表失败：${errorMessage(error)}`, '自动填表', { category: 'error' });
+            }
             throw error;
+          } finally {
+            fillProgressHandle?.dismiss();
           }
 
           if (!isScopeCurrent()) {
@@ -2649,6 +2846,19 @@ export class HostEventRouter implements IHostEventRouter {
             for (const sheetKey of decision.eligibleSheetKeys) {
               this.sheetLastTrackedAiFloor.set(sheetKey, totalAiFloorCount);
             }
+            this.notify(
+              'success',
+              `数据库更新成功（已更新 ${decision.eligibleSheetKeys.length} 个表格）。`,
+              '自动填表',
+              { category: 'table_ok' },
+            );
+          } else if (!fillAborted && !controller.signal.aborted) {
+            this.notify(
+              'error',
+              firstFillError ? `自动填表失败：${firstFillError}` : '自动填表失败，请查看运行日志。',
+              '自动填表',
+              { category: 'error' },
+            );
           }
           extraMeta['fillOk'] = fillOk;
           this.onFillRunEnded?.();

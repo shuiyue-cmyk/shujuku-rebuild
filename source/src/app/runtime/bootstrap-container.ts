@@ -61,8 +61,10 @@ import {
   type ManualOptimizationReviewHandler,
   type UdbAppRuntime,
   type UdbAppServices,
+  type UdbNoticeHandle,
   type UdbNoticeHandler,
   type UdbNoticeLevel,
+  type UdbNoticeOptions,
   type UiLauncherHooks,
 } from '../contracts';
 import { CompletionCompatController, type BlockedWorldbookEntryText } from './completion-compat';
@@ -272,19 +274,44 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   const eventRouterRef: { current: HostEventRouter | null } = { current: null };
   let continuationBridgeRef: ContinuationHostGenerationBridge | null = null;
 
-  const defaultNoticeHandler: UdbNoticeHandler = (level: UdbNoticeLevel, message: string, title: string): void => {
+  const defaultNoticeHandler: UdbNoticeHandler = (
+    level: UdbNoticeLevel,
+    message: string,
+    title: string,
+    noticeOptions?: UdbNoticeOptions,
+  ): UdbNoticeHandle | void => {
     if (options.onNotice) {
-      options.onNotice(level, message, title);
-      return;
+      return noticeOptions !== undefined
+        ? options.onNotice(level, message, title, noticeOptions)
+        : options.onNotice(level, message, title);
     }
     // Default toast bridge: window.toastr (TT/ST) when present, else logger.
     try {
       const win = getWindow();
       const toastr = win && typeof win === 'object' ? (win as Record<string, unknown>)['toastr'] : undefined;
       if (toastr !== null && typeof toastr === 'object') {
-        const fn = (toastr as Record<string, unknown>)[level];
+        const toastrRec = toastr as Record<string, unknown>;
+        const fn = toastrRec[level];
         if (typeof fn === 'function') {
-          (fn as (msg: string, ttl: string) => unknown).call(toastr, message, title);
+          const toastEl = noticeOptions?.durationMs === 0
+            ? (fn as (msg: string, ttl: string, opts: Record<string, unknown>) => unknown).call(
+                toastr,
+                message,
+                title,
+                { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false },
+              )
+            : (fn as (msg: string, ttl: string) => unknown).call(toastr, message, title);
+          if (toastEl && typeof toastrRec['clear'] === 'function') {
+            return {
+              dismiss: () => {
+                try {
+                  (toastrRec['clear'] as (el: unknown) => unknown).call(toastr, toastEl);
+                } catch {
+                  // Ignore clear errors on detached toasts.
+                }
+              },
+            };
+          }
           return;
         }
       }
@@ -296,15 +323,21 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   // `null` means "no custom handler": notices fall back to the default
   // toastr/logger bridge above (never to a dead `undefined` handler).
   const noticeHolder: { current: UdbNoticeHandler | null } = { current: null };
-  const emitNotice: UdbNoticeHandler = (level: UdbNoticeLevel, message: string, title: string): void => {
+  const emitNotice: UdbNoticeHandler = (
+    level: UdbNoticeLevel,
+    message: string,
+    title: string,
+    noticeOptions?: UdbNoticeOptions,
+  ): UdbNoticeHandle | void => {
     if (noticeHolder.current) {
-      noticeHolder.current(level, message, title);
-      return;
+      return noticeOptions !== undefined
+        ? noticeHolder.current(level, message, title, noticeOptions)
+        : noticeHolder.current(level, message, title);
     }
-    defaultNoticeHandler(level, message, title);
+    return defaultNoticeHandler(level, message, title, noticeOptions);
   };
-  const bootstrapNoticeHandler: UdbNoticeHandler = (level, message, title) => {
-    emitNotice(level, message, title);
+  const bootstrapNoticeHandler: UdbNoticeHandler = (level, message, title, noticeOptions) => {
+    return emitNotice(level, message, title, noticeOptions);
   };
   const manualReviewHolder: { current: ManualOptimizationReviewHandler | undefined } = {
     current: options.onManualOptimizationReview,

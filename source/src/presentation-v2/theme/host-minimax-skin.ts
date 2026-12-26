@@ -13,7 +13,7 @@ export const HOST_MINIMAX_SKIN_STYLE_ID = 'acu-v2-host-minimax-skin';
 
 const S = `.${ACU_HOST_SURFACE_CLASS_ACU}`;
 const DIALOG = `:is(${S}.acu-hd-dialog, ${S} .acu-hd-dialog)`;
-const TOAST = `#toast-container > .acu-toast.toast${S}`;
+const TOAST = `:is(#toast-container > .acu-toast.toast${S}, #acu-host-toast-container > .acu-toast${S})`;
 
 export function buildHostMinimaxSkinCss(colorScheme: AcuV2ColorScheme): string {
   const scrim = colorScheme === 'dark' ? 'rgba(0, 0, 0, 0.60)' : 'rgba(8, 10, 16, 0.50)';

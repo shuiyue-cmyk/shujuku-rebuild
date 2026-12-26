@@ -44,8 +44,46 @@ import type { ChatMessageRecord } from '../core/contracts';
 
 // ─── Runtime Notice & Manual Optimization Review Contracts ──────────────────
 
-export type UdbNoticeLevel = 'info' | 'warning' | 'error';
-export type UdbNoticeHandler = (level: UdbNoticeLevel, message: string, title: string) => void;
+export type UdbNoticeLevel = 'info' | 'success' | 'warning' | 'error';
+
+export type UdbNoticeCategory =
+  | 'error'
+  | 'table_ok'
+  | 'plan_ok'
+  | 'planning'
+  | 'manual_table'
+  | 'merge_table'
+  | 'import';
+
+export interface UdbNoticeAction {
+  readonly label: string;
+  readonly onClick: () => void | Promise<void>;
+}
+
+export interface UdbNoticeOptions {
+  /** Categorizes core notices that remain visible even when "静默提示框" is enabled. */
+  readonly category?: UdbNoticeCategory;
+  /** Explicit mute override: `false` bypasses "静默提示框"; `true` respects it. */
+  readonly muteable?: boolean;
+  /** Persistent progress toast (`0` = stays until dismissed). */
+  readonly durationMs?: number;
+  /** Marks a live progress toast that bypasses dedupe and is dismissed explicitly. */
+  readonly persistent?: boolean;
+  /** Optional action button (e.g. "终止" / "取消优化"). */
+  readonly action?: UdbNoticeAction;
+}
+
+export interface UdbNoticeHandle {
+  update?(message: string, level?: UdbNoticeLevel): void;
+  dismiss(): void;
+}
+
+export type UdbNoticeHandler = (
+  level: UdbNoticeLevel,
+  message: string,
+  title: string,
+  options?: UdbNoticeOptions,
+) => UdbNoticeHandle | void;
 
 export interface ManualOptimizationReviewEventContract {
   readonly floorIndex: number;

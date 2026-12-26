@@ -10,6 +10,15 @@ import { ACU_HOST_SURFACE_CLASS, TT_MOBILE_SURFACE, applyTtMobileSurface } from 
 
 export type UiToastKind = 'info' | 'success' | 'warning' | 'error';
 
+export type UiToastCategory =
+  | 'error'
+  | 'table_ok'
+  | 'plan_ok'
+  | 'planning'
+  | 'manual_table'
+  | 'merge_table'
+  | 'import';
+
 export interface UiToastAction {
   readonly label: string;
   readonly onClick: () => void | Promise<void>;
@@ -18,8 +27,19 @@ export interface UiToastAction {
 export interface UiToastPayload {
   readonly kind: UiToastKind;
   readonly text: string;
+  readonly title?: string;
+  readonly category?: UiToastCategory;
+  /** Explicit mute override: `false` bypasses "静默提示框"; `true` respects it. */
+  readonly muteable?: boolean;
+  /** Marks a live progress toast that bypasses dedupe and stays until dismissed. */
+  readonly persistent?: boolean;
   readonly action?: UiToastAction;
   readonly durationMs?: number;
+}
+
+export interface UiToastHandle {
+  update(text: string, kind?: UiToastKind): void;
+  dismiss(): void;
 }
 
 export interface UiSurfaceHandler {
@@ -27,11 +47,53 @@ export interface UiSurfaceHandler {
   readonly openVisualizer?: () => boolean | void | Promise<boolean | void>;
   readonly refreshVisualizer?: () => void | Promise<void>;
   readonly isVisualizerActive?: () => boolean;
-  readonly showToast?: (payload: UiToastPayload) => void;
+  readonly showToast?: (payload: UiToastPayload) => UiToastHandle | void;
 }
 
 export const BUILD_BADGE_ELEMENT_ID = 'acu-build-stamp-badge';
 export const HOST_TOAST_CONTAINER_ID = 'acu-host-toast-container';
+export const HOST_TOAST_STYLE_ID = 'acu-host-toast-style';
+
+const CORE_TOAST_CATEGORIES: ReadonlySet<UiToastCategory> = new Set([
+  'error',
+  'table_ok',
+  'plan_ok',
+  'planning',
+  'manual_table',
+  'merge_table',
+  'import',
+]);
+
+/**
+ * Decides whether a toast should be displayed given the "静默提示框" toggle.
+ * Matches legacy `d681465c` `_acuShouldShowToast_ACU`:
+ * - When `toastMuteEnabled` is `false`: ALL toasts show.
+ * - When `toastMuteEnabled` is `true`: errors, actions, `muteable: false`,
+ *   core execution categories (fill/plan/recall/merge/import), and matching
+ *   core keywords still show; ordinary chatter is muted.
+ */
+export function shouldShowToastByMutePolicy(
+  payload: UiToastPayload,
+  toastMuteEnabled: boolean,
+): boolean {
+  if (!toastMuteEnabled) return true;
+  if (payload.muteable === false) return true;
+  if (payload.action) return true;
+  if (payload.kind === 'error') return true;
+  if (payload.category && CORE_TOAST_CATEGORIES.has(payload.category)) return true;
+
+  const combined = `${payload.title ?? ''}\n${payload.text ?? ''}`
+    .replace(/<[^>]*>/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  const has = (kw: string): boolean => combined.includes(kw.toLowerCase());
+  if (has('正在规划')) return true;
+  if (payload.kind === 'success' && (has('填表') || has('规划'))) return true;
+  if (payload.kind === 'success' && has('更新') && has('成功')) return true;
+  const allowKeywords = ['手动填表', '手动更新', '合并', '外部导入', '导入', '注入'];
+  if (allowKeywords.some(k => has(k))) return true;
+  return false;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -114,30 +176,125 @@ function stashTauriVersion(target: Record<string, unknown>, version: string): vo
   }
 }
 
-const HOST_TOAST_DEDUP_WINDOW_MS = 4_000;
+const HOST_TOAST_DEDUP_WINDOW_MS = 1_200;
 const hostToastDedupByDocument = new WeakMap<Document, Map<string, number>>();
 
 const HOST_TOAST_KIND_ACCENT: Readonly<Record<UiToastKind, string>> = {
-  info: '#539bf5',
-  success: '#3fb68b',
-  warning: '#d29922',
-  error: '#e5534b',
+  info: '#2F5FD0',
+  success: '#2E8B57',
+  warning: '#C68A1E',
+  error: '#D14343',
 };
 
+const HOST_TOAST_DEFAULT_DURATION_MS: Readonly<Record<UiToastKind, number>> = {
+  info: 2600,
+  success: 2600,
+  warning: 4000,
+  error: 5000,
+};
+
+function ensureHostToastStyles(targetDoc: Document): void {
+  try {
+    if (targetDoc.getElementById(HOST_TOAST_STYLE_ID)) return;
+    const parent = targetDoc.head ?? targetDoc.body ?? targetDoc.documentElement;
+    if (!parent) return;
+    const style = targetDoc.createElement('style');
+    style.id = HOST_TOAST_STYLE_ID;
+    style.textContent = `
+#${HOST_TOAST_CONTAINER_ID} {
+  position: fixed;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  z-index: 2147483640;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+  max-width: min(420px, calc(100vw - 24px));
+}
+@media (max-width: 520px) {
+  #${HOST_TOAST_CONTAINER_ID} {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    width: min(420px, calc(100vw - 24px));
+  }
+}
+#${HOST_TOAST_CONTAINER_ID} > .acu-toast {
+  --acu-toast-tone: var(--acu-accent, #2F5FD0);
+  pointer-events: auto;
+  border-radius: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--acu-border, rgba(28, 27, 24, 0.14));
+  border-left: 3px solid var(--acu-toast-tone);
+  background: var(--acu-bg-1, rgba(30, 30, 36, 0.94));
+  color: var(--acu-text-1, #f4f4f6);
+  box-shadow: var(--acu-shadow, 0 12px 32px rgba(0, 0, 0, 0.22));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  font-family: var(--acu-font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+  font-size: 13.5px;
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+#${HOST_TOAST_CONTAINER_ID} > .acu-toast--success { --acu-toast-tone: var(--acu-ok, #2E8B57); }
+#${HOST_TOAST_CONTAINER_ID} > .acu-toast--warning { --acu-toast-tone: var(--acu-warn, #C68A1E); }
+#${HOST_TOAST_CONTAINER_ID} > .acu-toast--error { --acu-toast-tone: var(--acu-danger, #D14343); }
+#${HOST_TOAST_CONTAINER_ID} .acu-toast__body { flex: 1 1 auto; min-width: 0; }
+#${HOST_TOAST_CONTAINER_ID} .toast-title { font-weight: 600; font-size: 12.5px; opacity: 0.88; margin-bottom: 2px; }
+#${HOST_TOAST_CONTAINER_ID} .toast-message { overflow-wrap: anywhere; }
+#${HOST_TOAST_CONTAINER_ID} .acu-toast-action {
+  flex: 0 0 auto;
+  cursor: pointer;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  border-radius: 8px;
+  padding: 3px 9px;
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+#${HOST_TOAST_CONTAINER_ID} .toast-close-button {
+  flex: 0 0 auto;
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 4px;
+}
+#${HOST_TOAST_CONTAINER_ID} .toast-close-button:hover { opacity: 1; }
+`;
+    parent.appendChild(style);
+  } catch {
+    // Style injection failure must never prevent toast rendering.
+  }
+}
+
 /**
- * Renders a lightweight DOM fallback toast styled with `ACU_HOST_SURFACE_CLASS`.
- * Uses the shared theme tokens (`--acu-bg-1`/`--acu-text-1`/`--acu-accent`),
- * a kind accent bar, safe-area-aware positioning, and short-window dedupe
- * (identical kind+text within 4s collapses to the first toast).
- * Returns `false` if no DOM document is available or rendering fails.
+ * Renders a themed host-page toast styled with `ACU_HOST_SURFACE_CLASS` and
+ * returns a live handle supporting `update(text, kind?)` and `dismiss()`.
+ * Returns `null` if no DOM document is available or rendering fails.
  */
-export function showHostToast(payload: UiToastPayload, doc?: Document | null): boolean {
+export function showHostToastWithHandle(
+  payload: UiToastPayload,
+  doc?: Document | null,
+): UiToastHandle | null {
   const targetDoc = resolveDocument(doc);
-  if (!targetDoc) return false;
+  if (!targetDoc) return null;
+  const normalizedText = String(payload.text ?? '').trim();
+  if (!normalizedText) return null;
 
   try {
     const parent = targetDoc.body ?? targetDoc.documentElement;
-    if (!parent) return false;
+    if (!parent) return null;
+
+    ensureHostToastStyles(targetDoc);
 
     let container = targetDoc.getElementById(HOST_TOAST_CONTAINER_ID);
     if (!container) {
@@ -159,79 +316,147 @@ export function showHostToast(payload: UiToastPayload, doc?: Document | null): b
       parent.appendChild(container);
     }
 
-    // Short-window dedupe: identical kind+text inside the window is shown once.
-    const dedupKey = `${payload.kind}\n${payload.text}`;
-    const now = Date.now();
+    // Short-window dedupe for non-persistent toasts (persistent progress
+    // toasts always render fresh and clear their slot on dismiss).
+    const dedupKey = `${payload.kind}\n${payload.title ?? ''}\n${normalizedText}`;
     let dedupSeen = hostToastDedupByDocument.get(targetDoc);
     if (!dedupSeen) {
       dedupSeen = new Map<string, number>();
       hostToastDedupByDocument.set(targetDoc, dedupSeen);
     }
-    const lastShownAt = dedupSeen.get(dedupKey);
-    if (lastShownAt !== undefined && now - lastShownAt < HOST_TOAST_DEDUP_WINDOW_MS) {
-      return true;
+    if (!payload.persistent) {
+      const now = Date.now();
+      for (const [oldKey, ts] of dedupSeen) {
+        if (now - ts >= HOST_TOAST_DEDUP_WINDOW_MS || dedupSeen.size > 128) {
+          dedupSeen.delete(oldKey);
+        }
+      }
+      const lastShownAt = dedupSeen.get(dedupKey);
+      if (lastShownAt !== undefined && now - lastShownAt < HOST_TOAST_DEDUP_WINDOW_MS) {
+        return {
+          update: () => {},
+          dismiss: () => {},
+        };
+      }
+      dedupSeen.set(dedupKey, now);
     }
-    dedupSeen.set(dedupKey, now);
 
-    const accent = HOST_TOAST_KIND_ACCENT[payload.kind];
+    let currentKind: UiToastKind = payload.kind;
     const toast = targetDoc.createElement('div');
-    toast.className = `acu-toast acu-toast--${payload.kind} ${ACU_HOST_SURFACE_CLASS}`;
-    toast.setAttribute('role', payload.kind === 'error' ? 'alert' : 'status');
-    toast.dataset['kind'] = payload.kind;
-    toast.style.cssText = [
-      'pointer-events:auto',
-      'padding:8px 12px',
-      'border-radius:6px',
-      'font-size:13px',
-      'line-height:1.4',
-      'max-width:360px',
-      'box-shadow:0 4px 12px rgba(0,0,0,0.2)',
-      'background:var(--acu-bg-1, rgba(30,30,36,0.94))',
-      'color:var(--acu-text-1, #f4f4f6)',
-      'border:1px solid var(--acu-accent, rgba(255,255,255,0.18))',
-      `border-left:3px solid ${accent}`,
-      'display:flex',
-      'align-items:center',
-      'gap:8px',
-    ].join(';');
+    const applyKindVisual = (kind: UiToastKind): void => {
+      currentKind = kind;
+      const accent = HOST_TOAST_KIND_ACCENT[kind];
+      toast.className = `acu-toast acu-toast--${kind} ${ACU_HOST_SURFACE_CLASS}`;
+      toast.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+      toast.dataset['kind'] = kind;
+      toast.style.cssText = [
+        'pointer-events:auto',
+        'padding:10px 14px',
+        'border-radius:14px',
+        'font-size:13.5px',
+        'line-height:1.5',
+        'max-width:420px',
+        'box-shadow:var(--acu-shadow, 0 12px 32px rgba(0,0,0,0.22))',
+        'background:var(--acu-bg-1, rgba(30,30,36,0.94))',
+        'color:var(--acu-text-1, #f4f4f6)',
+        'border:1px solid var(--acu-border, rgba(255,255,255,0.18))',
+        `border-left:3px solid ${accent}`,
+        'display:flex',
+        'align-items:center',
+        'gap:10px',
+      ].join(';');
+    };
+    applyKindVisual(currentKind);
 
-    const textEl = targetDoc.createElement('span');
-    textEl.textContent = payload.text;
-    toast.appendChild(textEl);
+    const bodyEl = targetDoc.createElement('div');
+    bodyEl.className = 'acu-toast__body';
+    if (payload.title && payload.title.trim().length > 0) {
+      const titleEl = targetDoc.createElement('div');
+      titleEl.className = 'toast-title';
+      titleEl.textContent = payload.title.trim();
+      bodyEl.appendChild(titleEl);
+    }
+    const textEl = targetDoc.createElement('div');
+    textEl.className = 'toast-message';
+    textEl.textContent = normalizedText;
+    bodyEl.appendChild(textEl);
+    toast.appendChild(bodyEl);
+
+    let timerHandle: ReturnType<typeof globalThis.setTimeout> | null = null;
+    let dismissed = false;
+    const dismiss = (): void => {
+      if (dismissed) return;
+      dismissed = true;
+      if (timerHandle !== null) {
+        globalThis.clearTimeout(timerHandle);
+        timerHandle = null;
+      }
+      dedupSeen?.delete(dedupKey);
+      try {
+        toast.remove();
+      } catch {
+        // Ignore detached removal errors.
+      }
+    };
 
     if (payload.action) {
       const btn = targetDoc.createElement('button');
       btn.type = 'button';
+      btn.className = 'acu-toast-action';
       btn.textContent = payload.action.label;
-      btn.style.cssText = 'cursor:pointer;border:1px solid currentColor;background:transparent;color:inherit;border-radius:4px;padding:2px 6px;font-size:12px;';
+      btn.style.cssText = 'cursor:pointer;border:1px solid currentColor;background:transparent;color:inherit;border-radius:6px;padding:3px 8px;font-size:12px;';
       const actionHandler = payload.action.onClick;
       btn.addEventListener('click', () => {
         try {
           void actionHandler();
         } finally {
-          toast.remove();
+          dismiss();
         }
       });
       toast.appendChild(btn);
     }
 
-    container.appendChild(toast);
-
-    const durationMs = payload.durationMs ?? 3500;
-    if (durationMs > 0 && typeof globalThis.setTimeout === 'function') {
-      globalThis.setTimeout(() => {
-        try {
-          toast.remove();
-        } catch {
-          // Ignore detached removal errors.
-        }
-      }, durationMs);
+    if (!payload.persistent) {
+      const closeBtn = targetDoc.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'toast-close-button';
+      closeBtn.setAttribute('aria-label', '关闭通知');
+      closeBtn.textContent = '×';
+      closeBtn.addEventListener('click', () => dismiss());
+      toast.appendChild(closeBtn);
     }
 
-    return true;
+    container.appendChild(toast);
+
+    const durationMs = payload.persistent
+      ? 0
+      : (payload.durationMs ?? HOST_TOAST_DEFAULT_DURATION_MS[payload.kind]);
+    if (durationMs > 0 && typeof globalThis.setTimeout === 'function') {
+      timerHandle = globalThis.setTimeout(() => dismiss(), durationMs);
+    }
+
+    return {
+      update: (nextText: string, nextKind?: UiToastKind) => {
+        if (dismissed) return;
+        const trimmed = String(nextText ?? '').trim();
+        if (trimmed) textEl.textContent = trimmed;
+        if (nextKind && nextKind !== currentKind) {
+          applyKindVisual(nextKind);
+        }
+      },
+      dismiss,
+    };
   } catch {
-    return false;
+    return null;
   }
+}
+
+/**
+ * Renders a lightweight DOM fallback toast styled with `ACU_HOST_SURFACE_CLASS`.
+ * Returns `false` if no DOM document is available or rendering fails.
+ */
+export function showHostToast(payload: UiToastPayload, doc?: Document | null): boolean {
+  return showHostToastWithHandle(payload, doc) !== null;
 }
 
 /**
@@ -315,17 +540,21 @@ export class UiSurfaceRegistry {
     return this.handler;
   }
 
-  showToast(payload: UiToastPayload, doc?: Document | null): boolean {
+  showToastWithHandle(payload: UiToastPayload, doc?: Document | null): UiToastHandle | null {
     const toastFn = this.handler?.showToast;
     if (toastFn) {
       try {
-        toastFn(payload);
-        return true;
+        const res = toastFn(payload);
+        return res ? res : { update: () => {}, dismiss: () => {} };
       } catch {
         // Fall through to DOM host toast on handler error.
       }
     }
-    return this.showHostToast(payload, doc);
+    return showHostToastWithHandle(payload, doc);
+  }
+
+  showToast(payload: UiToastPayload, doc?: Document | null): boolean {
+    return this.showToastWithHandle(payload, doc) !== null;
   }
 
   showHostToast(payload: UiToastPayload, doc?: Document | null): boolean {

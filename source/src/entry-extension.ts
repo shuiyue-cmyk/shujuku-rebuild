@@ -271,9 +271,14 @@ async function extensionMain(): Promise<void> {
     //    half-initialized runtime.
     await runtime.start();
 
-    // 6. Register v2 UI shell & hooks, then run the non-blocking TauriTavern
-    //    version gate check AFTER theme/v2 shell mount.
+    // 6. Register v2 UI shell & hooks, emit startup loaded toast (respects
+    //    "静默提示框" like legacy d681465c), then run the non-blocking
+    //    TauriTavern version gate check AFTER theme/v2 shell mount.
     bootstrapAcuV2();
+    surfaceRegistry.showToast(
+      { kind: 'success', text: '数据库已加载！', title: '数据库', muteable: true },
+      hostDoc,
+    );
     void notifyTauriVersionIfOutdated(hostWin, { surfaceRegistry, logger: uiLogger, doc: hostDoc });
   } catch (error: unknown) {
     const detail = formatThrownError(error);
