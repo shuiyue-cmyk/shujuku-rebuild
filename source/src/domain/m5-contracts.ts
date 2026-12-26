@@ -238,6 +238,63 @@ export const RESUMABLE_CONTINUATION_STOP_REASONS: ReadonlySet<ContinuationStopRe
   'generation_retry_exhausted',
 ]);
 
+/** V39 stage rhythm (upstream `d681465c` `stage_tempo` values). */
+export type ContinuationStageTempo = 'buildup' | 'mixed' | 'surge' | 'aftermath';
+/** V39 stage structural role (upstream `stage_role` values). */
+export type ContinuationStageRole = 'setup' | 'development' | 'escalation' | 'turn' | 'payoff' | 'aftermath';
+/** V39 per-turn pacing values. */
+export type ContinuationTurnPacing = 'setup' | 'pressure' | 'turn' | 'cooldown';
+/** V39 per-turn narrative-function values. */
+export type ContinuationTurnFunction =
+  | 'daily_bond' | 'daily_world' | 'recovery' | 'preparation' | 'training'
+  | 'economy' | 'side_thread' | 'conflict' | 'reveal' | 'payoff' | 'transition';
+/** V39 per-turn mainline-delta values. */
+export type ContinuationTurnMainlineDelta = 'hold' | 'micro' | 'step' | 'milestone';
+/** V39 per-turn story-time advance values. */
+export type ContinuationTurnTimeAdvance = 'continuous' | 'same_day' | 'overnight' | 'days' | 'weeks' | 'months' | 'years';
+
+/**
+ * One planned turn with its V39 4D attributes. Alias fields (`mainline`,
+ * `time`, `anchor`) mirror the XML/JSON attribute names and are kept in sync
+ * with their canonical counterparts whenever the source carried them.
+ */
+export interface StageOutlineTurn {
+  readonly goal: string;
+  readonly pacing?: ContinuationTurnPacing;
+  readonly function?: ContinuationTurnFunction;
+  readonly mainlineDelta?: ContinuationTurnMainlineDelta;
+  /** Alias of `mainlineDelta` (attribute name `mainline`). */
+  readonly mainline?: ContinuationTurnMainlineDelta;
+  readonly timeAdvance?: ContinuationTurnTimeAdvance;
+  /** Alias of `timeAdvance` (attribute name `time`). */
+  readonly time?: ContinuationTurnTimeAdvance;
+  readonly timeAnchor?: string;
+  /** Alias of `timeAnchor` (attribute name `anchor`). */
+  readonly anchor?: string;
+  /** 0-based node index when the turn came from a `<node>` / JSON node. */
+  readonly nodeIndex?: number;
+  /** Unrecognized enum spellings preserved for diagnostics (never a valid enum value). */
+  readonly rawInvalid?: Readonly<Partial<Record<'pacing' | 'function' | 'mainlineDelta' | 'timeAdvance', string>>>;
+}
+
+export interface StageOutlineNode {
+  readonly title: string;
+  readonly goal: string;
+  readonly turns: readonly StageOutlineTurn[];
+}
+
+/** Stage-level enum spellings that failed normalization (`stage_tempo` / `stage_role`). */
+export interface StageOutlineRawInvalid {
+  readonly tempo?: string;
+  readonly role?: string;
+}
+
+/**
+ * Stage outline. The V39 rich fields (`tempo`, `role`, `timeSpanGoal`,
+ * `turns`, `nodes`) are optional for backward compatibility with legacy
+ * `beats`-only outlines, but when present they MUST survive clone, sanitize
+ * and persistence round-trips (master `d681465c` outline-schema semantics).
+ */
 export interface StageOutline {
   readonly stageIndex: number;
   readonly title: string;
@@ -245,6 +302,29 @@ export interface StageOutline {
   readonly beats: readonly string[];
   readonly targetTurns: number;
   readonly status: ContinuationStageStatus;
+  readonly tempo?: ContinuationStageTempo;
+  /** Alias of `tempo` (XML tag name `stage_tempo`). */
+  readonly stageTempo?: ContinuationStageTempo;
+  readonly role?: ContinuationStageRole;
+  /** Alias of `role` (XML tag name `stage_role`). */
+  readonly stageRole?: ContinuationStageRole;
+  readonly timeSpanGoal?: string;
+  /** Flat per-turn beats aligned with `beats` (same order, plus 4D attributes). */
+  readonly turns?: readonly StageOutlineTurn[];
+  readonly nodes?: readonly StageOutlineNode[];
+  readonly rawInvalid?: StageOutlineRawInvalid;
+}
+
+/** Floor-anchor diagnostics for continuation materials (real chat floor indices). */
+export interface ContinuationMaterialsDiagnostics {
+  readonly chatId: string | null;
+  /** Real AI floor index materials are settled through (-1 = nothing settled). */
+  readonly settledThroughIndex: number;
+  /** Floor carrying the material anchor frame (mirrors the settled waterline). */
+  readonly anchorFloorIndex: number;
+  /** Last AI floor index currently present in the chat (-1 = none). */
+  readonly lastAiFloorIndex: number;
+  readonly floorCount: number;
 }
 
 export interface ContinuationMaterial {

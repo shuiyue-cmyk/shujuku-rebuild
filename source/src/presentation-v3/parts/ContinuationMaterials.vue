@@ -501,7 +501,13 @@ const fieldRecordGroups = computed(() => {
     .filter((group): group is NonNullable<typeof group> => group !== null);
 });
 const fieldRecordTotal = computed(() => fieldRecordGroups.value.reduce((total, group) => total + group.records.length, 0));
-const invalidCandidates = computed(() => materials.diagnostics.value.candidates.filter(item => !item.valid));
+// Candidates are {index, valid, problems} diagnostics objects (master shape);
+// the runtime guard also tolerates legacy bare-index candidates instead of
+// treating every floor as invalid.
+const invalidCandidates = computed(() => materials.diagnostics.value.candidates.filter(
+  (item): item is { index: number; valid: boolean; problems: string[] } =>
+    typeof item === 'object' && item !== null && !item.valid,
+));
 
 const pendingFixCards = computed(() => buildContinuationPendingFixCards_ACU(materials.snapshot.value?.pendingFixes ?? []));
 const materialStatusCards = computed(() => buildMaterialCompletionCards_ACU({

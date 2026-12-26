@@ -25,6 +25,7 @@ import {
   renderAgentCorrectionGuide,
   type AgentCalibrateProgressAction,
   type AgentConstraintsDelta,
+  type AgentOpeningWorkflowStep,
   type AgentPromptKeyV39,
   type AgentRunBudget,
   type AgentStageWriteRequest,
@@ -33,6 +34,7 @@ import {
 } from './agent-protocol';
 import {
   executeAgentToolCalls,
+  isSubagentWritableAgent,
   modelCallerFromGateway,
   runContinuationSubagent,
   type AgentModelCaller,
@@ -158,6 +160,7 @@ export type AgentMainLoopEventType =
   | 'stage_completed'
   | 'checkpoint_due'
   | 'open_round_yield'
+  | 'workflow_step'
   | 'host_reply'
   | 'history_compacted'
   | 'prompt_drift'
@@ -226,8 +229,15 @@ export interface AgentOpenRoundTurnInstruction {
   readonly focus: string;
   readonly summary: string;
   readonly dispatchWebResearcher: boolean;
-  /** Ready-to-send host generation instruction (the focus, verbatim). */
+  /**
+   * Ready-to-send host generation instruction. When a fixed opening workflow
+   * port is wired this is the composed instruction; otherwise the focus, verbatim.
+   */
   readonly instruction: string;
+  /** Fixed-workflow step outcomes when the opening workflow ran (P0-05). */
+  readonly workflowSteps?: readonly AgentOpeningWorkflowStep[];
+  /** Constraints registered by the workflow/finalize path, when any. */
+  readonly constraints?: AgentConstraintsDelta | null;
 }
 
 export interface ContinuationAgentMainLoopResumeState {
@@ -237,6 +247,10 @@ export interface ContinuationAgentMainLoopResumeState {
   readonly delegationsUsed: number;
   readonly toolBatchesUsed: number;
   readonly handoffSummary?: string;
+  /** Per-agent delegation counts preserved across resume (CT-22). */
+  readonly perAgent?: Readonly<Record<string, number>>;
+  /** Already-granted tool dedup keys preserved across resume (CT-22). */
+  readonly granted?: readonly string[];
 }
 
 // ─── Loop input / result ────────────────────────────────────────────────────
@@ -278,6 +292,15 @@ export interface ContinuationAgentMainLoopInput {
   readonly latestUserMessageId?: number | null;
   readonly moduleRevisions?: Readonly<Record<string, number>>;
   readonly onEvent?: (event: AgentMainLoopEvent) => void;
+  /** Extra context section (budget/catalogs/outlines/floor directory; CT-23) appended to the opening user turn. */
+  readonly contextText?: string;
+  /**
+   * When true, material-writer subagent roles (maintainer/arc-architect/
+   * web-researcher) may commit `sql`/`delta` write sets through `stageWrite`
+   * instead of being read-only (P0-05). Default false keeps the restricted
+   * read-only subagent contract.
+   */
+  readonly allowSubagentWrites?: boolean;
 }
 
 interface AgentMainLoopResultBase {
@@ -327,6 +350,31 @@ const SUBAGENT_PROMPT_KEY_BY_NAME: Readonly<Record<string, AgentPromptKeyV39>> =
   'web-researcher': 'webResearcher',
   'instruction-composer': 'instructionComposer',
 };
+
+/** One row of the subagent catalog injected into the main-loop prompt (CT-23). */
+export interface AgentSubagentCatalogEntry {
+  readonly agentName: string;
+  readonly promptKey: AgentPromptKeyV39 | null;
+  readonly writable: boolean;
+}
+
+/** Fixed subagent catalog the main agent may delegate to (master role parity). */
+export const AGENT_SUBAGENT_CATALOG: readonly AgentSubagentCatalogEntry[] = [
+  { agentName: 'hook-cognition-maintainer', promptKey: 'maintainer', writable: true },
+  { agentName: 'arc-architect', promptKey: 'arcArchitect', writable: true },
+  { agentName: 'mainline-planner', promptKey: 'mainlinePlanner', writable: false },
+  { agentName: 'beat-planner', promptKey: 'beatPlanner', writable: false },
+  { agentName: 'web-researcher', promptKey: 'webResearcher', writable: true },
+  { agentName: 'instruction-composer', promptKey: 'instructionComposer', writable: false },
+  { agentName: 'final-reviewer', promptKey: 'finalReviewer', writable: false },
+];
+
+/** Renders the subagent catalog for prompt injection (CT-23). */
+export function renderAgentSubagentCatalog(): string {
+  const lines = AGENT_SUBAGENT_CATALOG.map((entry: AgentSubagentCatalogEntry): string =>
+    `- ${entry.agentName}（promptKey=${entry.promptKey ?? 'main'}${entry.writable ? '，可写资料（write_sql/delta）' : '，只读'}）`);
+  return ['可派工子代理目录（spawn_subagent 的 agentName 只能取下列名称）：', ...lines].join('\n');
+}
 
 function defaultSubagentSystemPrompt(agentName: string): string | undefined {
   const key = SUBAGENT_PROMPT_KEY_BY_NAME[agentName];
@@ -416,22 +464,28 @@ export async function runContinuationAgentMainLoop(
     }
   } else {
     messages.push({ role: 'system', content: input.systemPrompt?.trim() || AGENT_DEFAULT_PROMPTS_V39.main });
-    if (input.userPrompt) {
-      messages.push({ role: 'user', content: input.userPrompt });
+    const openingUser = [input.userPrompt, input.contextText].filter((part: string | undefined): part is string => !!part && part.trim().length > 0).join('\n\n');
+    if (openingUser) {
+      messages.push({ role: 'user', content: openingUser });
     }
+  }
+  if (resumed && resumed.length > 0 && input.contextText?.trim()) {
+    messages.push({ role: 'user', content: input.contextText });
   }
   if (input.hostReply) {
     messages.push({ role: 'user', content: `【宿主生成回复】\n${input.hostReply}` });
     emit('host_reply', 0, input.hostReply.slice(0, 300));
   }
 
-  let iteration = 0;
+  // Budget counters survive resume (CT-22): a resumed loop continues the same
+  // lineage instead of resetting delegations/tool batches/granted reads.
+  let iteration = Math.max(0, Math.floor(input.resumeFrom?.iterationsUsed ?? 0));
   let totalCalls = 0;
-  let toolBatchesUsed = 0;
-  let delegationsUsed = 0;
+  let toolBatchesUsed = Math.max(0, Math.floor(input.resumeFrom?.toolBatchesUsed ?? 0));
+  let delegationsUsed = Math.max(0, Math.floor(input.resumeFrom?.delegationsUsed ?? 0));
   let protocolRejections = 0;
-  const perAgent = new Map<string, number>();
-  const granted = new Set<string>();
+  const perAgent = new Map<string, number>(Object.entries(input.resumeFrom?.perAgent ?? {}));
+  const granted = new Set<string>(input.resumeFrom?.granted ?? []);
 
   const snapshotResume = (handoffSummary?: string): ContinuationAgentMainLoopResumeState => ({
     messages: messages.map((m: AiChatMessage): AiChatMessage => ({ ...m })),
@@ -439,6 +493,8 @@ export async function runContinuationAgentMainLoop(
     iterationsUsed: iteration,
     delegationsUsed,
     toolBatchesUsed,
+    perAgent: Object.fromEntries(perAgent),
+    granted: [...granted],
     ...(handoffSummary !== undefined ? { handoffSummary } : {}),
   });
 
@@ -524,7 +580,7 @@ export async function runContinuationAgentMainLoop(
   if (ports.checkPromptDrift && !internalSignal.aborted) {
     try {
       const systemContent = messages.find((m: AiChatMessage): boolean => m.role === 'system')?.content ?? '';
-      const drift = await ports.checkPromptDrift({ systemPrompt: systemContent, iteration: 0, signal: internalSignal });
+      const drift = await ports.checkPromptDrift({ systemPrompt: systemContent, iteration: 0, scope: 'main', signal: internalSignal });
       emit('prompt_drift', 0, drift.drifted ? (drift.detail ?? '检测到提示词漂移') : '无漂移');
       if (drift.drifted) {
         messages.push({ role: 'user', content: `【提示词漂移提示】${drift.detail ?? '系统提示与预期不一致'}。请以系统提示的协议为准。` });
@@ -671,8 +727,18 @@ export async function runContinuationAgentMainLoop(
             signal: internalSignal,
             timeoutMs: input.subagentTimeoutMs,
             maxToolRounds: budget.maxExtraReads,
+            // Material-writer roles may commit sql/delta write sets when the
+            // host opted in (P0-05); every other delegation stays read-only.
+            ...(input.allowSubagentWrites === true && isSubagentWritableAgent(name) ? { allowWrites: true } : {}),
+            onEvent: (subEvent): void => {
+              emit('subagent_result', iteration, `${name}: ${subEvent.type}${subEvent.detail ? ` — ${subEvent.detail}` : ''}`);
+            },
           });
-          const detail = [result.detail, result.findings.length ? `发现：${result.findings.join('；')}` : '']
+          const detail = [
+            result.detail,
+            result.findings.length ? `发现：${result.findings.join('；')}` : '',
+            result.writeStatements?.length ? `已落库写入 ${result.writeStatements.length} 条：${(result.writeReceipts ?? []).join('；')}` : '',
+          ]
             .filter(Boolean)
             .join('\n');
           outcomes.push({
@@ -762,13 +828,45 @@ export async function runContinuationAgentMainLoop(
       }
 
       if (action.kind === 'open_round') {
-        const turnInstruction: AgentOpenRoundTurnInstruction = {
+        let turnInstruction: AgentOpenRoundTurnInstruction = {
           focus: action.focus,
           summary: action.summary,
           dispatchWebResearcher: action.dispatchWebResearcher,
           instruction: action.focus,
         };
-        emit('open_round_yield', iteration, action.focus);
+        // Fixed opening workflow (P0-05 master parity): when the host wires
+        // `runOpeningWorkflow`, open_round runs context maintenance → storyArc
+        // → planning → instruction composition → final review (→ web research
+        // when dispatched) and the composed instruction replaces bare focus.
+        // Any workflow failure falls back to the focus verbatim.
+        if (ports.runOpeningWorkflow && !internalSignal.aborted) {
+          try {
+            const workflow = await ports.runOpeningWorkflow({
+              focus: action.focus,
+              summary: action.summary,
+              dispatchWebResearcher: action.dispatchWebResearcher,
+              iteration,
+              signal: internalSignal,
+            });
+            for (const step of workflow.steps ?? []) {
+              emit('workflow_step', iteration, `${step.agentName}: ${step.status} — ${step.summary}`);
+            }
+            const composed = workflow.instruction?.trim() ?? '';
+            if (composed && !internalSignal.aborted) {
+              turnInstruction = {
+                focus: action.focus,
+                summary: workflow.summary?.trim() || action.summary,
+                dispatchWebResearcher: action.dispatchWebResearcher,
+                instruction: composed,
+                ...(workflow.steps ? { workflowSteps: workflow.steps } : {}),
+                ...(workflow.constraints !== undefined ? { constraints: workflow.constraints } : {}),
+              };
+            }
+          } catch {
+            // Workflow failure is non-fatal: yield the focus as before.
+          }
+        }
+        emit('open_round_yield', iteration, turnInstruction.instruction);
         await maybeCheckpoint('open_round');
         const handoff = await summarizeHandoffSafe('open_round_yield');
         if (input.hostGenerate) {

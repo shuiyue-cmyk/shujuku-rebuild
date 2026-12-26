@@ -12,7 +12,17 @@ import {
   type ContinuationTaskStatus,
   type StageOutline,
 } from '../../domain/m5-contracts';
-import { validateStageOutline } from '../../domain/continuation/outline-planner';
+import {
+  V39_AGENT_PROMPT_SEGMENTS,
+  buildV39DefaultContinuationOutlinePrompt,
+  validatePromptSegments as validateDomainPromptSegments,
+  type ContinuationPromptSegmentV39,
+} from '../../domain/continuation/default-prompts-v39';
+import {
+  validateStageOutline,
+  type StageRole,
+  type StageTempo,
+} from '../../domain/continuation/outline-planner';
 import {
   getCurrentChatId,
   getUiBridge,
@@ -46,7 +56,10 @@ export interface ContinuationPromptSegmentView {
   content: string;
   enabled?: boolean;
   deletable?: boolean;
+  pinned?: boolean;
 }
+
+export type ContinuationStageRoleView = StageRole;
 
 export interface ContinuationPromptBundle_ACU {
   outlinePrompt: ContinuationPromptSegmentView[];
@@ -123,7 +136,8 @@ export interface ContinuationRevisionView {
     schemaVersion: 1;
     title: string;
     goal: string;
-    role?: undefined;
+    role?: ContinuationStageRoleView;
+    stageRole?: ContinuationStageRoleView;
     timeSpanGoal?: string;
     tempo: ContinuationStageTempoView;
     totalTurns: number;
@@ -237,7 +251,12 @@ interface ExtendedContinuationService {
     sessionId: string,
     text: string,
     options?: { turnExecutor?: ContinuationTurnExecutorFn; signal?: AbortSignal; mode?: 'plan' | 'continue' | 'auto' },
-  ) => Promise<{ action: 'planned' | 'continued'; session: ContinuationSessionState }>;
+  ) => Promise<{
+    action: 'planned' | 'continued';
+    session: ContinuationSessionState;
+    disposition?: 'continue_now' | 'queued_after_host' | 'accepted_without_resume';
+    detail?: string;
+  }>;
   replanRemaining?: (sessionId: string, signal?: AbortSignal) => Promise<StageOutline>;
   abandonAndCreateNewSession?: (
     sessionId: string,
@@ -257,11 +276,160 @@ function resolvePromptKind(
   return PROMPT_KIND_TO_AGENT_KEY[kind] ?? null;
 }
 
+/** StageOutline plus the V39 rich fields the UI must never strip on edit/accept. */
+export interface ContinuationRichStageOutline extends Omit<StageOutline, 'nodes' | 'turns'> {
+  tempo?: StageTempo;
+  stageTempo?: StageTempo;
+  role?: StageRole;
+  stageRole?: StageRole;
+  timeSpanGoal?: string;
+  turns?: ContinuationTurnView[];
+  nodes?: ContinuationNodeView[];
+}
+
+const OUTLINE_TEMPO_VALUES: ReadonlySet<string> = new Set(['buildup', 'mixed', 'surge', 'aftermath']);
+const OUTLINE_ROLE_VALUES: ReadonlySet<string> = new Set(['setup', 'development', 'escalation', 'turn', 'payoff', 'aftermath']);
+const OUTLINE_PACING_VALUES: ReadonlySet<string> = new Set(['setup', 'pressure', 'turn', 'cooldown']);
+const OUTLINE_FUNCTION_VALUES: ReadonlySet<string> = new Set([
+  'daily_bond', 'daily_world', 'recovery', 'preparation', 'training', 'economy',
+  'side_thread', 'conflict', 'reveal', 'payoff', 'transition',
+]);
+const OUTLINE_MAINLINE_VALUES: ReadonlySet<string> = new Set(['hold', 'micro', 'step', 'milestone']);
+const OUTLINE_TIME_VALUES: ReadonlySet<string> = new Set([
+  'continuous', 'same_day', 'overnight', 'days', 'weeks', 'months', 'years',
+]);
+
+function validOutlineEnum(value: unknown, allowed: ReadonlySet<string>): string | undefined {
+  return typeof value === 'string' && allowed.has(value) ? value : undefined;
+}
+
+function normalizeOutlineTurnView(
+  rawTurn: unknown,
+  fallbackId: string,
+  fallbackPacing: ContinuationTurnPacingView,
+): ContinuationTurnView | null {
+  if (!isPlainRecord(rawTurn)) return null;
+  const goalText = typeof rawTurn.goal === 'string' ? rawTurn.goal.trim() : '';
+  const instructionText = typeof rawTurn.instruction === 'string' ? rawTurn.instruction.trim() : '';
+  const text = goalText || instructionText;
+  if (!text) return null;
+  const pacing = validOutlineEnum(rawTurn.pacing, OUTLINE_PACING_VALUES) as ContinuationTurnPacingView | undefined;
+  const fn = validOutlineEnum(rawTurn.function, OUTLINE_FUNCTION_VALUES);
+  const mainline = validOutlineEnum(rawTurn.mainlineDelta ?? rawTurn.mainline, OUTLINE_MAINLINE_VALUES);
+  const timeAdvance = validOutlineEnum(rawTurn.timeAdvance ?? rawTurn.time, OUTLINE_TIME_VALUES);
+  const anchorRaw = rawTurn.timeAnchor ?? rawTurn.anchor;
+  const timeAnchor = typeof anchorRaw === 'string' && anchorRaw.trim() ? anchorRaw.trim() : undefined;
+  const inferred = Array.isArray(rawTurn.inferred)
+    ? rawTurn.inferred.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : undefined;
+  return {
+    id: typeof rawTurn.id === 'string' && rawTurn.id.trim() ? rawTurn.id : fallbackId,
+    goal: goalText || instructionText,
+    instruction: instructionText || goalText,
+    pacing: pacing ?? fallbackPacing,
+    ...(fn ? { function: fn } : {}),
+    ...(mainline ? { mainlineDelta: mainline } : {}),
+    ...(timeAdvance ? { timeAdvance } : {}),
+    ...(timeAnchor ? { timeAnchor } : {}),
+    ...(inferred && inferred.length ? { inferred } : {}),
+  };
+}
+
+function normalizeOutlineNodesView(
+  rawNodes: unknown,
+  stageIndex: number,
+): { nodes: ContinuationNodeView[]; flatTurns: ContinuationTurnView[] } {
+  const nodes: ContinuationNodeView[] = [];
+  const flatTurns: ContinuationTurnView[] = [];
+  if (!Array.isArray(rawNodes)) return { nodes, flatTurns };
+  rawNodes.forEach((rawNode, nodeIdx) => {
+    if (!isPlainRecord(rawNode)) return;
+    const nodeTitle = typeof rawNode.title === 'string' && rawNode.title.trim() ? rawNode.title.trim() : '';
+    const nodeGoal = typeof rawNode.goal === 'string' && rawNode.goal.trim() ? rawNode.goal.trim() : nodeTitle;
+    const turns: ContinuationTurnView[] = [];
+    if (Array.isArray(rawNode.turns)) {
+      rawNode.turns.forEach((rawTurn, turnIdx) => {
+        const globalTurnIdx = flatTurns.length + turns.length;
+        const turn = normalizeOutlineTurnView(
+          rawTurn,
+          `s${stageIndex}-n${nodeIdx}-t${turnIdx}`,
+          globalTurnIdx === 0 ? 'setup' : 'pressure',
+        );
+        if (turn) turns.push(turn);
+      });
+    }
+    if (turns.length === 0 && nodeTitle) {
+      turns.push({
+        id: `s${stageIndex}-n${nodeIdx}-t0`,
+        goal: nodeTitle,
+        instruction: nodeTitle,
+        pacing: flatTurns.length === 0 ? 'setup' : 'pressure',
+      });
+    }
+    if (turns.length === 0) return;
+    const suggestedRaw = Number(rawNode.suggestedTurns);
+    const suggestedTurns = Number.isFinite(suggestedRaw) && suggestedRaw >= 1
+      ? Math.trunc(suggestedRaw)
+      : turns.length;
+    const nodeId = typeof rawNode.id === 'string' && rawNode.id.trim() ? rawNode.id : `s${stageIndex}-n${nodeIdx}`;
+    nodes.push({
+      id: nodeId,
+      title: nodeTitle || turns[0]!.goal,
+      goal: nodeGoal || turns[0]!.goal,
+      suggestedTurns,
+      turns,
+    });
+    flatTurns.push(...turns);
+  });
+  return { nodes, flatTurns };
+}
+
+function groupFlatOutlineTurnsView(
+  rawTurns: unknown,
+  stageIndex: number,
+): { nodes: ContinuationNodeView[]; flatTurns: ContinuationTurnView[] } {
+  const flatTurns: ContinuationTurnView[] = [];
+  if (!Array.isArray(rawTurns)) return { nodes: [], flatTurns };
+  rawTurns.forEach((rawTurn, turnIdx) => {
+    const turn = normalizeOutlineTurnView(
+      rawTurn,
+      `s${stageIndex}-n0-t${turnIdx}`,
+      turnIdx === 0 ? 'setup' : 'pressure',
+    );
+    if (turn) flatTurns.push(turn);
+  });
+  if (flatTurns.length === 0) return { nodes: [], flatTurns };
+  // Group consecutive turns by their domain nodeIndex when present.
+  const groups: ContinuationTurnView[][] = [];
+  const nodeIndexes: number[] = [];
+  rawTurns.forEach((rawTurn, turnIdx) => {
+    const turn = flatTurns[turnIdx];
+    if (!turn) return;
+    const nodeIndex = isPlainRecord(rawTurn) && typeof rawTurn.nodeIndex === 'number' && Number.isInteger(rawTurn.nodeIndex) && rawTurn.nodeIndex >= 0
+      ? rawTurn.nodeIndex
+      : 0;
+    const lastGroupIdx = groups.length - 1;
+    if (lastGroupIdx < 0 || nodeIndexes[lastGroupIdx] !== nodeIndex) {
+      groups.push([]);
+      nodeIndexes.push(nodeIndex);
+    }
+    groups[lastGroupIdx]!.push(turn);
+  });
+  const nodes = groups.map((turns, groupIdx) => ({
+    id: `s${stageIndex}-n${groupIdx}`,
+    title: turns[0]!.goal,
+    goal: turns[0]!.goal,
+    suggestedTurns: turns.length,
+    turns,
+  }));
+  return { nodes, flatTurns };
+}
+
 function normalizeEditedOutline(
   raw: unknown,
   fallbackStageIndex: number,
   fallbackStatus: StageOutline['status'],
-): StageOutline | null {
+): ContinuationRichStageOutline | null {
   if (!isPlainRecord(raw)) return null;
   const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : `Stage ${fallbackStageIndex + 1}`;
   const goal = typeof raw.goal === 'string' ? raw.goal.trim() : '';
@@ -278,24 +446,17 @@ function normalizeEditedOutline(
       ? raw.status
       : fallbackStatus;
 
+  const fromNodes = normalizeOutlineNodesView(raw.nodes, stageIndex);
+  const fromTurns = fromNodes.nodes.length > 0
+    ? { nodes: fromNodes.nodes, flatTurns: fromNodes.flatTurns }
+    : groupFlatOutlineTurnsView(raw.turns, stageIndex);
+
   let beats: string[] = [];
   if (Array.isArray(raw.beats)) {
     beats = raw.beats.map(item => String(item ?? '').trim()).filter(Boolean);
-  } else if (Array.isArray(raw.nodes)) {
-    for (const node of raw.nodes) {
-      if (!isPlainRecord(node)) continue;
-      if (Array.isArray(node.turns) && node.turns.length > 0) {
-        for (const turn of node.turns) {
-          if (!isPlainRecord(turn)) continue;
-          const text = typeof turn.instruction === 'string'
-            ? turn.instruction.trim()
-            : (typeof turn.goal === 'string' ? turn.goal.trim() : '');
-          if (text) beats.push(text);
-        }
-      } else if (typeof node.title === 'string' && node.title.trim()) {
-        beats.push(node.title.trim());
-      }
-    }
+  }
+  if (beats.length === 0 && fromTurns.flatTurns.length > 0) {
+    beats = fromTurns.flatTurns.map(turn => turn.instruction || turn.goal);
   }
   if (beats.length === 0) {
     beats = [goal || title];
@@ -307,6 +468,11 @@ function normalizeEditedOutline(
     ? Math.trunc(parsedTurns)
     : Math.max(1, beats.length);
 
+  const tempoRaw = raw.tempo ?? raw.stageTempo;
+  const roleRaw = raw.role ?? raw.stageRole;
+  const timeSpanRaw = raw.timeSpanGoal;
+  const timeSpanGoal = typeof timeSpanRaw === 'string' && timeSpanRaw.trim() ? timeSpanRaw.trim() : undefined;
+
   return {
     stageIndex,
     title,
@@ -314,6 +480,13 @@ function normalizeEditedOutline(
     beats,
     targetTurns,
     status,
+    // V39 rich fields are preserved verbatim (invalid spellings stay so the
+    // strict validator can reject them with a readable reason instead of the
+    // UI silently rewriting the user's outline).
+    ...(typeof tempoRaw === 'string' && tempoRaw.trim() ? { tempo: tempoRaw as StageTempo } : {}),
+    ...(typeof roleRaw === 'string' && roleRaw.trim() ? { role: roleRaw as StageRole } : {}),
+    ...(timeSpanGoal ? { timeSpanGoal } : {}),
+    ...(fromTurns.nodes.length > 0 ? { nodes: fromTurns.nodes, turns: fromTurns.flatTurns } : {}),
   };
 }
 
@@ -339,18 +512,121 @@ function buildDefaultPromptSegments(role = 'system', content = ''): Continuation
   return [{ role, content, enabled: true, deletable: false }];
 }
 
+const REVIEWER_DEFAULT_PROMPT_ACU = [
+  '你是续写链路的连续性审查子代理（continuity-reviewer），不写正文、不改大纲，只核对候选写作指导与已发生事实、用户累计要求、长期约束之间是否存在冲突，并交付审查结论。',
+  '【交付格式】输出一个 JSON 对象：{"verdict":"approve|revise|block","summary":"一句话结论","findings":["逐条写明冲突所在与依据"],"requiredFixes":["必须修正项"]}。没有冲突时 verdict=approve 且 requiredFixes 为空；有可修正冲突时 verdict=revise 并逐条写明必须修正项（不代写整份新指令）；只有无法修正的硬冲突才用 block，并写明需要用户决定的问题。',
+  '【核对纪律】每条疑虑都必须指名注入资料或已调阅资料里的具体条目（用户要求、阶段大纲、真实正文、伏笔账本、长期约束、信息差或世界书条目），不能凭印象判定；风格偏好不是连续性问题，不写入 findings。信息边界照常核对：角色使用某事实时能追溯到亲历、目击、听闻、阅读、转述或可验证推断渠道，仅客观存在或读者知情不算角色已知。证据不足时写明未验证项，先调阅补齐再下结论。',
+].join('\n');
+
+const REVIEWER_DEFAULT_CONTEXT_ACU = [
+  '以下是用户对任务曾经提过的要求：',
+  '$USER_REQUIREMENTS',
+  '',
+  '【完整当前阶段大纲】（与本次资料同一活动 revision；大纲是计划，不是已发生事实）',
+  '$OUTLINE_WINDOW',
+  '',
+  '【最近正文】（连续性核对的直接对象）',
+  '$STORY_TAIL',
+  '',
+  '【伏笔账本现状】',
+  '$HOOKS_LEDGER',
+  '',
+  '【长期约束】（合规核对的红线清单）',
+  '$ACTIVE_CONSTRAINTS',
+  '',
+  '【楼层索引】',
+  '$STORY_CATALOG',
+  '',
+  '【已启用世界书目录】（每条已标 token 开销，设定以世界书为准）',
+  '$WORLDBOOK_CATALOG',
+  '',
+  '【本轮语境命中的世界书条目】',
+  '$WORLDBOOK_HITS',
+  '',
+  '【注入资料】',
+  '$AGENT_READ_MATERIALS',
+  '',
+  '【待审查内容与任务】',
+  '$AGENT_TASK',
+  '',
+  '【写入权限】',
+  '$AGENT_WRITE_SCOPE',
+  '',
+  '请开始审查。需要核对的事实先用工具调阅，足够就直接交付契约 JSON。',
+].join('\n');
+
+const REQUIREMENTS_MAINTAINER_DEFAULT_PROMPT_ACU = [
+  '你是用户要求维护子代理。你的唯一职责是整理用户在 Agent 会话里对任务提过的实质要求，写入 $USER_REQUIREMENTS（用户累计要求清单）。',
+  '你不写正文，不排大纲，不碰伏笔、信息差、年代学、总纲或百科资料库。你整理的是用户对任务的指示与偏好，不是小说已经发生的事实——正文里发生过的事不能写成用户要求。',
+].join('\n');
+
+const REQUIREMENTS_MAINTAINER_RULES_ACU = [
+  '整理规则：',
+  '1. 输入是被压缩范围内的实质用户发言，加上当前 $USER_REQUIREMENTS 快照。',
+  '2. 输出全量替换后的 requirements 数组，不是增量补丁：保留仍有效的旧条，并入新条，去掉已被用户明确撤回或被更新表述覆盖的旧条。',
+  '3. 去重：语义相同只留一条，优先保留更具体、更完整的表述。不设条数上限。',
+  '4. 只收录对任务的要求、约束、偏好与方向；纯“继续/resume”不含实质要求，不应单独成条。',
+  '5. 没有依据时不得把清单清空：快照已有内容就必须在输出里保留或被明确替代。',
+  '',
+  '最终交付是一个 JSON 对象：{"summary":"一句话说明合并了哪些要求、去掉了什么","requirements":["要求一","要求二"]}',
+  '契约 JSON 之外不输出任何文字。',
+].join('\n');
+
+const REQUIREMENTS_MAINTAINER_CONTEXT_ACU = [
+  '以下是用户对任务曾经提过的要求：',
+  '$USER_REQUIREMENTS',
+  '',
+  '【本次任务】',
+  '$AGENT_TASK',
+  '',
+  '【你的写入范围】',
+  '$AGENT_WRITE_SCOPE',
+  '',
+  '【自检清单】提交前逐条确认：requirements 是全量清单；每条都是非空字符串；语义重复已合并；没有把小说剧情写成用户要求；没有在缺少撤回依据时清空旧清单。',
+  '',
+  '请开始整理并交付契约 JSON。',
+].join('\n');
+
+function toPromptSegmentViews(
+  segments: readonly ContinuationPromptSegmentV39[],
+): ContinuationPromptSegmentView[] {
+  return segments.map(segment => ({
+    role: segment.role,
+    content: segment.content,
+    ...(segment.enabled === undefined ? {} : { enabled: segment.enabled }),
+    ...(segment.deletable === undefined ? {} : { deletable: segment.deletable }),
+    ...(segment.pinned === undefined ? {} : { pinned: segment.pinned }),
+  }));
+}
+
+function buildDefaultOutlinePrompt(): ContinuationPromptSegmentView[] {
+  return toPromptSegmentViews(buildV39DefaultContinuationOutlinePrompt());
+}
+
 function buildDefaultAgentPrompts(): Record<ContinuationAgentPromptKey_UI, ContinuationPromptSegmentView[]> {
+  // Real V39 Chinese prompt segments from the domain
+  // (default-prompts-v39), never one-line stubs.
+  // reviewer / requirementsMaintainer have no upstream V39 text (they
+  // kept their pre-V39 contracts in d681465c), so their defaults below carry
+  // the full master contract instead of a placeholder sentence.
+  const reviewer = buildDefaultPromptSegments('system', REVIEWER_DEFAULT_PROMPT_ACU);
+  reviewer.push({ role: 'user', content: REVIEWER_DEFAULT_CONTEXT_ACU, enabled: true, deletable: true });
+  reviewer.push({ role: 'assistant', content: '{"verdict": "', enabled: true, deletable: true });
+  const requirementsMaintainer = buildDefaultPromptSegments('system', REQUIREMENTS_MAINTAINER_DEFAULT_PROMPT_ACU);
+  requirementsMaintainer.push({ role: 'user', content: REQUIREMENTS_MAINTAINER_RULES_ACU, enabled: true, deletable: true });
+  requirementsMaintainer.push({ role: 'user', content: REQUIREMENTS_MAINTAINER_CONTEXT_ACU, enabled: true, deletable: true });
+  requirementsMaintainer.push({ role: 'assistant', content: '{"summary": "', enabled: true, deletable: true });
   return {
-    main: buildDefaultPromptSegments('system', '你是智能续写主 Agent。'),
-    arcArchitect: buildDefaultPromptSegments('system', '你是故事总纲规划器。'),
-    maintainer: buildDefaultPromptSegments('system', '你是资料维护器。'),
-    mainlinePlanner: buildDefaultPromptSegments('system', '你是主线规划器。'),
-    beatPlanner: buildDefaultPromptSegments('system', '你是节拍规划器。'),
-    reviewer: buildDefaultPromptSegments('system', '你是审查器。'),
-    finalReviewer: buildDefaultPromptSegments('system', '你是发送前终审器。'),
-    webResearcher: buildDefaultPromptSegments('system', '你是资料检索器。'),
-    instructionComposer: buildDefaultPromptSegments('system', '你是指令生成器。'),
-    requirementsMaintainer: buildDefaultPromptSegments('system', '你是用户要求维护器。'),
+    main: toPromptSegmentViews(V39_AGENT_PROMPT_SEGMENTS.main),
+    arcArchitect: toPromptSegmentViews(V39_AGENT_PROMPT_SEGMENTS.arcArchitect),
+    maintainer: toPromptSegmentViews(V39_AGENT_PROMPT_SEGMENTS.maintainer),
+    mainlinePlanner: toPromptSegmentViews(V39_AGENT_PROMPT_SEGMENTS.mainlinePlanner),
+    beatPlanner: toPromptSegmentViews(V39_AGENT_PROMPT_SEGMENTS.beatPlanner),
+    reviewer,
+    finalReviewer: toPromptSegmentViews(V39_AGENT_PROMPT_SEGMENTS.finalReviewer),
+    webResearcher: toPromptSegmentViews(V39_AGENT_PROMPT_SEGMENTS.webResearcher),
+    instructionComposer: toPromptSegmentViews(V39_AGENT_PROMPT_SEGMENTS.instructionComposer),
+    requirementsMaintainer,
   };
 }
 
@@ -368,24 +644,26 @@ function buildDefaultSettings(): ContinuationSettingsView {
     stageSize: 'standard',
     customTurnMin: null,
     customTurnMax: null,
-    storyArcVolumePlan: 'standard',
+    // Master (d681465c defaults.ts) values: 'medium' is a real volume-plan
+    // <select> option ('standard' was not); budgets/delays match domain.
+    storyArcVolumePlan: 'medium',
     customStoryArcVolumeCount: null,
     outlinePreview: false,
     autoNextStage: true,
     maxAutomaticStages: 6,
     loopTags: '',
-    loopDelaySeconds: 2,
+    loopDelaySeconds: 5,
     totalDurationMinutes: 0,
-    retryDelaySeconds: 5,
+    retryDelaySeconds: 3,
     generationRetryLimit: 3,
     internalAiRetryLimit: 3,
     minGenerationTokens: 1000,
-    maxConsecutivePressureTurns: 4,
-    storyWindowFloors: 10,
-    agentHistoryTokenBudget: 16000,
+    maxConsecutivePressureTurns: 8,
+    storyWindowFloors: 20,
+    agentHistoryTokenBudget: 120000,
     storyTailFloors: 2,
-    agentReadTokenBudget: 4000,
-    agentReadFallbackTokens: 1500,
+    agentReadTokenBudget: '20%',
+    agentReadFallbackTokens: 6000,
     finalReview: {
       enabled: false,
       readTokenBudget: '50%',
@@ -393,9 +671,9 @@ function buildDefaultSettings(): ContinuationSettingsView {
     },
     workflow: {
       autoFixEnabled: true,
-      autoFixMaxAttempts: 2,
-      reviseLimit: 2,
-      repairMaxExtraReads: 3,
+      autoFixMaxAttempts: 3,
+      reviseLimit: 3,
+      repairMaxExtraReads: 2,
     },
     webResearch: {
       enabled: false,
@@ -426,26 +704,27 @@ function buildDefaultSettings(): ContinuationSettingsView {
     fixedApiPresetName: '',
     promptCacheEnabled: true,
     agentApiPresets: buildDefaultAgentApiPresets(),
-    outlinePrompt: buildDefaultPromptSegments('system', '你是续写大纲规划器。'),
+    outlinePrompt: buildDefaultOutlinePrompt(),
     agentPrompts: buildDefaultAgentPrompts(),
+    promptForceDefaultVersion: 'spv5.1-continuation-upstream-qa-prompts-v39',
   };
 }
 
+/**
+ * Strict prompt-segment validation via the domain V39 validator
+ * (validatePromptSegments in domain/continuation/default-prompts-v39,
+ * mirroring master prompt-template.ts): empty arrays, empty content,
+ * invalid roles, unknown fields and non-boolean flags are rejected.
+ */
 function validatePromptSegments(raw: unknown): ContinuationPromptSegmentView[] {
-  if (!Array.isArray(raw)) {
-    throw new Error('提示词段必须是数组。');
-  }
-  return raw.map((item) => {
-    if (!isPlainRecord(item) || typeof item.content !== 'string') {
-      throw new Error('提示词段必须包含 content 字符串。');
-    }
-    return {
-      role: typeof item.role === 'string' && item.role.trim() ? item.role.trim() : 'system',
-      content: item.content,
-      enabled: item.enabled !== false,
-      deletable: item.deletable !== false,
-    };
-  });
+  const validated = validateDomainPromptSegments(raw);
+  return validated.map(segment => ({
+    role: segment.role,
+    content: segment.content,
+    ...(segment.enabled === undefined ? {} : { enabled: segment.enabled }),
+    ...(segment.deletable === undefined ? {} : { deletable: segment.deletable }),
+    ...(segment.pinned === undefined ? {} : { pinned: segment.pinned }),
+  }));
 }
 
 function mapSessionToTaskView(
@@ -460,32 +739,65 @@ function mapSessionToTaskView(
   const updatedAt = session.turnLogs.length > 0
     ? session.turnLogs[session.turnLogs.length - 1]!.timestamp
     : createdAt;
+  const sessionRunning = session.status === 'running' || session.status === 'stopping_after_inflight';
   const stages: ContinuationStageView[] = session.outlines.map((outline: StageOutline) => {
+    const rich = outline as ContinuationRichStageOutline;
     const isActive = outline.stageIndex === session.currentStageIndex;
     const completedTurns = outline.stageIndex < session.currentStageIndex
       ? outline.targetTurns
       : (isActive ? session.currentTurnInStage : 0);
+    // An active stage that is already executing (its own status is running, or
+    // the session is running it) is frozen — it must not show as 待确认.
     const frozen = outline.stageIndex < session.currentStageIndex
       || outline.status === 'completed'
+      || outline.status === 'running'
+      || (isActive && sessionRunning && outline.status !== 'awaiting_review' && outline.status !== 'planning')
       || (!isActive && outline.status !== 'awaiting_review' && outline.status !== 'planning');
-    const nodes: ContinuationNodeView[] = outline.beats.map((beat, nodeIdx) => {
-      const nodeId = `s${outline.stageIndex}-n${nodeIdx}`;
-      const turn: ContinuationTurnView = {
-        id: `${nodeId}-t0`,
-        goal: beat,
-        instruction: beat,
-        pacing: nodeIdx === 0 ? 'setup' : 'pressure',
-      };
-      return { id: nodeId, title: beat, goal: beat, suggestedTurns: 1, turns: [turn] };
-    });
+    const fromNodes = normalizeOutlineNodesView(rich.nodes, outline.stageIndex);
+    const fromTurns = fromNodes.nodes.length > 0
+      ? fromNodes
+      : groupFlatOutlineTurnsView(rich.turns, outline.stageIndex);
+    const nodes: ContinuationNodeView[] = fromTurns.nodes.length > 0
+      ? fromTurns.nodes
+      : outline.beats.map((beat, nodeIdx) => {
+        const nodeId = `s${outline.stageIndex}-n${nodeIdx}`;
+        const turn: ContinuationTurnView = {
+          id: `${nodeId}-t0`,
+          goal: beat,
+          instruction: beat,
+          pacing: nodeIdx === 0 ? 'setup' : 'pressure',
+        };
+        return { id: nodeId, title: beat, goal: beat, suggestedTurns: 1, turns: [turn] };
+      });
+    const tempo = validOutlineEnum(rich.tempo ?? rich.stageTempo, OUTLINE_TEMPO_VALUES) as StageTempo | undefined;
+    const role = validOutlineEnum(rich.role ?? rich.stageRole, OUTLINE_ROLE_VALUES) as StageRole | undefined;
+    const timeSpanGoal = typeof rich.timeSpanGoal === 'string' && rich.timeSpanGoal.trim()
+      ? rich.timeSpanGoal.trim()
+      : undefined;
+    let activeNodeIndex = 0;
+    let activeTurnIndex = 0;
+    if (isActive && nodes.length > 0) {
+      let remaining = Math.max(0, session.currentTurnInStage);
+      activeNodeIndex = nodes.length - 1;
+      for (let nodeIdx = 0; nodeIdx < nodes.length; nodeIdx += 1) {
+        const turnCount = nodes[nodeIdx]!.turns.length;
+        if (remaining < turnCount) {
+          activeNodeIndex = nodeIdx;
+          activeTurnIndex = remaining;
+          break;
+        }
+        remaining -= turnCount;
+        if (nodeIdx === nodes.length - 1) activeTurnIndex = Math.max(0, turnCount - 1);
+      }
+    }
     return {
       stageId: `stage_${outline.stageIndex}`,
       stageNumber: outline.stageIndex + 1,
       activeRevision: revision,
       completedTurns,
       status: outline.status,
-      activeNodeIndex: isActive ? Math.min(session.currentTurnInStage, Math.max(0, nodes.length - 1)) : 0,
-      activeTurnIndex: 0,
+      activeNodeIndex,
+      activeTurnIndex,
       revisions: [{
         revision,
         createdAt,
@@ -496,7 +808,12 @@ function mapSessionToTaskView(
           schemaVersion: 1 as const,
           title: outline.title,
           goal: outline.goal,
-          tempo: 'mixed' as const,
+          // Real V39 tempo/role/timeSpanGoal from the domain outline; the
+          // 'mixed' fallback only covers legacy beats-only outlines that
+          // never declared a tempo.
+          tempo: tempo ?? 'mixed',
+          ...(role ? { role, stageRole: role } : {}),
+          ...(timeSpanGoal ? { timeSpanGoal } : {}),
           totalTurns: outline.targetTurns,
           nodes,
         },
@@ -577,9 +894,15 @@ function readStoredSettings(): ContinuationSettingsView {
     ? (stored.agentPrompts as Partial<ContinuationSettingsView['agentPrompts']>)
     : {};
 
+  const storedPlan = typeof stored.storyArcVolumePlan === 'string' ? stored.storyArcVolumePlan : '';
+  const storyArcVolumePlan = ['short', 'medium', 'long', 'custom'].includes(storedPlan)
+    ? storedPlan
+    : defaults.storyArcVolumePlan;
+
   return {
     ...defaults,
     ...(stored as Partial<ContinuationSettingsView>),
+    storyArcVolumePlan,
     finalReview: {
       ...defaults.finalReview,
       ...storedFinalReview,
@@ -624,6 +947,27 @@ export function useContinuationRuntime() {
   let settingsSaveQueue: Promise<unknown> = Promise.resolve();
   let stateUnsubscribe: (() => void) | null = null;
   let loadedChatIdentity: string | null = null;
+  let lastExhaustionNotifiedKey: string | null = null;
+
+  function exhaustionKeyOf(session: ContinuationSessionState | null): string | null {
+    if (!session || session.status !== 'paused' || session.stopReason !== 'generation_retry_exhausted') return null;
+    return `${session.sessionId}::${session.currentStageIndex}:${session.currentTurnInStage}:${session.totalTurnsCompleted}`;
+  }
+
+  /** Master UI-15: retry exhaustion keeps progress and offers a「继续」action toast (once per episode). */
+  function notifyExhaustionOnce(session: ContinuationSessionState | null): void {
+    const key = exhaustionKeyOf(session);
+    if (key === null) {
+      lastExhaustionNotifiedKey = null;
+      return;
+    }
+    if (lastExhaustionNotifiedKey === key) return;
+    lastExhaustionNotifiedKey = key;
+    toast.error('正文生成重试次数用尽，进度已保留，可点「继续」再试一次。', {
+      muteable: false,
+      action: { label: '继续', onClick: () => { void continueTask(); } },
+    });
+  }
 
   function extService(): ExtendedContinuationService | null {
     const bridge = getUiBridge();
@@ -654,6 +998,7 @@ export function useContinuationRuntime() {
         const origin = domainOriginInstruction(state.sessionId);
         if (origin) originInstruction.value = origin;
       }
+      notifyExhaustionOnce(state);
       notifyContinuationSessionChanged();
     });
     if (getCurrentInstance()) {
@@ -696,6 +1041,7 @@ export function useContinuationRuntime() {
       const origin = domainOriginInstruction(currentSession.value.sessionId);
       if (origin) originInstruction.value = origin;
     }
+    notifyExhaustionOnce(currentSession.value);
   }
 
   async function initialize(): Promise<void> {
@@ -813,17 +1159,35 @@ export function useContinuationRuntime() {
       toast.error('当前续写任务已结束，请一键清空后重新开始，不要继续追加阶段。', { muteable: false });
       return false;
     }
-    if (busy.value || session.status === 'running' || session.status === 'stopping_after_inflight') {
-      // Interrupt the current run first (domain submit pauses + awaits it);
-      // never plan concurrently with the runner.
+    const ext = extService();
+    const hasSubmit = typeof ext?.submitUserInstruction === 'function';
+    const wasRunning = busy.value || session.status === 'running' || session.status === 'stopping_after_inflight';
+    const awaitingHost = session.status === 'running' || session.status === 'stopping_after_inflight';
+    if (wasRunning && hasSubmit) {
+      // Delegate to the domain's single user-message entry (it pauses the
+      // active run and replans/queues there). The UI must not silently
+      // force-stop host prose: pause the runner only, never stopGeneration.
+      toast.info(awaitingHost
+        ? '消息已排队，会在当前正文完成后生效。'
+        : '将打断当前 Agent 迭代，并带着这条消息重新规划。');
+      const paused = bridge.runtime.services.continuation.pause(session.sessionId);
+      if (paused) currentSession.value = paused;
+    } else if (wasRunning) {
+      // Older domain without submitUserInstruction: stopping is unavoidable
+      // to avoid concurrent planning, but the user must see it coming.
+      toast.warning('当前续写正在运行，将先停止当前轮次再按这条消息重新规划。', { muteable: false });
       await stopTask();
     }
     busy.value = true;
     try {
-      const ext = extService();
-      if (typeof ext?.submitUserInstruction === 'function') {
+      if (hasSubmit && ext) {
         const result = await ext.submitUserInstruction(session.sessionId, trimmed, { mode: 'plan' });
         currentSession.value = result.session;
+        if (result.disposition === 'queued_after_host' && !wasRunning) {
+          toast.info('消息已排队，会在当前正文完成后生效。');
+        } else if (result.disposition === 'accepted_without_resume') {
+          toast.info(result.detail ?? '消息已接收，当前状态暂不能恢复。');
+        }
       } else {
         await bridge.runtime.services.continuation.planStageOutline(session.sessionId, trimmed);
         currentSession.value = bridge.runtime.services.continuation.getSession(session.sessionId);
@@ -910,11 +1274,13 @@ export function useContinuationRuntime() {
       const updated = await runWithHostExecutor(sessionId, controller.signal, (state) => {
         if (epochAtStart === stopEpoch) {
           currentSession.value = state;
+          notifyExhaustionOnce(state);
           notifyContinuationSessionChanged();
         }
       });
       if (epochAtStart === stopEpoch) {
         currentSession.value = updated;
+        notifyExhaustionOnce(updated);
       }
       notifyContinuationSessionChanged();
       return updated.status !== 'failed';
@@ -1047,7 +1413,8 @@ export function useContinuationRuntime() {
         return false;
       }
       // Strict schema gate (matches the page copy): never approve a hollow outline.
-      const validation = validateStageOutline(normalized);
+      const domainOutline = normalized as unknown as StageOutline;
+      const validation = validateStageOutline(domainOutline);
       if (!validation.valid) {
         toast.error(`大纲校验失败：${validation.errors.join('；')}`, { muteable: false });
         return false;
@@ -1059,12 +1426,12 @@ export function useContinuationRuntime() {
       if (typeof extCont?.approveOutline === 'function') {
         // Domain approve re-validates every outline and bumps the revision.
         currentSession.value = extCont.approveOutline(currentSession.value.sessionId, {
-          outline: normalized,
+          outline: domainOutline,
           expectedStageIndex: existingOutline?.stageIndex,
         });
       } else {
         if (typeof extCont?.updateStageOutline === 'function') {
-          currentSession.value = extCont.updateStageOutline(currentSession.value.sessionId, normalized);
+          currentSession.value = extCont.updateStageOutline(currentSession.value.sessionId, domainOutline);
         }
         currentSession.value = bridge.runtime.services.continuation.approveOutline(currentSession.value.sessionId);
       }
@@ -1185,6 +1552,11 @@ export function useContinuationRuntime() {
     if (!isPlainRecord(raw.agentPrompts)) {
       throw new Error('提示词 JSON 缺少 agentPrompts 对象。');
     }
+    const knownAgentKeys: ReadonlySet<string> = new Set(CONTINUATION_AGENT_PROMPT_KEYS_UI);
+    const unknownAgentKey = Object.keys(raw.agentPrompts).find(key => !knownAgentKeys.has(key));
+    if (unknownAgentKey) {
+      throw new Error(`提示词 JSON 包含未知 Agent 提示词组：${unknownAgentKey}。`);
+    }
     const defaults = buildDefaultAgentPrompts();
     const outlinePrompt = validatePromptSegments(raw.outlinePrompt);
     const agentPrompts = {} as Record<ContinuationAgentPromptKey_UI, ContinuationPromptSegmentView[]>;
@@ -1219,7 +1591,8 @@ export function useContinuationRuntime() {
         toast.error('大纲格式无效，无法保存。', { muteable: false });
         return false;
       }
-      const outlineValidation = validateStageOutline(normalized);
+      const domainOutline = normalized as unknown as StageOutline;
+      const outlineValidation = validateStageOutline(domainOutline);
       if (!outlineValidation.valid) {
         toast.error(`大纲校验失败：${outlineValidation.errors.join('；')}`, { muteable: false });
         return false;
@@ -1229,13 +1602,13 @@ export function useContinuationRuntime() {
       if (typeof extCont?.saveActiveOutline === 'function') {
         currentSession.value = extCont.saveActiveOutline(
           currentSession.value.sessionId,
-          normalized,
+          domainOutline,
           baseRevision,
         );
       } else if (typeof extCont?.updateStageOutline === 'function') {
         currentSession.value = baseRevision !== undefined
-          ? extCont.updateStageOutline(currentSession.value.sessionId, normalized, { baseRevision })
-          : extCont.updateStageOutline(currentSession.value.sessionId, normalized);
+          ? extCont.updateStageOutline(currentSession.value.sessionId, domainOutline, { baseRevision })
+          : extCont.updateStageOutline(currentSession.value.sessionId, domainOutline);
       }
       if (
         currentSession.value.status === 'awaiting_outline_review'

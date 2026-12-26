@@ -18,6 +18,13 @@
 
 import type { AiChatMessage, IAiGateway } from '../contracts';
 import type { ContinuationStageStatus, StageOutline } from '../m5-contracts';
+import {
+  extractTrailingPromptPrefill,
+  renderContinuationPromptSegments,
+  type ContinuationPromptPlaceholderValuesV39,
+  type ContinuationPromptSegmentV39,
+  type RenderedContinuationPromptMessageV39,
+} from './default-prompts-v39';
 
 // ─── V39 enums (upstream `d681465c` model.ts values, clean names) ───────────
 
@@ -181,6 +188,94 @@ export interface StageOutlinePacingOptions {
   readonly maxConsecutivePressureTurns?: number;
 }
 
+// ─── Stage size / turn range (CT-14, upstream defaults.ts + outline-schema) ──
+
+/**
+ * Stage-size presets; `custom` carries explicit bounds. Named distinctly
+ * from the canonical `ContinuationOutlineStageSize` in m5-contracts (same values)
+ * so the domain barrel's `export *` stays unambiguous.
+ */
+export type ContinuationOutlineStageSize = 'short' | 'standard' | 'long' | 'custom';
+
+/** Alias of {@link ContinuationOutlineStageSize}. */
+export type OutlineStageSize = ContinuationOutlineStageSize;
+
+export interface ContinuationTurnRange {
+  readonly min: number;
+  readonly max: number;
+}
+
+/** Hard `targetTurns` ranges per stage size (upstream `CONTINUATION_TURN_RANGES_ACU`). */
+export const CONTINUATION_STAGE_TURN_RANGES: Readonly<Record<Exclude<ContinuationOutlineStageSize, 'custom'>, ContinuationTurnRange>> = {
+  short: { min: 3, max: 5 },
+  standard: { min: 6, max: 10 },
+  long: { min: 11, max: 20 },
+};
+
+/** Alias matching the upstream export name. */
+export const CONTINUATION_TURN_RANGES: Readonly<Record<Exclude<ContinuationOutlineStageSize, 'custom'>, ContinuationTurnRange>> =
+  CONTINUATION_STAGE_TURN_RANGES;
+
+/** Range used when V39 mode is active but no stage size was supplied. */
+export const DEFAULT_CONTINUATION_TURN_RANGE: ContinuationTurnRange = CONTINUATION_STAGE_TURN_RANGES.standard;
+
+/**
+ * Resolves the hard turn range for a stage size without coercing raw values
+ * (upstream `resolveContinuationTurnRange_ACU`). `undefined` size -> standard.
+ * Throws `OutlineValidationError` for unknown sizes and for custom bounds that
+ * are non-integer, outside 1–50, or inverted.
+ */
+export function resolveContinuationTurnRange(
+  stageSize?: ContinuationOutlineStageSize | string | null,
+  customTurnMin?: number | null,
+  customTurnMax?: number | null,
+): ContinuationTurnRange {
+  if (stageSize === undefined || stageSize === null || stageSize === '') {
+    return { ...DEFAULT_CONTINUATION_TURN_RANGE };
+  }
+  if (stageSize === 'short' || stageSize === 'standard' || stageSize === 'long') {
+    return { ...CONTINUATION_STAGE_TURN_RANGES[stageSize] };
+  }
+  if (stageSize !== 'custom') {
+    throw new OutlineValidationError(['阶段规模必须是 short、standard、long 或 custom']);
+  }
+  if (
+    typeof customTurnMin !== 'number' || !Number.isInteger(customTurnMin) ||
+    typeof customTurnMax !== 'number' || !Number.isInteger(customTurnMax)
+  ) {
+    throw new OutlineValidationError(['自定义轮数范围必须由两个整数构成']);
+  }
+  if (customTurnMin < 1 || customTurnMax > 50 || customTurnMin > customTurnMax) {
+    throw new OutlineValidationError(['自定义轮数范围必须在 1 到 50 之间且最小值不得大于最大值']);
+  }
+  return { min: customTurnMin, max: customTurnMax };
+}
+
+/** Renders the authoritative `$TURN_RANGE` wording for a range (upstream planner). */
+export function renderContinuationTurnRange(range: ContinuationTurnRange, completedTurns = 0): string {
+  const total = `本阶段总轮数（全部 <turn> 的数量）必须在 ${range.min} 到 ${range.max} 之间。`;
+  const completed = Math.max(0, Math.trunc(Number.isFinite(completedTurns) ? completedTurns : 0));
+  if (completed <= 0) return total;
+  const remainingMin = Math.max(1, range.min - completed);
+  const remainingMax = range.max - completed;
+  if (remainingMax < remainingMin) {
+    return `${total}已完成 ${completed} 轮不可改动，剩余轮数额度不足（最多还能规划 ${Math.max(0, remainingMax)} 轮），当前阶段无法在范围内继续扩展。`;
+  }
+  return `${total}其中已完成 ${completed} 轮不可改动；你只规划剩余轮次，剩余的 <turn> 数量必须在 ${remainingMin} 到 ${remainingMax} 之间（拼接后总轮数才会落在范围内）。`;
+}
+
+/** Renders the stage word-budget anchor (~1000 words/turn, upstream planner). */
+export function renderContinuationStageWordBudget(range: ContinuationTurnRange, completedTurns = 0): string {
+  const perTurn = 1000;
+  const completed = Math.max(0, Math.trunc(Number.isFinite(completedTurns) ? completedTurns : 0));
+  const planningMin = Math.max(1, range.min - completed);
+  const planningMax = Math.max(planningMin, range.max - completed);
+  const scope = completed > 0
+    ? `本次你要规划 ${planningMin} 到 ${planningMax} 轮剩余轮次`
+    : `本阶段有 ${planningMin} 到 ${planningMax} 轮`;
+  return `${scope}，正文模型每轮只写 800-1200 字（按 ${perTurn} 字估算），也就是说这些轮次加起来一共只有大约 ${planningMin * perTurn} 到 ${planningMax * perTurn} 字的篇幅。`;
+}
+
 export interface ValidateStageOutlineOptions {
   /** Upgrades missing pacing/tempo and contradictory combos from warning to error. */
   readonly strict?: boolean;
@@ -190,6 +285,20 @@ export interface ValidateStageOutlineOptions {
   readonly previousTempo?: StageTempo | null;
   readonly leadingPressureStreak?: number;
   readonly maxConsecutivePressureTurns?: number;
+  /** Stage size whose hard `targetTurns` range is enforced as a validation error. */
+  readonly stageSize?: ContinuationOutlineStageSize | string;
+  readonly customTurnMin?: number | null;
+  readonly customTurnMax?: number | null;
+  /** Explicit hard turn range (takes precedence over `stageSize`). */
+  readonly turnRange?: ContinuationTurnRange;
+  /** Alias of `turnRange`. */
+  readonly targetTurnRange?: ContinuationTurnRange;
+  /** V39 outline mode: strict pacing/tempo errors + stage-size range (default standard) enforcement. */
+  readonly v39Mode?: boolean;
+  /** Alias of `v39Mode`. */
+  readonly v39OutlineMode?: boolean;
+  /** Alias of `v39Mode`. */
+  readonly enforceV39Pacing?: boolean;
 }
 
 export class OutlineValidationError extends Error {
@@ -216,12 +325,88 @@ export class OutlineValidationError extends Error {
   }
 }
 
+/** A context slot may be plain text, a list of entries, or a number (turn/word counts). */
+export type OutlineContextSlotValue = string | readonly string[] | number;
+
+/**
+ * Full outline-planning context (CT-15, upstream planner resolvers 261–307):
+ * story-arc overview, worldbook, story tail / chronicle summary, hooks /
+ * infoGap / chronology / constraints, completed previous stages & prefix
+ * turns, replan instruction, remaining turns, word budget and pacing state.
+ */
+export interface OutlinePlanningContext {
+  readonly storyArc?: OutlineContextSlotValue;
+  /** Alias of `storyArc`. */
+  readonly storyArcText?: OutlineContextSlotValue;
+  /** Alias of `storyArc`. */
+  readonly storyArcOverview?: OutlineContextSlotValue;
+  readonly worldbookContext?: OutlineContextSlotValue;
+  /** Alias of `worldbookContext`. */
+  readonly worldbookText?: OutlineContextSlotValue;
+  /** Alias of `worldbookContext`. */
+  readonly worldbook?: OutlineContextSlotValue;
+  readonly storyTail?: OutlineContextSlotValue;
+  /** Alias of `storyTail` (recent turns). */
+  readonly recentTurns?: OutlineContextSlotValue;
+  readonly storyOverview?: OutlineContextSlotValue;
+  /** Alias of `storyOverview`. */
+  readonly chronicleSummary?: OutlineContextSlotValue;
+  readonly hooksLedger?: OutlineContextSlotValue;
+  /** Alias of `hooksLedger`. */
+  readonly hooksText?: OutlineContextSlotValue;
+  readonly infoGap?: OutlineContextSlotValue;
+  /** Alias of `infoGap`. */
+  readonly infoGapText?: OutlineContextSlotValue;
+  readonly chronology?: OutlineContextSlotValue;
+  /** Alias of `chronology`. */
+  readonly chronologyText?: OutlineContextSlotValue;
+  readonly constraints?: OutlineContextSlotValue;
+  /** Alias of `constraints`. */
+  readonly activeConstraints?: OutlineContextSlotValue;
+  readonly previousStages?: OutlineContextSlotValue;
+  /** Alias of `previousStages`. */
+  readonly completedPreviousStages?: OutlineContextSlotValue;
+  /** Alias of `previousStages`. */
+  readonly stageHistory?: OutlineContextSlotValue;
+  readonly completedPrefixTurns?: OutlineContextSlotValue;
+  /** Alias of `completedPrefixTurns`. */
+  readonly completedStagePart?: OutlineContextSlotValue;
+  readonly replanInstruction?: OutlineContextSlotValue;
+  readonly remainingTurns?: OutlineContextSlotValue;
+  readonly wordBudget?: OutlineContextSlotValue;
+  /** Alias of `wordBudget`. */
+  readonly stageWordBudget?: OutlineContextSlotValue;
+  /** Pre-rendered pacing text; wins over the structured `pacingContext` rendering. */
+  readonly pacingState?: OutlineContextSlotValue;
+  readonly userRequirements?: OutlineContextSlotValue;
+  /** Alias of `userRequirements`. */
+  readonly originInstruction?: OutlineContextSlotValue;
+  /** Alias of `userRequirements`. */
+  readonly userInput?: OutlineContextSlotValue;
+  readonly materialsText?: OutlineContextSlotValue;
+}
+
+/** Default transient/validation retry limit (upstream `internalAiRetryLimit` fallback = 3). */
+export const DEFAULT_OUTLINE_INTERNAL_AI_RETRY_LIMIT = 3;
+
+/** Max incremental `<fix>` repair rounds per generated outline (upstream constant = 2). */
+export const CONTINUATION_OUTLINE_REPAIR_ROUNDS = 2;
+
+/** Alias matching the upstream constant name shape. */
+export const CONTINUATION_OUTLINE_REPAIR_ROUNDS_ACU = CONTINUATION_OUTLINE_REPAIR_ROUNDS;
+
 export interface PlanStageOutlineOptions {
   readonly sessionId: string;
   readonly stageIndex: number;
   readonly prompt: string;
   readonly materialsText?: string;
   readonly outlinePrompt?: string;
+  /** Multi-role V39 prompt segments; rendered with placeholders (trailing prefill kept last). */
+  readonly promptSegments?: readonly ContinuationPromptSegmentV39[];
+  /** Alias of `promptSegments`. */
+  readonly outlinePromptSegments?: readonly ContinuationPromptSegmentV39[];
+  /** Extra placeholder values merged over the context-derived ones. */
+  readonly placeholders?: ContinuationPromptPlaceholderValuesV39;
   readonly presetId?: string;
   readonly aiGateway: IAiGateway;
   readonly signal?: AbortSignal;
@@ -232,6 +417,254 @@ export interface PlanStageOutlineOptions {
   /** Consecutive pressure-side cap; 0 disables. Defaults to upstream 8 when pacing is enforced. */
   readonly maxConsecutivePressureTurns?: number;
   readonly strictPacing?: boolean;
+  /** Stage-size hard `targetTurns` range enforced on every attempt (CT-14). */
+  readonly stageSize?: ContinuationOutlineStageSize | string;
+  readonly customTurnMin?: number | null;
+  readonly customTurnMax?: number | null;
+  readonly turnRange?: ContinuationTurnRange;
+  /** Alias of `turnRange`. */
+  readonly targetTurnRange?: ContinuationTurnRange;
+  /** V39 outline mode: strict pacing/tempo + stage-size enforcement. */
+  readonly v39Mode?: boolean;
+  /** Alias of `v39Mode`. */
+  readonly v39OutlineMode?: boolean;
+  /** Transient-AI retry budget (attempts = value + 1); `internalAiRetryLimit` is its alias. */
+  readonly maxRetries?: number;
+  /** Alias of `maxRetries` (settings name). */
+  readonly internalAiRetryLimit?: number;
+  /** Incremental `<fix>` repair rounds after each generation (capped at 2). */
+  readonly maxRepairRounds?: number;
+  /** Delay before retrying a transient gateway failure. */
+  readonly retryDelayMs?: number;
+  /** Alias of `retryDelayMs` in seconds (settings name). */
+  readonly retryDelaySeconds?: number;
+  /** Injectable wait used between transient retries (tests). */
+  readonly wait?: (ms: number) => Promise<void>;
+  /** Full outline-planning context (CT-15); direct fields below win over it. */
+  readonly outlineContext?: OutlinePlanningContext;
+  readonly storyArc?: OutlineContextSlotValue;
+  readonly storyArcText?: OutlineContextSlotValue;
+  readonly storyArcOverview?: OutlineContextSlotValue;
+  readonly worldbookContext?: OutlineContextSlotValue;
+  readonly worldbookText?: OutlineContextSlotValue;
+  readonly worldbook?: OutlineContextSlotValue;
+  readonly storyTail?: OutlineContextSlotValue;
+  readonly recentTurns?: OutlineContextSlotValue;
+  readonly storyOverview?: OutlineContextSlotValue;
+  readonly chronicleSummary?: OutlineContextSlotValue;
+  readonly hooksLedger?: OutlineContextSlotValue;
+  readonly hooksText?: OutlineContextSlotValue;
+  readonly infoGap?: OutlineContextSlotValue;
+  readonly infoGapText?: OutlineContextSlotValue;
+  readonly chronology?: OutlineContextSlotValue;
+  readonly chronologyText?: OutlineContextSlotValue;
+  readonly constraints?: OutlineContextSlotValue;
+  readonly activeConstraints?: OutlineContextSlotValue;
+  readonly previousStages?: OutlineContextSlotValue;
+  readonly completedPreviousStages?: OutlineContextSlotValue;
+  readonly stageHistory?: OutlineContextSlotValue;
+  readonly completedPrefixTurns?: OutlineContextSlotValue;
+  readonly completedStagePart?: OutlineContextSlotValue;
+  readonly replanInstruction?: OutlineContextSlotValue;
+  readonly remainingTurns?: OutlineContextSlotValue;
+  readonly wordBudget?: OutlineContextSlotValue;
+  readonly stageWordBudget?: OutlineContextSlotValue;
+  readonly pacingState?: OutlineContextSlotValue;
+  readonly userRequirements?: OutlineContextSlotValue;
+  readonly originInstruction?: OutlineContextSlotValue;
+  readonly userInput?: OutlineContextSlotValue;
+}
+
+// ─── Full outline-planning context rendering (CT-15) ─────────────────────────
+
+function outlineContextText(value: OutlineContextSlotValue | undefined): string {
+  if (value === undefined) return '';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+  if (typeof value === 'string') return value.trim();
+  return value.map((item: string): string => item.trim()).filter((item: string): boolean => item.length > 0).join('\n');
+}
+
+function firstContextSlot(
+  context: OutlinePlanningContext,
+  keys: readonly (keyof OutlinePlanningContext)[],
+): string {
+  for (const key of keys) {
+    const text: string = outlineContextText(context[key]);
+    if (text.length > 0) return text;
+  }
+  return '';
+}
+
+function completedPrefixTurnCount(context: OutlinePlanningContext): number {
+  const raw: OutlineContextSlotValue | undefined =
+    context.completedPrefixTurns ?? context.completedStagePart;
+  if (Array.isArray(raw)) return raw.filter((item: string): boolean => item.trim().length > 0).length;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return Math.max(0, Math.trunc(raw));
+  const text: string = outlineContextText(raw);
+  return text.length > 0 ? text.split(/\r?\n/).filter((line: string): boolean => line.trim().length > 0).length : 0;
+}
+
+export interface OutlineContextSection {
+  readonly heading: string;
+  readonly text: string;
+}
+
+/**
+ * Renders the full planning context as ordered sections (upstream context
+ * segment): user requirements, story arc, pacing state, turn range, stage
+ * history, completed prefix, replan instruction, remaining turns, word
+ * budget, constraints, hooks ledger, info gap, chronology, worldbook,
+ * story overview and story tail. Empty slots are skipped.
+ */
+export function renderOutlinePlanningContextSections(
+  context: OutlinePlanningContext,
+  options?: {
+    readonly pacingContext?: StageOutlinePacingContext;
+    readonly maxConsecutivePressureTurns?: number;
+    readonly turnRange?: ContinuationTurnRange;
+  },
+): OutlineContextSection[] {
+  const sections: OutlineContextSection[] = [];
+  const push = (heading: string, text: string): void => {
+    if (text.trim().length > 0) sections.push({ heading, text: text.trim() });
+  };
+
+  push('以下是用户对任务曾经提过的要求：', firstContextSlot(context, ['userRequirements', 'originInstruction', 'userInput']));
+
+  const storyArc: string = firstContextSlot(context, ['storyArc', 'storyArcText', 'storyArcOverview']);
+  push('【故事总纲】（本阶段必须落在当前 active 卷的台阶之内；标注为禁止提前释放的底牌，本阶段一律不许翻）：', storyArc);
+
+  const pacingState: string = outlineContextText(context.pacingState);
+  if (pacingState.length > 0) {
+    push('【节奏状态】（决定本阶段能选哪些形态、开头还剩多少高压余量）：', pacingState);
+  } else if (options?.pacingContext !== undefined) {
+    push(
+      '【节奏状态】（决定本阶段能选哪些形态、开头还剩多少高压余量）：',
+      renderOutlinePacingContext(
+        options.pacingContext,
+        options.maxConsecutivePressureTurns ?? DEFAULT_MAX_CONSECUTIVE_PRESSURE_TURNS,
+      ),
+    );
+  }
+
+  if (options?.turnRange !== undefined) {
+    push('阶段轮数范围：', renderContinuationTurnRange(options.turnRange, completedPrefixTurnCount(context)));
+  }
+
+  push('当前任务阶段历史：', firstContextSlot(context, ['stageHistory', 'previousStages', 'completedPreviousStages']));
+  push(
+    '当前阶段已完成的部分（仅供衔接参考，严禁在标签中重新输出这些内容，只规划其后的剩余轮次）：',
+    firstContextSlot(context, ['completedStagePart', 'completedPrefixTurns']),
+  );
+  push('重规划补充要求：', outlineContextText(context.replanInstruction));
+
+  const remaining: string = outlineContextText(context.remainingTurns);
+  if (remaining.length > 0) {
+    push('剩余轮数参考（可按剧情需要增减，只需保证全阶段总轮数在范围内）：', remaining);
+  }
+
+  const wordBudget: string = firstContextSlot(context, ['stageWordBudget', 'wordBudget']);
+  if (wordBudget.length > 0) {
+    push('本阶段字数容量锚：', wordBudget);
+  } else if (options?.turnRange !== undefined) {
+    push('本阶段字数容量锚：', renderContinuationStageWordBudget(options.turnRange, completedPrefixTurnCount(context)));
+  }
+
+  push('【长期约束】（用户与主控登记的红线与偏好，规划必须遵守）：', firstContextSlot(context, ['activeConstraints', 'constraints']));
+  push('【伏笔账本】（已进入正文的伏笔及其状态；轮目标里的埋设/强化/误导/回收只能针对这里的条目或明确的新埋设）：', firstContextSlot(context, ['hooksLedger', 'hooksText']));
+  push('【信息差时间线】（客观事实、读者已知与各角色知晓状态；“允许揭示到哪一层”以此为基准）：', firstContextSlot(context, ['infoGap', 'infoGapText']));
+  push('【故事年代学账本】（已发生正文结算出的时间事实；每轮的 time 与 anchor 必须与当前时间锚相容）：', firstContextSlot(context, ['chronology', 'chronologyText']));
+  push('相关世界书背景：', firstContextSlot(context, ['worldbookContext', 'worldbookText', 'worldbook']));
+  push('【事件概览】（纪要表逐轮概览，命中召回码的轮已展开为纪要全文；概览按轮记录、与楼层无一一映射）：', firstContextSlot(context, ['storyOverview', 'chronicleSummary']));
+  push('【最近正文】（尾部全文楼层，只含 AI 正文）：', firstContextSlot(context, ['storyTail', 'recentTurns']));
+
+  return sections;
+}
+
+/** Renders {@link OutlinePlanningContext} to a single text block. */
+export function renderOutlinePlanningContext(
+  context: OutlinePlanningContext,
+  options?: {
+    readonly pacingContext?: StageOutlinePacingContext;
+    readonly maxConsecutivePressureTurns?: number;
+    readonly turnRange?: ContinuationTurnRange;
+  },
+): string {
+  return renderOutlinePlanningContextSections(context, options)
+    .map((section: OutlineContextSection): string => `${section.heading}\n${section.text}`)
+    .join('\n\n');
+}
+
+export interface BuildOutlinePlanningPlaceholdersInput {
+  readonly context?: OutlinePlanningContext;
+  readonly prompt?: string;
+  readonly materialsText?: string;
+  readonly pacingContext?: StageOutlinePacingContext;
+  readonly maxConsecutivePressureTurns?: number;
+  readonly turnRange?: ContinuationTurnRange;
+}
+
+/**
+ * Builds the full placeholder map for multi-role outline prompt segments
+ * (canonical tokens plus friendly aliases, which the renderer also mirrors).
+ */
+export function buildOutlinePlanningPlaceholders(
+  input: BuildOutlinePlanningPlaceholdersInput = {},
+): Record<string, string> {
+  const context: OutlinePlanningContext = input.context ?? {};
+  const turnRange: ContinuationTurnRange = input.turnRange ?? { ...DEFAULT_CONTINUATION_TURN_RANGE };
+  const completed: number = completedPrefixTurnCount(context);
+  const remainingFromContext: string = outlineContextText(context.remainingTurns);
+  const remainingComputed: string = remainingFromContext.length > 0
+    ? remainingFromContext
+    : String(Math.max(turnRange.min - completed, turnRange.max - completed, 0) === 0 ? 0 : Math.max(1, turnRange.min - completed));
+  const pacingText: string = outlineContextText(context.pacingState).length > 0
+    ? outlineContextText(context.pacingState)
+    : input.pacingContext !== undefined
+      ? renderOutlinePacingContext(
+          input.pacingContext,
+          input.maxConsecutivePressureTurns ?? DEFAULT_MAX_CONSECUTIVE_PRESSURE_TURNS,
+        )
+      : '';
+  const userText: string = firstContextSlot(context, ['userRequirements', 'originInstruction', 'userInput']);
+  const materials: string = outlineContextText(context.materialsText) || (input.materialsText?.trim() ?? '');
+  const worldbook: string = firstContextSlot(context, ['worldbookContext', 'worldbookText', 'worldbook']);
+  const wordBudget: string = firstContextSlot(context, ['stageWordBudget', 'wordBudget']) ||
+    renderContinuationStageWordBudget(turnRange, completed);
+
+  return {
+    $STORY_ARC: firstContextSlot(context, ['storyArc', 'storyArcText', 'storyArcOverview']),
+    $STORY_OVERVIEW: firstContextSlot(context, ['storyOverview', 'chronicleSummary']),
+    $STORY_TAIL: firstContextSlot(context, ['storyTail', 'recentTurns']),
+    $RECENT_TURNS: firstContextSlot(context, ['storyTail', 'recentTurns']),
+    $HOOKS_LEDGER: firstContextSlot(context, ['hooksLedger', 'hooksText']),
+    $INFO_GAP: firstContextSlot(context, ['infoGap', 'infoGapText']),
+    $CHRONOLOGY: firstContextSlot(context, ['chronology', 'chronologyText']),
+    $ACTIVE_CONSTRAINTS: firstContextSlot(context, ['activeConstraints', 'constraints']),
+    $1: worldbook,
+    $WORLDBOOK: worldbook,
+    $TURN_RANGE: renderContinuationTurnRange(turnRange, completed),
+    $STAGE_WORD_BUDGET: wordBudget,
+    $WORD_BUDGET: wordBudget,
+    $BUDGET: wordBudget,
+    $PACING_CONTEXT: pacingText,
+    $PACING_STATE: pacingText,
+    $STAGE_HISTORY: firstContextSlot(context, ['stageHistory', 'previousStages', 'completedPreviousStages']),
+    $PREVIOUS_STAGES: firstContextSlot(context, ['stageHistory', 'previousStages', 'completedPreviousStages']),
+    $COMPLETED_STAGE_PART: firstContextSlot(context, ['completedStagePart', 'completedPrefixTurns']),
+    $REPLAN_INSTRUCTION: outlineContextText(context.replanInstruction),
+    $REMAINING_TURNS: remainingComputed,
+    $USER_REQUIREMENTS: userText,
+    $USER_INTENT: userText,
+    $ORIGIN_INSTRUCTION: userText,
+    $USER_INPUT: userText,
+    $AGENT_READ_MATERIALS: materials,
+    $MATERIALS: materials,
+    $OUTLINE_WINDOW: firstContextSlot(context, ['stageHistory', 'previousStages', 'completedPreviousStages']),
+    $STAGE_OUTLINE: firstContextSlot(context, ['stageHistory', 'previousStages', 'completedPreviousStages']),
+    $CURRENT_STAGE: input.prompt?.trim() ?? '',
+    $VALIDATION_ERRORS: '',
+  };
 }
 
 // ─── V39 default outline system prompt (QA style, upstream `d681465c`) ───────
@@ -1488,6 +1921,214 @@ export function renderOutlineRetryRequest(input: readonly string[] | OutlineVali
   return lines.join('\n');
 }
 
+// ─── Incremental `<fix …/>` repair (CT-13, upstream outline-tags) ───────────
+
+/** One `<fix …/>` instruction replying to {@link renderOutlineRepairRequest}. */
+export interface OutlineFix {
+  /** Stage-level fix (`<fix stage tempo="…"/>`). */
+  readonly stage?: boolean;
+  /** 1-based node number as written by the model (converted to 0-based on apply). */
+  readonly node?: number;
+  /** 1-based turn number within the node as written by the model. */
+  readonly turn?: number;
+  readonly pacing?: string;
+  readonly function?: string;
+  readonly mainlineDelta?: string;
+  readonly timeAdvance?: string;
+  readonly timeAnchor?: string;
+  readonly tempo?: string;
+  readonly role?: string;
+}
+
+function readFixNumber(attributes: string, name: string): number | undefined {
+  const raw: string = readTagAttribute(attributes, [name]);
+  if (!raw.trim()) return undefined;
+  const parsed: number = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Parses every `<fix …/>` / `<fix …>` tag in a repair reply (plus bare `stage` flag). */
+export function parseOutlineFixes(rawText: string): OutlineFix[] {
+  if (typeof rawText !== 'string' || !rawText.trim()) return [];
+  const fixes: OutlineFix[] = [];
+  const pattern: RegExp = /<fix\b([^>]*)>/gi;
+  let match: RegExpExecArray | null = pattern.exec(rawText);
+  while (match !== null) {
+    const attributes: string = match[1] ?? '';
+    const pacingRaw: string = readTagAttribute(attributes, ATTRIBUTE_ALIASES.pacing);
+    const functionRaw: string = readTagAttribute(attributes, ATTRIBUTE_ALIASES.function);
+    const mainlineRaw: string = readTagAttribute(attributes, ATTRIBUTE_ALIASES.mainline);
+    const timeRaw: string = readTagAttribute(attributes, ATTRIBUTE_ALIASES.time);
+    const anchorRaw: string = readTagAttribute(attributes, ATTRIBUTE_ALIASES.anchor);
+    const tempoRaw: string = readTagAttribute(attributes, ['tempo', 'stage_tempo', 'stageTempo']);
+    const roleRaw: string = readTagAttribute(attributes, ['role', 'stage_role', 'stageRole']);
+    const isStage: boolean = /(?:^|\s)stage(?:\s|=|$)/i.test(attributes);
+    const node: number | undefined = readFixNumber(attributes, 'node');
+    const turn: number | undefined = readFixNumber(attributes, 'turn');
+    const fix: {
+      stage?: boolean;
+      node?: number;
+      turn?: number;
+      pacing?: string;
+      function?: string;
+      mainlineDelta?: string;
+      timeAdvance?: string;
+      timeAnchor?: string;
+      tempo?: string;
+      role?: string;
+    } = {};
+    if (isStage) fix.stage = true;
+    if (node !== undefined) fix.node = node;
+    if (turn !== undefined) fix.turn = turn;
+    if (pacingRaw) fix.pacing = pacingRaw;
+    if (functionRaw) fix.function = functionRaw;
+    if (mainlineRaw) fix.mainlineDelta = mainlineRaw;
+    if (timeRaw) fix.timeAdvance = timeRaw;
+    if (anchorRaw) fix.timeAnchor = anchorRaw;
+    if (tempoRaw) fix.tempo = tempoRaw;
+    if (roleRaw) fix.role = roleRaw;
+    if (Object.keys(fix).length > 0) fixes.push(fix);
+    match = pattern.exec(rawText);
+  }
+  return fixes;
+}
+
+function applyFixToBeat(beat: OutlineTurnBeat, fix: OutlineFix): OutlineTurnBeat {
+  const next: { -readonly [K in keyof OutlineTurnBeat]: OutlineTurnBeat[K] } = { ...beat };
+  const rawInvalid: Partial<Record<OutlineTurnFieldName, string>> = { ...(beat.rawInvalid ?? {}) };
+  let invalidChanged = false;
+  const setEnum = <T extends string>(
+    field: OutlineTurnFieldName,
+    raw: string | undefined,
+    kind: OutlineEnumKind,
+    apply: (value: T) => void,
+  ): void => {
+    if (raw === undefined || !raw.trim()) return;
+    const normalized: string | null = normalizeOutlineEnum(kind, raw);
+    if (isOutlineEnumValue(kind, normalized)) {
+      apply(normalized as T);
+      if (rawInvalid[field] !== undefined) {
+        delete rawInvalid[field];
+        invalidChanged = true;
+      }
+    } else if (normalized !== null) {
+      rawInvalid[field] = normalized;
+      invalidChanged = true;
+    }
+  };
+  setEnum<TurnPacing>('pacing', fix.pacing, 'pacing', (value: TurnPacing): void => {
+    next.pacing = value;
+  });
+  setEnum<TurnFunction>('function', fix.function, 'function', (value: TurnFunction): void => {
+    next.function = value;
+  });
+  setEnum<TurnMainlineDelta>('mainlineDelta', fix.mainlineDelta, 'mainline', (value: TurnMainlineDelta): void => {
+    next.mainlineDelta = value;
+    next.mainline = value;
+  });
+  setEnum<TurnTimeAdvance>('timeAdvance', fix.timeAdvance, 'time', (value: TurnTimeAdvance): void => {
+    next.timeAdvance = value;
+    next.time = value;
+  });
+  if (fix.timeAnchor !== undefined && fix.timeAnchor.trim().length > 0) {
+    next.timeAnchor = fix.timeAnchor.trim();
+    next.anchor = fix.timeAnchor.trim();
+  }
+  if (invalidChanged) {
+    if (Object.keys(rawInvalid).length > 0) next.rawInvalid = rawInvalid;
+    else delete next.rawInvalid;
+  }
+  return next;
+}
+
+/**
+ * Applies parsed `<fix …/>` instructions to a planned outline by 1-based
+ * node/turn position (stage fixes set tempo/role). Unknown positions and
+ * unrecognized enum spellings are recorded as `rawInvalid` for the validator.
+ */
+export function applyOutlineFixes(outline: RichStageOutline, fixes: readonly OutlineFix[]): RichStageOutline {
+  if (fixes.length === 0) return outline;
+  let tempo: StageTempo | undefined = outline.tempo ?? outline.stageTempo;
+  let role: StageRole | undefined = outline.role ?? outline.stageRole;
+  const rawInvalid: { tempo?: string; role?: string } = { ...(outline.rawInvalid ?? {}) };
+  let stageInvalidChanged = false;
+
+  const flatTurns: OutlineTurnBeat[] = listOutlineTurns(outline).map((beat: OutlineTurnBeat): OutlineTurnBeat => ({ ...beat }));
+  const nodesHasTurns: boolean = Array.isArray(outline.nodes) && outline.nodes.length > 0 &&
+    outline.nodes.some((node: OutlineNode): boolean => node.turns.length > 0);
+  // Flat index per (node, turn): nodes flatten in order when present.
+  const nodeOffsets: number[] = [];
+  if (nodesHasTurns && outline.nodes !== undefined) {
+    let offset = 0;
+    for (const node of outline.nodes) {
+      nodeOffsets.push(offset);
+      offset += node.turns.length;
+    }
+  }
+
+  for (const fix of fixes) {
+    if (fix.stage === true) {
+      if (fix.tempo !== undefined && fix.tempo.trim()) {
+        const normalized: string | null = normalizeOutlineEnum('tempo', fix.tempo);
+        if (isOutlineEnumValue('tempo', normalized)) {
+          tempo = normalized as StageTempo;
+          if (rawInvalid.tempo !== undefined) { delete rawInvalid.tempo; stageInvalidChanged = true; }
+        } else if (normalized !== null) {
+          rawInvalid.tempo = normalized;
+          stageInvalidChanged = true;
+        }
+      }
+      if (fix.role !== undefined && fix.role.trim()) {
+        const normalized: string | null = normalizeOutlineEnum('role', fix.role);
+        if (isOutlineEnumValue('role', normalized)) {
+          role = normalized as StageRole;
+          if (rawInvalid.role !== undefined) { delete rawInvalid.role; stageInvalidChanged = true; }
+        } else if (normalized !== null) {
+          rawInvalid.role = normalized;
+          stageInvalidChanged = true;
+        }
+      }
+      continue;
+    }
+    if (fix.node === undefined || fix.turn === undefined) continue;
+    const nodeIndex: number = fix.node - 1;
+    const turnIndexWithinNode: number = fix.turn - 1;
+    let flatIndex: number;
+    if (nodeOffsets.length > 0) {
+      const base: number | undefined = nodeOffsets[nodeIndex];
+      if (base === undefined) continue;
+      flatIndex = base + turnIndexWithinNode;
+    } else {
+      flatIndex = turnIndexWithinNode;
+    }
+    const beat: OutlineTurnBeat | undefined = flatTurns[flatIndex];
+    if (beat === undefined) continue;
+    flatTurns[flatIndex] = applyFixToBeat(beat, fix);
+  }
+
+  const nextNodes: OutlineNode[] | undefined = outline.nodes?.map((node: OutlineNode, nodeIndex: number): OutlineNode => {
+    const base: number = nodeOffsets.length > 0 ? (nodeOffsets[nodeIndex] ?? 0) : 0;
+    return {
+      title: node.title,
+      goal: node.goal,
+      turns: node.turns.map((beat: OutlineTurnBeat, turnIndex: number): OutlineTurnBeat => {
+        const fixedBeat: OutlineTurnBeat | undefined = nodeOffsets.length > 0 ? flatTurns[base + turnIndex] : undefined;
+        return fixedBeat !== undefined ? { ...fixedBeat } : { ...beat };
+      }),
+    };
+  });
+
+  const hasRichTurns: boolean = flatTurns.some((beat: OutlineTurnBeat): boolean => beatHasRichData(beat));
+  return {
+    ...outline,
+    ...(tempo !== undefined ? { tempo, stageTempo: tempo } : {}),
+    ...(role !== undefined ? { role, stageRole: role } : {}),
+    ...(stageInvalidChanged && Object.keys(rawInvalid).length > 0 ? { rawInvalid } : {}),
+    ...(outline.turns !== undefined || hasRichTurns ? { turns: flatTurns } : {}),
+    ...(nextNodes !== undefined && nextNodes.length > 0 ? { nodes: nextNodes } : {}),
+  };
+}
+
 /** Renders the cross-stage pacing state injected into the outline prompt (upstream `$PACING_CONTEXT`). */
 export function renderOutlinePacingContext(
   context: StageOutlinePacingContext,
@@ -1537,7 +2178,9 @@ export function validateStageOutline(outline: StageOutline, options?: ValidateSt
   const errors: string[] = [];
   const diagnostics: OutlineFieldDiagnostic[] = [];
   const missing: OutlineMissingField[] = [];
-  const strict: boolean = options?.strict === true || options?.strictPacing === true;
+  const v39Active: boolean =
+    options?.v39Mode === true || options?.v39OutlineMode === true || options?.enforceV39Pacing === true;
+  const strict: boolean = options?.strict === true || options?.strictPacing === true || v39Active;
 
   if (!Number.isInteger(outline.stageIndex) || outline.stageIndex < 0) {
     errors.push('stageIndex must be a non-negative integer');
@@ -1589,6 +2232,51 @@ export function validateStageOutline(outline: StageOutline, options?: ValidateSt
     });
     if (severity === 'error') errors.push(message);
   };
+
+  // Stage-size turn range (CT-14): a real validation error when a size/range
+  // is supplied, or when V39 outline mode is active (default standard range).
+  const explicitRange: ContinuationTurnRange | undefined = options?.turnRange ?? options?.targetTurnRange;
+  const rangeRequested: boolean =
+    explicitRange !== undefined || options?.stageSize !== undefined || v39Active;
+  if (rangeRequested) {
+    let effectiveRange: ContinuationTurnRange | undefined = explicitRange;
+    if (effectiveRange === undefined) {
+      try {
+        effectiveRange = resolveContinuationTurnRange(
+          options?.stageSize,
+          options?.customTurnMin ?? undefined,
+          options?.customTurnMax ?? undefined,
+        );
+      } catch (rangeError) {
+        const message: string = rangeError instanceof Error ? rangeError.message : '阶段规模非法';
+        const detail: string = rangeError instanceof OutlineValidationError ? rangeError.errors.join('; ') : message;
+        pushDiagnostic(
+          'stageSize',
+          'stageSize',
+          'error',
+          `stageSize invalid: ${detail}`,
+          '把阶段规模改成 short（3–5 轮）、standard（6–10 轮）、long（11–20 轮）或 custom（显式整数上下限，1–50）。',
+          options?.stageSize === undefined ? undefined : String(options.stageSize),
+        );
+        effectiveRange = undefined;
+      }
+    }
+    if (
+      effectiveRange !== undefined &&
+      Number.isInteger(outline.targetTurns) &&
+      outline.targetTurns >= 1 &&
+      (outline.targetTurns < effectiveRange.min || outline.targetTurns > effectiveRange.max)
+    ) {
+      pushDiagnostic(
+        'targetTurns',
+        'targetTurns',
+        'error',
+        `targetTurns 超出阶段规模范围：必须在 ${effectiveRange.min} 到 ${effectiveRange.max} 之间（actual: ${outline.targetTurns}）`,
+        `把本阶段的 <turn> 总数调整到 ${effectiveRange.min}-${effectiveRange.max} 轮之间：太少就拆细现有内容，太多就把装不下的部分留给下一个阶段。`,
+        String(outline.targetTurns),
+      );
+    }
+  }
 
   // Stage-level enums.
   if (rich.rawInvalid?.tempo !== undefined || (tempoRuntime !== undefined && !tempoValid)) {
@@ -1739,7 +2427,7 @@ export function validateStageOutline(outline: StageOutline, options?: ValidateSt
 
   // Rhythm rules.
   const pacingRequested: boolean =
-    options?.pacing !== undefined || options?.pacingContext !== undefined || strict || tempoValid;
+    options?.pacing !== undefined || options?.pacingContext !== undefined || strict || tempoValid || v39Active;
   if (pacingRequested && hasRichTurns) {
     const tempo: StageTempo =
       options?.pacing?.tempo ?? (tempoValid ? (tempoRuntime as StageTempo) : 'mixed');
@@ -1811,10 +2499,83 @@ export function parseOutlineFromAiResponse(rawText: string, stageIndex: number):
 
 /**
  * Requests a stage outline from `aiGateway` using the `cont-<sessionId>`
- * namespace, forwarding optional `presetId`, custom `outlinePrompt`, and
- * the cross-stage pacing context (injected into the user section and
- * enforced against the parsed rich outline when provided).
+ * namespace, forwarding optional `presetId`, custom `outlinePrompt` (or
+ * multi-role `promptSegments` rendered with the full planning context), and
+ * the cross-stage pacing context.
+ *
+ * Retry/repair loop (CT-13, upstream planner): transient gateway failures are
+ * retried up to `maxRetries`/`internalAiRetryLimit` (default 3) without
+ * mutating the prefix; validation failures append the raw reply plus
+ * structured diagnostics (`renderOutlineRetryRequest`) to the transcript and
+ * regenerate; after each generation, up to 2 incremental `<fix …/>` repair
+ * rounds fill missing markers before any rethrow.
  */
+function normalizeOutlineRetryLimit(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return DEFAULT_OUTLINE_INTERNAL_AI_RETRY_LIMIT;
+  return Math.max(0, Math.trunc(value));
+}
+
+function normalizeOutlineRepairRounds(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return CONTINUATION_OUTLINE_REPAIR_ROUNDS;
+  return Math.min(CONTINUATION_OUTLINE_REPAIR_ROUNDS, Math.max(0, Math.trunc(value)));
+}
+
+function isAbortLikeOutlineError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) return true;
+  if (error instanceof Error && (error.name === 'AbortError' || /abort/i.test(error.message))) return true;
+  return false;
+}
+
+function mergeOutlinePlanningContext(options: PlanStageOutlineOptions): OutlinePlanningContext {
+  const merged: { -readonly [K in keyof OutlinePlanningContext]: OutlinePlanningContext[K] } = {
+    ...(options.outlineContext ?? {}),
+  };
+  const directKeys: readonly (keyof OutlinePlanningContext)[] = [
+    'storyArc', 'storyArcText', 'storyArcOverview',
+    'worldbookContext', 'worldbookText', 'worldbook',
+    'storyTail', 'recentTurns', 'storyOverview', 'chronicleSummary',
+    'hooksLedger', 'hooksText', 'infoGap', 'infoGapText',
+    'chronology', 'chronologyText', 'constraints', 'activeConstraints',
+    'previousStages', 'completedPreviousStages', 'stageHistory',
+    'completedPrefixTurns', 'completedStagePart', 'replanInstruction',
+    'remainingTurns', 'wordBudget', 'stageWordBudget', 'pacingState',
+    'userRequirements', 'originInstruction', 'userInput',
+  ];
+  for (const key of directKeys) {
+    const value: OutlineContextSlotValue | undefined = options[key] as OutlineContextSlotValue | undefined;
+    if (value !== undefined) merged[key] = value;
+  }
+  if (options.materialsText !== undefined && merged.materialsText === undefined) {
+    merged.materialsText = options.materialsText;
+  }
+  return merged;
+}
+
+function resolvePlannerTurnRange(
+  options: PlanStageOutlineOptions,
+  v39RangeActive: boolean,
+): ContinuationTurnRange | undefined {
+  const explicit: ContinuationTurnRange | undefined = options.turnRange ?? options.targetTurnRange;
+  if (explicit !== undefined) {
+    if (
+      !Number.isInteger(explicit.min) || !Number.isInteger(explicit.max) ||
+      explicit.min < 1 || explicit.max > 50 || explicit.min > explicit.max
+    ) {
+      throw new OutlineValidationError(['自定义轮数范围必须由两个整数构成，且在 1 到 50 之间']);
+    }
+    return { min: explicit.min, max: explicit.max };
+  }
+  if (options.stageSize !== undefined) {
+    return resolveContinuationTurnRange(
+      options.stageSize,
+      options.customTurnMin ?? undefined,
+      options.customTurnMax ?? undefined,
+    );
+  }
+  if (v39RangeActive) return resolveContinuationTurnRange(undefined);
+  return undefined;
+}
+
 export async function planContinuationStageOutline(
   options: PlanStageOutlineOptions,
 ): Promise<RichStageOutline> {
@@ -1822,8 +2583,6 @@ export async function planContinuationStageOutline(
     sessionId,
     stageIndex,
     prompt,
-    materialsText,
-    outlinePrompt,
     presetId,
     aiGateway,
     signal,
@@ -1834,58 +2593,105 @@ export async function planContinuationStageOutline(
     strictPacing,
   } = options;
 
-  const userSections: string[] = [];
-  if (materialsText && materialsText.trim().length > 0) {
-    userSections.push(`## Reference Materials\n${materialsText.trim()}`);
-  }
+  const v39RangeActive: boolean = options.v39Mode === true || options.v39OutlineMode === true;
   const effectivePacingContext: StageOutlinePacingContext | undefined =
     pacingContext ??
     (previousTempo !== undefined || leadingPressureStreak !== undefined
       ? { previousTempo: previousTempo ?? null, leadingPressureStreak: leadingPressureStreak ?? 0 }
       : undefined);
-  if (effectivePacingContext !== undefined) {
-    userSections.push(
-      `## 节奏状态（决定本阶段能选哪些形态、开头还剩多少高压余量）\n${renderOutlinePacingContext(
-        effectivePacingContext,
-        maxConsecutivePressureTurns ?? DEFAULT_MAX_CONSECUTIVE_PRESSURE_TURNS,
-      )}`,
-    );
+  const turnRange: ContinuationTurnRange | undefined = resolvePlannerTurnRange(options, v39RangeActive);
+  const planningContext: OutlinePlanningContext = mergeOutlinePlanningContext(options);
+  const placeholders: Record<string, string> = buildOutlinePlanningPlaceholders({
+    context: planningContext,
+    prompt,
+    materialsText: options.materialsText,
+    ...(effectivePacingContext !== undefined ? { pacingContext: effectivePacingContext } : {}),
+    ...(maxConsecutivePressureTurns !== undefined ? { maxConsecutivePressureTurns } : {}),
+    ...(turnRange !== undefined ? { turnRange } : {}),
+  });
+  for (const [key, value] of Object.entries(options.placeholders ?? {})) {
+    placeholders[key] = value === null || value === undefined ? '' : String(value);
   }
-  userSections.push(`## Planning Request (Stage ${stageIndex})\n${prompt.trim()}`);
-
-  const systemPrompt: string = outlinePrompt?.trim() || DEFAULT_OUTLINE_SYSTEM_PROMPT;
-
-  const messages: AiChatMessage[] = [
-    {
-      role: 'system',
-      content: systemPrompt,
-    },
-    {
-      role: 'user',
-      content: userSections.join('\n\n'),
-    },
-  ];
-
-  const completion = await aiGateway.complete({
-    namespace: `cont-${sessionId}`,
-    role: 'continuation',
-    ...(presetId ? { presetId } : {}),
-    messages,
-    signal,
+  const contextSections: OutlineContextSection[] = renderOutlinePlanningContextSections(planningContext, {
+    ...(effectivePacingContext !== undefined ? { pacingContext: effectivePacingContext } : {}),
+    ...(maxConsecutivePressureTurns !== undefined ? { maxConsecutivePressureTurns } : {}),
+    ...(turnRange !== undefined ? { turnRange } : {}),
   });
 
-  const parsed: RichStageOutline | null = parseOutlineFromAiResponse(completion.content, stageIndex);
-  if (parsed === null) {
-    throw new OutlineValidationError(
-      ['failed to parse stage outline from AI response'],
-      completion.content,
-    );
+  let baseMessages: AiChatMessage[];
+  let trailingPrefill: RenderedContinuationPromptMessageV39 | undefined;
+  const promptSegments: readonly ContinuationPromptSegmentV39[] | undefined =
+    options.promptSegments ?? options.outlinePromptSegments;
+  if (promptSegments !== undefined) {
+    const rendered = renderContinuationPromptSegments(promptSegments, placeholders);
+    const split = extractTrailingPromptPrefill(rendered.messages);
+    trailingPrefill = split.trailingPrefill;
+    baseMessages = split.messages.map((message: RenderedContinuationPromptMessageV39): AiChatMessage => ({
+      role: message.role,
+      content: message.content,
+    }));
+    const renderedBlob: string = baseMessages.map((message: AiChatMessage): string => message.content).join('\n');
+    const extraSections: string[] = [];
+    const materialsTrimmed: string = options.materialsText?.trim() ?? '';
+    if (materialsTrimmed.length > 0 && !renderedBlob.includes(materialsTrimmed)) {
+      extraSections.push(`## Reference Materials\n${materialsTrimmed}`);
+    }
+    for (const section of contextSections) {
+      if (!renderedBlob.includes(section.text)) {
+        extraSections.push(`${section.heading}\n${section.text}`);
+      }
+    }
+    if (extraSections.length > 0) {
+      baseMessages.push({ role: 'user', content: extraSections.join('\n\n') });
+    }
+    const promptTrimmed: string = prompt.trim();
+    if (promptTrimmed.length > 0 && !renderedBlob.includes(promptTrimmed)) {
+      baseMessages.push({ role: 'user', content: `## Planning Request (Stage ${stageIndex})\n${promptTrimmed}` });
+    }
+  } else {
+    const userSections: string[] = [];
+    if (options.materialsText && options.materialsText.trim().length > 0) {
+      userSections.push(`## Reference Materials\n${options.materialsText.trim()}`);
+    }
+    for (const section of contextSections) {
+      userSections.push(`${section.heading}\n${section.text}`);
+    }
+    userSections.push(`## Planning Request (Stage ${stageIndex})\n${prompt.trim()}`);
+    const systemPrompt: string = options.outlinePrompt?.trim() || DEFAULT_OUTLINE_SYSTEM_PROMPT;
+    baseMessages = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userSections.join('\n\n') },
+    ];
   }
 
+  const maxRetries: number = normalizeOutlineRetryLimit(options.maxRetries ?? options.internalAiRetryLimit);
+  const maxRepairRounds: number = normalizeOutlineRepairRounds(options.maxRepairRounds);
+  const retryDelayMs: number = options.retryDelayMs !== undefined
+    ? Math.max(0, options.retryDelayMs)
+    : Math.max(0, options.retryDelaySeconds ?? 0) * 1000;
+  const wait: (ms: number) => Promise<void> = options.wait ??
+    ((ms: number): Promise<void> => new Promise<void>((resolve: () => void): void => { setTimeout(resolve, ms); }));
+
+  const callModel = async (messages: readonly AiChatMessage[]): Promise<string> => {
+    const completion = await aiGateway.complete({
+      namespace: `cont-${sessionId}`,
+      role: 'continuation',
+      ...(presetId ? { presetId } : {}),
+      messages: trailingPrefill !== undefined
+        ? [...messages, { role: trailingPrefill.role, content: trailingPrefill.content }]
+        : [...messages],
+      signal,
+    });
+    return completion.content;
+  };
+
   const hasPacingOptions: boolean =
-    effectivePacingContext !== undefined || maxConsecutivePressureTurns !== undefined || strictPacing === true;
-  const validation: OutlineValidationResult = validateStageOutline(parsed, {
+    effectivePacingContext !== undefined || maxConsecutivePressureTurns !== undefined || strictPacing === true || v39RangeActive;
+  const validatePlanned = (candidate: RichStageOutline): OutlineValidationResult => validateStageOutline(candidate, {
     ...(strictPacing === true ? { strictPacing: true } : {}),
+    ...(options.v39Mode === true ? { v39Mode: true } : {}),
+    ...(options.v39OutlineMode === true ? { v39OutlineMode: true } : {}),
+    ...(turnRange !== undefined ? { turnRange } : {}),
     ...(hasPacingOptions
       ? {
           pacing: {
@@ -1895,40 +2701,109 @@ export async function planContinuationStageOutline(
         }
       : {}),
   });
-  if (!validation.valid) {
-    throw new OutlineValidationError(validation.errors, completion.content, undefined, {
-      ...(validation.diagnostics !== undefined ? { diagnostics: validation.diagnostics } : {}),
-      ...(validation.missing !== undefined ? { missing: validation.missing } : {}),
-    });
+
+  const transcript: AiChatMessage[] = [];
+  let lastError: unknown;
+  let lastRaw = '';
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      const rawText: string = await callModel([...baseMessages, ...transcript]);
+      lastRaw = rawText;
+      const parsed: RichStageOutline | null = parseOutlineFromAiResponse(rawText, stageIndex);
+      if (parsed === null) {
+        throw new OutlineValidationError(['failed to parse stage outline from AI response'], rawText);
+      }
+
+      let planned: RichStageOutline = parsed;
+      let validation: OutlineValidationResult = validatePlanned(planned);
+
+      // Incremental repair: structure is usable but markers are missing —
+      // ask only for the missing `<fix …/>` markers (up to 2 rounds) instead
+      // of regenerating the whole outline right away.
+      const repairTranscript: AiChatMessage[] = [
+        { role: 'assistant', content: rawText.trim() || '(空输出)' },
+      ];
+      let repairRound = 0;
+      while (
+        repairRound < maxRepairRounds &&
+        validation.missing !== undefined &&
+        validation.missing.length > 0
+      ) {
+        repairTranscript.push({ role: 'user', content: renderOutlineRepairRequest(validation.missing) });
+        const reply: string = await callModel([...baseMessages, ...transcript, ...repairTranscript]);
+        repairTranscript.push({ role: 'assistant', content: reply.trim() || '(空输出)' });
+        repairRound += 1;
+        const fixes: OutlineFix[] = parseOutlineFixes(reply);
+        if (fixes.length > 0) {
+          planned = applyOutlineFixes(planned, fixes);
+        } else {
+          const reparsed: RichStageOutline | null = /<node(\s[^>]*)?>/i.test(reply)
+            ? parseOutlineFromAiResponse(reply, stageIndex)
+            : null;
+          if (reparsed === null) break;
+          planned = reparsed;
+          lastRaw = reply;
+        }
+        validation = validatePlanned(planned);
+      }
+
+      if (!validation.valid) {
+        throw new OutlineValidationError(validation.errors, lastRaw, undefined, {
+          ...(validation.diagnostics !== undefined ? { diagnostics: validation.diagnostics } : {}),
+          ...(validation.missing !== undefined ? { missing: validation.missing } : {}),
+        });
+      }
+
+      const beats: string[] = planned.beats.map((b: string): string => b.trim()).filter((b: string): boolean => b.length > 0);
+      const richTurns: OutlineTurnBeat[] | undefined =
+        planned.turns !== undefined
+          ? planned.turns.map((beat: OutlineTurnBeat): OutlineTurnBeat => ({ ...beat, goal: beat.goal.trim() })).filter((beat: OutlineTurnBeat): boolean => beat.goal.length > 0)
+          : undefined;
+      const richNodes: OutlineNode[] | undefined =
+        planned.nodes !== undefined
+          ? planned.nodes.map((node: OutlineNode): OutlineNode => ({
+              title: node.title,
+              goal: node.goal,
+              turns: node.turns
+                .map((beat: OutlineTurnBeat): OutlineTurnBeat => ({ ...beat, goal: beat.goal.trim() }))
+                .filter((beat: OutlineTurnBeat): boolean => beat.goal.length > 0),
+            }))
+          : undefined;
+
+      return {
+        stageIndex,
+        title: planned.title.trim(),
+        goal: planned.goal.trim(),
+        beats,
+        targetTurns: planned.targetTurns,
+        status: 'awaiting_review',
+        ...(planned.tempo !== undefined ? { tempo: planned.tempo, stageTempo: planned.stageTempo ?? planned.tempo } : {}),
+        ...(planned.role !== undefined ? { role: planned.role, stageRole: planned.stageRole ?? planned.role } : {}),
+        ...(planned.timeSpanGoal !== undefined ? { timeSpanGoal: planned.timeSpanGoal } : {}),
+        ...(richTurns !== undefined && richTurns.length > 0 ? { turns: richTurns } : {}),
+        ...(richNodes !== undefined && richNodes.length > 0 ? { nodes: richNodes } : {}),
+      };
+    } catch (error) {
+      if (isAbortLikeOutlineError(error, signal)) throw error;
+      lastError = error;
+      if (attempt >= maxRetries) break;
+      if (error instanceof OutlineValidationError) {
+        transcript.push({ role: 'assistant', content: lastRaw.trim() || '(空输出)' });
+        const feedback: OutlineValidationResult = {
+          valid: false,
+          errors: [...error.errors],
+          ...(error.diagnostics !== undefined ? { diagnostics: [...error.diagnostics] } : {}),
+          ...(error.missing !== undefined ? { missing: [...error.missing] } : {}),
+        };
+        transcript.push({ role: 'user', content: renderOutlineRetryRequest(feedback) });
+      } else if (retryDelayMs > 0) {
+        await wait(retryDelayMs);
+      }
+    }
   }
 
-  const beats: string[] = parsed.beats.map((b: string): string => b.trim()).filter((b: string): boolean => b.length > 0);
-  const richTurns: OutlineTurnBeat[] | undefined =
-    parsed.turns !== undefined
-      ? parsed.turns.map((beat: OutlineTurnBeat): OutlineTurnBeat => ({ ...beat, goal: beat.goal.trim() })).filter((beat: OutlineTurnBeat): boolean => beat.goal.length > 0)
-      : undefined;
-  const richNodes: OutlineNode[] | undefined =
-    parsed.nodes !== undefined
-      ? parsed.nodes.map((node: OutlineNode): OutlineNode => ({
-          title: node.title,
-          goal: node.goal,
-          turns: node.turns
-            .map((beat: OutlineTurnBeat): OutlineTurnBeat => ({ ...beat, goal: beat.goal.trim() }))
-            .filter((beat: OutlineTurnBeat): boolean => beat.goal.length > 0),
-        }))
-      : undefined;
-
-  return {
-    stageIndex,
-    title: parsed.title.trim(),
-    goal: parsed.goal.trim(),
-    beats,
-    targetTurns: parsed.targetTurns,
-    status: 'awaiting_review',
-    ...(parsed.tempo !== undefined ? { tempo: parsed.tempo, stageTempo: parsed.stageTempo ?? parsed.tempo } : {}),
-    ...(parsed.role !== undefined ? { role: parsed.role, stageRole: parsed.stageRole ?? parsed.role } : {}),
-    ...(parsed.timeSpanGoal !== undefined ? { timeSpanGoal: parsed.timeSpanGoal } : {}),
-    ...(richTurns !== undefined && richTurns.length > 0 ? { turns: richTurns } : {}),
-    ...(richNodes !== undefined && richNodes.length > 0 ? { nodes: richNodes } : {}),
-  };
+  if (lastError instanceof OutlineValidationError) throw lastError;
+  if (lastError !== undefined) throw lastError;
+  throw new OutlineValidationError(['failed to parse stage outline from AI response'], lastRaw);
 }

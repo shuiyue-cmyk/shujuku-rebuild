@@ -453,6 +453,12 @@ describe('createUdbAppRuntime (bootstrap-container integration)', () => {
 
     // Continuation bridge is created by the bootstrap and exposed on services.
     expect(runtime.services.continuationBridge).toBeInstanceOf(ContinuationHostGenerationBridge);
+    // W12-A P0-01: the SAME single bridge instance is attached to the
+    // ContinuationDomainService (never a lazily-spawned third bridge).
+    const continuationInternals = runtime.services.continuation as unknown as {
+      getHostGenerationBridge?: () => ContinuationHostGenerationBridge | undefined;
+    };
+    expect(continuationInternals.getHostGenerationBridge?.()).toBe(runtime.services.continuationBridge);
     // Vector domain is the real service backed by the explicit external store.
     expect(runtime.services.vector).toBeInstanceOf(VectorDomainService);
 

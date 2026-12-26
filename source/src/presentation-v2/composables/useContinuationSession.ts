@@ -55,8 +55,28 @@ function stableEntryId(key: string): number {
   return Math.abs(hash) + 1;
 }
 
-function projectSessionLogs(session: ContinuationSessionState): AgentSessionEntry_ACU[] {
+interface ContinuationSessionDomainExtras {
+  getOriginInstruction?: (sessionId: string) => string;
+  subscribeStateChanges?: (listener: (state: ContinuationSessionState) => void) => () => void;
+}
+
+function projectSessionLogs(
+  session: ContinuationSessionState,
+  originInstruction = '',
+): AgentSessionEntry_ACU[] {
   const entries: AgentSessionEntry_ACU[] = [];
+  if (originInstruction.trim()) {
+    entries.push({
+      id: stableEntryId(`${session.sessionId}:user-origin`),
+      at: session.startedAt ?? session.turnLogs[0]?.timestamp ?? 0,
+      kind: 'user_message',
+      title: '你',
+      detail: originInstruction.trim(),
+      agentName: '用户',
+      ok: true,
+      status: 'done',
+    });
+  }
   if (session.turnLogs.length > 0) {
     entries.push({
       id: stableEntryId(`${session.sessionId}:run-started`),
@@ -109,6 +129,17 @@ function projectSessionLogs(session: ContinuationSessionState): AgentSessionEntr
   return entries;
 }
 
+function domainExtras(): ContinuationSessionDomainExtras | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  return bridge.runtime.services.continuation as unknown as ContinuationSessionDomainExtras;
+}
+
+function projectRuntimeSession(session: ContinuationSessionState): AgentSessionEntry_ACU[] {
+  const origin = domainExtras()?.getOriginInstruction?.(session.sessionId)?.trim() ?? '';
+  return projectSessionLogs(session, origin);
+}
+
 function readEntriesFromRuntime(): { entries: AgentSessionEntry_ACU[]; running: boolean } {
   const bridge = getUiBridge();
   if (!bridge) {
@@ -125,7 +156,7 @@ function readEntriesFromRuntime(): { entries: AgentSessionEntry_ACU[]; running: 
   }
   const running = latest.status === 'running' || latest.status === 'stopping_after_inflight';
   return {
-    entries: projectSessionLogs(latest),
+    entries: projectRuntimeSession(latest),
     running,
   };
 }
@@ -135,11 +166,58 @@ export function useContinuationSession() {
   const running = ref(false);
   let active = false;
   let unsubscribe: (() => void) | null = null;
+  let domainUnsubscribe: (() => void) | null = null;
+  const recordedUserMessages: AgentSessionEntry_ACU[] = [];
+  let recordedSeq = 0;
+
+  function mergeRecordedUserMessages(projected: AgentSessionEntry_ACU[]): AgentSessionEntry_ACU[] {
+    if (recordedUserMessages.length === 0) return projected;
+    const projectedUserTexts = new Set(
+      projected.filter(entry => entry.kind === 'user_message').map(entry => entry.detail),
+    );
+    const extras = recordedUserMessages.filter(entry => !projectedUserTexts.has(entry.detail));
+    return [...projected, ...extras].sort((a, b) => a.at - b.at || a.id - b.id);
+  }
+
+  /** Records a user instruction into the live session stream (master logAgentSession user_message). */
+  function recordUserMessage(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    recordedSeq += 1;
+    const at = Date.now();
+    recordedUserMessages.push({
+      id: stableEntryId(`user-recorded:${at}:${recordedSeq}`),
+      at,
+      kind: 'user_message',
+      title: '你',
+      detail: trimmed,
+      agentName: '用户',
+      ok: true,
+      status: 'done',
+    });
+    entries.value = mergeRecordedUserMessages([...entries.value]);
+  }
 
   function sync(): void {
     const state = readEntriesFromRuntime();
-    entries.value = state.entries;
+    entries.value = mergeRecordedUserMessages(state.entries);
     running.value = state.running;
+  }
+
+  function syncFromDomainState(state: ContinuationSessionState): void {
+    const chatId = getCurrentChatId();
+    if (chatId && state.chatId !== null && state.chatId !== chatId) return;
+    entries.value = mergeRecordedUserMessages(projectRuntimeSession(state));
+    running.value = state.status === 'running' || state.status === 'stopping_after_inflight';
+  }
+
+  function subscribeDomainEvents(): void {
+    if (domainUnsubscribe) return;
+    const ext = domainExtras();
+    if (typeof ext?.subscribeStateChanges !== 'function') return;
+    domainUnsubscribe = ext.subscribeStateChanges((state) => {
+      if (active) syncFromDomainState(state);
+    });
   }
 
   function hydrate(): void {
@@ -152,12 +230,14 @@ export function useContinuationSession() {
   }
 
   function rehydrate(): void {
+    recordedUserMessages.length = 0;
     entries.value = [];
     running.value = false;
     hydrate();
   }
 
   function resyncAfterChatMutation(): void {
+    recordedUserMessages.length = 0;
     entries.value = [];
     hydrate();
     // Running state now always reflects the re-read session (never a stale
@@ -184,6 +264,7 @@ export function useContinuationSession() {
     active = true;
     hydrate();
     if (active) sync();
+    subscribeDomainEvents();
     unsubscribe = onContinuationSessionChanged(() => {
       if (active) sync();
     });
@@ -193,7 +274,9 @@ export function useContinuationSession() {
     active = false;
     unsubscribe?.();
     unsubscribe = null;
+    domainUnsubscribe?.();
+    domainUnsubscribe = null;
   });
 
-  return { entries, running, hydrate, rehydrate, resyncAfterChatMutation };
+  return { entries, running, hydrate, rehydrate, resyncAfterChatMutation, recordUserMessage };
 }

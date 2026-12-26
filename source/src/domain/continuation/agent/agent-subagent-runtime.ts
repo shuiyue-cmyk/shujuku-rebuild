@@ -96,6 +96,25 @@ export function isSubagentAllowedToolKind(kind: string): boolean {
   return SUBAGENT_ALLOWED_TOOL_KINDS.includes(kind);
 }
 
+/**
+ * Subagent roles allowed to carry V39 `delta`/`sql` write sets (master
+ * `MATERIAL_WRITER_NAMES` parity): context maintainer, story-arc architect and
+ * web researcher. Writes only execute when the run also opts in via
+ * `allowWrites` (the runner/main loop wires it); otherwise these roles stay
+ * strictly read-only and write attempts are answered with a correction turn.
+ */
+export const SUBAGENT_WRITABLE_AGENT_NAMES: readonly string[] = [
+  'hook-cognition-maintainer',
+  'cognition-maintainer',
+  'maintainer',
+  'arc-architect',
+  'web-researcher',
+] as const;
+
+export function isSubagentWritableAgent(agentName: string): boolean {
+  return SUBAGENT_WRITABLE_AGENT_NAMES.includes(agentName.trim());
+}
+
 const DEFAULT_SUBAGENT_SYSTEM_PROMPT: string = [
   '你是续写链路的子代理，只负责本次派工交代的单一任务，不写正文。',
   '你只能使用只读工具：read（按地址调阅资料）、search（跨域检索）、worldbook_search（世界书检索）、web_search / encyclopedia_search / encyclopedia_read / web_read（出网检索，仅在工具回执可用时）。',
@@ -140,6 +159,14 @@ export interface AgentSubagentRunInput {
   readonly maxTurns?: number;
   readonly prefill?: string;
   readonly onEvent?: (event: AgentSubagentEvent) => void;
+  /**
+   * Opt-in writable subagent mode (P0-05): when true, `write_sql`/`sql_write`
+   * actions and final-contract `sql`/`delta` write sets execute through the
+   * `stageWrite` port instead of being rejected as forbidden. Intended for the
+   * material-writer roles (`isSubagentWritableAgent`); without it the runtime
+   * stays strictly read-only.
+   */
+  readonly allowWrites?: boolean;
 }
 
 export interface AgentSubagentRunResult {
@@ -158,6 +185,10 @@ export interface AgentSubagentRunResult {
   /** Human-readable labels of reads/searches actually executed. */
   readonly expandedReads: readonly string[];
   readonly rejectionReason?: string;
+  /** Write statements committed through the stageWrite port (writable mode; P0-05). */
+  readonly writeStatements?: readonly string[];
+  /** Stage-write receipts (one per executed write statement) in writable mode. */
+  readonly writeReceipts?: readonly string[];
 }
 
 // ─── Tool execution through ports ───────────────────────────────────────────
@@ -321,13 +352,87 @@ function readPayloadText(payload: Record<string, unknown>, key: string): string 
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function parseFinalOutput(raw: string, prefill: string): { summary: string; detail: string; findings: string[] } | null {
+/** Delta module key → restricted-SQL table (runner `parseRestrictedWriteSql` dialect). */
+const DELTA_MODULE_TABLES: Readonly<Record<string, string>> = {
+  hooks: 'hooks',
+  infoGap: 'info_gap',
+  infogap: 'info_gap',
+  constraints: 'constraints',
+  storyArc: 'story_arc',
+  storyarc: 'story_arc',
+  chronology: 'chronology',
+  webRefs: 'web_refs',
+  webrefs: 'web_refs',
+};
+
+function sqlStringLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Converts one V39 delta entry into a payload-INSERT the restricted parser
+ * accepts (`INSERT INTO <table> (id, payload) VALUES ('<id>', '<json>')`).
+ * Returns null for entries without a usable id.
+ */
+function deltaEntryToSql(table: string, entry: Record<string, unknown>): string | null {
+  const id = typeof entry['id'] === 'string' ? entry['id'].trim() : '';
+  if (!id || !table) return null;
+  if (entry['action'] === 'retire') {
+    return `DELETE FROM ${table} WHERE id=${sqlStringLiteral(id)}`;
+  }
+  return `INSERT INTO ${table} (id, payload) VALUES (${sqlStringLiteral(id)}, ${sqlStringLiteral(JSON.stringify(entry))})`;
+}
+
+/**
+ * Extracts executable write statements from a subagent final-contract payload:
+ * explicit `sql` (string or list) wins; otherwise a V39 `delta` object
+ * (upserts under module keys, `*Patches` lists) is converted per entry.
+ * `userRequirements` delta strings become a whole-list payload insert.
+ */
+export function extractSubagentWriteStatements(payload: Record<string, unknown>): string[] {
+  const statements: string[] = [];
+  const pushSqlList = (value: unknown): void => {
+    if (typeof value === 'string' && value.trim()) statements.push(value.trim());
+    else if (Array.isArray(value)) {
+      for (const item of value) {
+        if (typeof item === 'string' && item.trim()) statements.push(item.trim());
+      }
+    }
+  };
+  pushSqlList(payload['sql']);
+  pushSqlList(payload['writeSql']);
+  if (statements.length > 0) return statements;
+
+  const deltaValue: unknown = payload['delta'];
+  if (!deltaValue || typeof deltaValue !== 'object' || Array.isArray(deltaValue)) return statements;
+  const delta = deltaValue as Record<string, unknown>;
+  for (const [key, value] of Object.entries(delta)) {
+    if (key === 'expectedRevisions' || key === 'expected_revision') continue;
+    if (key === 'userRequirements' || key === 'user_requirements') {
+      const values = readTextListLocal(value);
+      if (values.length > 0) {
+        statements.push(`INSERT INTO user_requirements (id, payload) VALUES ('userRequirements', ${sqlStringLiteral(JSON.stringify(values))})`);
+      }
+      continue;
+    }
+    const table = DELTA_MODULE_TABLES[key] ?? DELTA_MODULE_TABLES[key.replace(/Patches$/, '')];
+    if (!table || !Array.isArray(value)) continue;
+    for (const item of value) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const sql = deltaEntryToSql(table, item as Record<string, unknown>);
+      if (sql) statements.push(sql);
+    }
+  }
+  return statements;
+}
+
+function parseFinalOutput(raw: string, prefill: string): { summary: string; detail: string; findings: string[]; writeStatements: string[] } | null {
   let payload: Record<string, unknown>;
   try {
     payload = parseAgentJsonPayload(raw, prefill, ['summary', 'findings', 'detail', 'instruction', 'recommendation', 'verdict']);
   } catch {
     const text = raw.trim();
-    return text ? { summary: text.slice(0, 300), detail: text, findings: [] } : null;
+    return text ? { summary: text.slice(0, 300), detail: text, findings: [], writeStatements: [] } : null;
   }
   const action = readPayloadText(payload, 'action');
   if (action) {
@@ -340,10 +445,11 @@ function parseFinalOutput(raw: string, prefill: string): { summary: string; deta
   const verdict = readPayloadText(payload, 'verdict');
   const detail = readPayloadText(payload, 'detail') || instruction || recommendation || verdict || summary;
   const findings = readTextListLocal(payload.findings);
-  if (!summary && !detail && !findings.length) {
+  const writeStatements = extractSubagentWriteStatements(payload);
+  if (!summary && !detail && !findings.length && writeStatements.length === 0) {
     return null;
   }
-  return { summary: summary || detail.slice(0, 300), detail, findings };
+  return { summary: summary || detail.slice(0, 300), detail, findings, writeStatements };
 }
 
 // ─── Restricted runner ──────────────────────────────────────────────────────
@@ -394,16 +500,47 @@ export async function runContinuationSubagent(input: AgentSubagentRunInput): Pro
   };
   const abortOutcome = (): AgentSubagentOutcome => (timedOut ? 'timeout' : 'aborted');
 
+  const allowWrites = input.allowWrites === true && ports.stageWrite !== undefined;
+  const baseSystemPrompt = input.systemPrompt?.trim() || DEFAULT_SUBAGENT_SYSTEM_PROMPT;
   const messages: AiChatMessage[] = [
-    { role: 'system', content: input.systemPrompt?.trim() || DEFAULT_SUBAGENT_SYSTEM_PROMPT },
+    {
+      role: 'system',
+      content: allowWrites
+        ? `${baseSystemPrompt}\n本派工是资料写入角色：可以用 write_sql 输出一条受限 SQL 写语句（INSERT/UPDATE/DELETE 到 hooks/info_gap/constraints/story_arc/chronology/web_refs/user_requirements），也可以在最终 JSON 里带 sql 数组或 V39 delta 写集；写入会经资料写事务即时保存并回执，未收到 committed 回执不得声称已保存。`
+        : baseSystemPrompt,
+    },
     { role: 'user', content: input.prompt },
   ];
   const granted = new Set<string>();
   const expandedReads: string[] = [];
   const forbiddenActions: string[] = [];
+  const executedWriteStatements: string[] = [];
+  const writeReceipts: string[] = [];
   let iterations = 0;
   let toolRounds = 0;
   let protocolRejections = 0;
+
+  /** Executes write statements through the stageWrite port; returns receipt lines. */
+  const executeWrites = async (statements: readonly string[]): Promise<string[]> => {
+    const receipts: string[] = [];
+    for (const sql of statements) {
+      if (controller.signal.aborted) break;
+      if (!ports.stageWrite) {
+        receipts.push(`写入未执行（stageWrite 端口未装配）：${sql.slice(0, 120)}`);
+        continue;
+      }
+      try {
+        const result = await ports.stageWrite({ sql, role: agentName, source: 'main_write', signal: controller.signal });
+        executedWriteStatements.push(sql);
+        writeReceipts.push(`${result.status}: ${result.message}`);
+        receipts.push(`【写入回执】状态：${result.status}；${result.message}${result.receipt ? `；${result.receipt}` : ''}`);
+      } catch (error) {
+        if (isAbortLike(error, controller.signal)) throw error;
+        receipts.push(`写入失败：${compactAgentProtocolError(error)}`);
+      }
+    }
+    return receipts;
+  };
 
   const finish = (
     outcome: AgentSubagentOutcome,
@@ -424,6 +561,8 @@ export async function runContinuationSubagent(input: AgentSubagentRunInput): Pro
     forbiddenActions: [...forbiddenActions],
     expandedReads: [...expandedReads],
     ...(rejectionReason !== undefined ? { rejectionReason } : {}),
+    ...(executedWriteStatements.length > 0 ? { writeStatements: [...executedWriteStatements] } : {}),
+    ...(writeReceipts.length > 0 ? { writeReceipts: [...writeReceipts] } : {}),
   });
 
   try {
@@ -516,6 +655,41 @@ export async function runContinuationSubagent(input: AgentSubagentRunInput): Pro
         continue;
       }
 
+      // 1b) Writable subagent write action (P0-05): execute through stageWrite.
+      if (allowWrites) {
+        let writeAction: string | null = null;
+        let writeStatements: string[] = [];
+        try {
+          const payload = parseAgentJsonPayload(rawText, prefill, ['action', 'sql', 'delta']);
+          const actionName = readPayloadText(payload, 'action');
+          if (actionName === 'write' || actionName === 'sql_write' || actionName === 'write_sql') {
+            writeAction = actionName;
+            writeStatements = extractSubagentWriteStatements(payload);
+          }
+        } catch {
+          writeAction = null;
+        }
+        if (writeAction) {
+          messages.push({ role: 'assistant', content: rawText });
+          if (writeStatements.length === 0) {
+            messages.push({ role: 'user', content: '写入动作缺少可执行的 sql（或 delta 写集为空）：请给出一条受限 INSERT/UPDATE/DELETE，或在 delta 中列出要保存的条目。' });
+            continue;
+          }
+          try {
+            const receipts = await executeWrites(writeStatements);
+            messages.push({ role: 'user', content: receipts.join('\n') });
+            emit('tool_result', iterations, receipts.join('；'));
+          } catch (error) {
+            if (isAbortLike(error, controller.signal)) {
+              emit('failed', iterations, compactAgentProtocolError(error));
+              return finish(abortOutcome(), `${agentName} 已取消`, '', [], '写入执行被中断（AbortSignal 或超时）');
+            }
+            messages.push({ role: 'user', content: `写入执行失败：${compactAgentProtocolError(error)}。请修正后重新输出。` });
+          }
+          continue;
+        }
+      }
+
       // 2) Forbidden main-only action?
       const forbidden = detectForbiddenSubagentAction(rawText, prefill);
       if (forbidden) {
@@ -543,8 +717,28 @@ export async function runContinuationSubagent(input: AgentSubagentRunInput): Pro
       // 3) Final contract output.
       const final = parseFinalOutput(rawText, prefill);
       if (final) {
+        let detail = final.detail;
+        if (final.writeStatements.length > 0) {
+          if (allowWrites) {
+            try {
+              const receipts = await executeWrites(final.writeStatements);
+              if (receipts.length > 0) {
+                detail = [detail, ...receipts].filter(Boolean).join('\n');
+              }
+            } catch (error) {
+              if (isAbortLike(error, controller.signal)) {
+                emit('failed', iterations, compactAgentProtocolError(error));
+                return finish(abortOutcome(), `${agentName} 已取消`, detail, final.findings, '写入执行被中断（AbortSignal 或超时）');
+              }
+              detail = [detail, `写入执行失败：${compactAgentProtocolError(error)}`].filter(Boolean).join('\n');
+            }
+          } else {
+            // Never silently drop a write set: surface it in the delivered detail.
+            detail = [detail, `【只读模式：以下 ${final.writeStatements.length} 条写入未执行】\n${final.writeStatements.join('\n')}`].filter(Boolean).join('\n');
+          }
+        }
         emit('completed', iterations, final.summary);
-        return finish('completed', final.summary, final.detail, final.findings);
+        return finish('completed', final.summary, detail, final.findings);
       }
 
       // 4) Unrecognized output → correction turn.
@@ -584,10 +778,13 @@ export class ContinuationSubagentRuntime {
   private readonly defaultModelCall: AgentModelCaller | undefined;
   private readonly defaultPorts: AgentToolRuntimePorts | undefined;
 
-  constructor(deps?: { readonly modelCall?: AgentModelCaller; readonly ports?: AgentToolRuntimePorts }) {
+  constructor(deps?: { readonly modelCall?: AgentModelCaller; readonly ports?: AgentToolRuntimePorts; readonly allowWrites?: boolean }) {
     this.defaultModelCall = deps?.modelCall;
     this.defaultPorts = deps?.ports;
+    this.defaultAllowWrites = deps?.allowWrites;
   }
+
+  private readonly defaultAllowWrites: boolean | undefined;
 
   async run(input: AgentSubagentRunInput): Promise<AgentSubagentRunResult> {
     const modelCall = input.modelCall ?? this.defaultModelCall;
@@ -607,6 +804,11 @@ export class ContinuationSubagentRuntime {
         rejectionReason: 'AgentSubagentRunInput.modelCall 与 runtime 默认模型端口均未装配',
       };
     }
-    return runContinuationSubagent({ ...input, modelCall, ports: input.ports ?? this.defaultPorts ?? {} });
+    return runContinuationSubagent({
+      ...input,
+      modelCall,
+      ports: input.ports ?? this.defaultPorts ?? {},
+      ...(input.allowWrites === undefined && this.defaultAllowWrites !== undefined ? { allowWrites: this.defaultAllowWrites } : {}),
+    });
   }
 }

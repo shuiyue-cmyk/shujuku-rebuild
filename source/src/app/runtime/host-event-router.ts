@@ -2721,10 +2721,25 @@ export class HostEventRouter implements IHostEventRouter {
       }
 
       const chatId = capturedChatId ?? undefined;
-      if (this.continuationBridge?.claimsGenerationEnded({ chatId, quietLike: false, dryRun: false })) {
-        const outcome = await this.continuationBridge.onGenerationEnded({ chatId });
+      const continuationAutomaticTrigger = resolvedGenType === 'regenerate' || resolvedGenType === 'agent_resume';
+      if (this.continuationBridge?.claimsGenerationEnded({
+        chatId,
+        quietLike: false,
+        dryRun: false,
+        generationSeq: args.generationSeq,
+        automaticTrigger: continuationAutomaticTrigger,
+      })) {
+        const outcome = await this.continuationBridge.onGenerationEnded({
+          chatId,
+          generationSeq: args.generationSeq,
+          automaticTrigger: continuationAutomaticTrigger,
+        });
         extraMeta['continuationAction'] = outcome.action;
-        if (outcome.action !== 'ignored') {
+        // CT-03 (master init.ts decoupling): a claimed/confirmed continuation
+        // floor must NOT short-circuit post-generation processing — auto-fill,
+        // worldbook/vector sync and content optimization still run below.
+        // Only failed/stopped turns (no valid floor to process) skip it.
+        if (outcome.action === 'retry_scheduled' || outcome.action === 'exhausted' || outcome.action === 'retry_ready') {
           return;
         }
         if (!isScopeCurrent()) {
@@ -4016,6 +4031,8 @@ export class HostEventRouter implements IHostEventRouter {
       chatId: this.host.getChatId() ?? undefined,
       quietLike,
       dryRun: false,
+      generationSeq: seq,
+      automaticTrigger: genType === 'regenerate' || genType === 'agent_resume',
     });
   }
 
@@ -4047,6 +4064,7 @@ export class HostEventRouter implements IHostEventRouter {
     void this.restoreActiveGreenlights();
     void this.continuationBridge?.onGenerationStopped({
       chatId: this.host.getChatId() ?? undefined,
+      generationSeq: this.foregroundGenerationSeq,
     });
   }
 

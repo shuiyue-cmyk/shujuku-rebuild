@@ -178,7 +178,7 @@ describe('W2-G settings schema (P0-5)', () => {
         webResearch: { enabled: true, sources: { baidu: true }, searchProvider: 'duckduckgo', searxngBaseUrl: '' },
       },
     });
-    const domain = new ContinuationDomainService({ aiGateway: createGateway(() => completion('x')), settings });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: createGateway(() => completion('x')), settings });
     const cfg = domain.getRuntimeConfig();
     expect(cfg.outlinePrompt).toContain('OUTLINE-SYS');
     expect(cfg.outlinePrompt).toContain('OUTLINE-USER');
@@ -188,9 +188,11 @@ describe('W2-G settings schema (P0-5)', () => {
     expect(cfg.apiPresetMode).toBe('follow_current');
     expect(domain.resolveAgentPresetId('outline')).toBe('outline-preset');
     expect(domain.resolveAgentPresetId('main')).toBe('main-preset');
-    expect(cfg.webResearch.effectiveEnabled).toBe(false);
+    // CT-11 (master parity): baidu + non-SearXNG only disable those
+    // channels; the default-on Moegirl/Wikipedia sources keep research usable.
+    expect(cfg.webResearch.effectiveEnabled).toBe(true);
     expect(cfg.webResearch.unsupportedReasons.join(' ')).toContain('百度');
-    expect(cfg.webResearch.unsupportedReasons.join(' ')).toContain('SearXNG');
+    expect(cfg.webResearch.unsupportedReasons.join(' ')).toContain('通用网页搜索');
     domain.dispose();
   });
 
@@ -209,7 +211,7 @@ describe('W2-G persistence (P0-2)', () => {
     const { host, messages } = makeFakeHost('chat-A');
     const { clock } = createClock();
     const gateway = createGateway(() => completion('directive'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway, host, clock });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, host, clock });
     const session = domain.createSession({
       chatId: 'chat-A',
       seedOutlines: [makeOutline(0)],
@@ -224,7 +226,7 @@ describe('W2-G persistence (P0-2)', () => {
     const extra = messages[0]?.['extra'] as Record<string, unknown>;
     expect(extra[CONTINUATION_CHAT_EXTRA_KEY]).toBeDefined();
 
-    const restored = new ContinuationDomainService({ aiGateway: gateway, host, clock });
+    const restored = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, host, clock });
     const loaded = restored.loadFromHost('chat-A');
     expect(loaded.sessionsLoaded).toBe(1);
     expect(loaded.materialsLoaded).toBe(1);
@@ -238,7 +240,7 @@ describe('W2-G persistence (P0-2)', () => {
   it('clearAll(chatId) is scoped to one chat (P1-8)', async () => {
     const { host } = makeFakeHost('chat-A');
     const gateway = createGateway(() => completion('x'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway, host });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, host });
     domain.createSession({ chatId: 'chat-A' });
     const b = domain.createSession({ chatId: 'chat-B' });
     domain.upsertMaterial({ id: 'mB', moduleKey: 'hooks', title: 't', content: 'c', updatedAt: 1 }, 'chat-B');
@@ -255,7 +257,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
   it('confirmOutlineAndContinue validates then actually runs multi-stage to completion', async () => {
     const { clock } = createClock();
     const gateway = createGateway(() => completion('writer directive'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway, clock });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, clock });
     const session = domain.createSession({
       chatId: 'c1',
       seedOutlines: [makeOutline(0, 1), makeOutline(1, 1)],
@@ -272,7 +274,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
 
   it('approveOutline rejects invalid outlines and stale revisions', () => {
     const gateway = createGateway(() => completion('x'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway });
     const session = domain.createSession({ chatId: 'c1', seedOutlines: [makeOutline(0)] });
     expect(() =>
       domain.approveOutline(session.sessionId, {
@@ -286,7 +288,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
   it('per-run automatic-stage cap pauses, then confirm+continue finishes later stages', async () => {
     const settings = makeSettingsDomain({ continuationSettings: { maxAutomaticStages: 1 } });
     const gateway = createGateway(() => completion('directive'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway, settings });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, settings });
     const session = domain.createSession({
       chatId: 'c1',
       seedOutlines: [makeOutline(0, 1), makeOutline(1, 1)],
@@ -308,7 +310,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
         customStoryArcVolumeCount: 7,
       },
     });
-    const domain = new ContinuationDomainService({
+    const domain = new ContinuationDomainService({ agenticMode: false,
       aiGateway: createGateway(() => completion('x')),
       settings,
     });
@@ -319,7 +321,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
 
   it('non-retryable exhausted executor results are not resent by the runner (P0-7)', async () => {
     const gateway = createGateway(() => completion('directive'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway, maxRetriesPerTurn: 3 });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, maxRetriesPerTurn: 3 });
     const session = domain.createSession({ chatId: 'c1', seedOutlines: [makeOutline(0, 2)] });
     let calls = 0;
     const final = await domain.confirmOutlineAndContinue(session.sessionId, async () => {
@@ -339,7 +341,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
       return completion('recovered directive');
     });
     const settings = makeSettingsDomain({ continuationSettings: { internalAiRetryLimit: 2 } });
-    const domain = new ContinuationDomainService({ aiGateway: gateway, settings });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, settings });
     const session = domain.createSession({ chatId: 'c1', seedOutlines: [makeOutline(0, 1)] });
     const final = await domain.confirmOutlineAndContinue(session.sessionId, async () => ({ ok: true }));
     expect(final.status).toBe('completed');
@@ -347,7 +349,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
     domain.dispose();
   });
 
-  it('submitUserInstruction pauses a running task before replanning; completed sessions reject (P1-4)', async () => {
+  it('submitUserInstruction pauses a running task before replanning; completed sessions accept a follow-up stage (P1-4/CT-16)', async () => {
     const gateway = createGateway((req) => {
       const text = req.messages.map((m) => m.content).join('\n');
       if (text.includes('规划') || text.includes('Planning')) {
@@ -355,7 +357,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
       }
       return completion('directive');
     });
-    const domain = new ContinuationDomainService({ aiGateway: gateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway });
     const session = domain.createSession({ chatId: 'c1', seedOutlines: [makeOutline(0, 3)] });
     domain.approveOutline(session.sessionId);
 
@@ -372,11 +374,15 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
     release({ ok: true });
     const [result] = await Promise.all([submitted, runPromise.catch(() => undefined)]);
     expect(result.action).toBe('planned');
-    expect(domain.getSession(session.sessionId)?.outlines.length).toBe(2);
+    // CT-16: the directive revises the CURRENT stage in place (no disconnected append).
+    expect(domain.getSession(session.sessionId)?.outlines.length).toBe(1);
 
     const done = domain.createSession({ chatId: 'c2', seedOutlines: [makeOutline(0, 1)] });
     await domain.confirmOutlineAndContinue(done.sessionId, async () => ({ ok: true }));
-    await expect(domain.submitUserInstruction(done.sessionId, 'more')).rejects.toThrow(/create a new session/);
+    // P0-06: follow-up text on a completed session starts a new stage.
+    const followUp = await domain.submitUserInstruction(done.sessionId, 'more');
+    expect(followUp.action).toBe('planned');
+    expect(followUp.session.outlines.length).toBe(2);
     domain.dispose();
   });
 
@@ -384,7 +390,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
     const gateway = createGateway(() =>
       completion(JSON.stringify({ title: 'Replanned', goal: 'g', beats: ['b'], targetTurns: 1 })),
     );
-    const domain = new ContinuationDomainService({ aiGateway: gateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway });
     const session = domain.createSession({ chatId: 'c1', originInstruction: '主角必须在十章内回城' });
     const outline = await domain.replanRemaining(session.sessionId);
     expect(outline.title).toBe('Replanned');
@@ -395,7 +401,7 @@ describe('W2-G execution flow (P0-1, P1-3, P1-4, P1-6, P1-14)', () => {
 describe('W2-G materials snapshot & repair (P0-6, P1-7)', () => {
   it('snapshot always carries materialCompletion/pendingFixes; "[]" is pending not complete', () => {
     const gateway = createGateway(() => completion('x'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway });
     domain.createSession({ chatId: 'c1' });
     domain.upsertMaterial(
       { id: 'module:hooks', moduleKey: 'hooks', title: '伏笔', content: '[]', updatedAt: 1 },
@@ -413,7 +419,7 @@ describe('W2-G materials snapshot & repair (P0-6, P1-7)', () => {
 
   it('repair writes canonical module:<key> JSON and replaces legacy repair_* records', async () => {
     const gateway = createGateway(() => completion('自动补足的资料正文'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway });
     const session = domain.createSession({ chatId: 'c1', seedOutlines: [makeOutline(0)] });
     domain.upsertMaterial(
       { id: 'repair_hooks_123', moduleKey: 'hooks', title: 'old', content: 'legacy text', updatedAt: 1 },
@@ -517,7 +523,7 @@ describe('W2-G bridge TDZ / attachability (P0-3, P0-7)', () => {
 
 describe('W2-G abandon/recreate + web guard (P2-8, P0-4)', () => {
   it('abandonAndCreateNewSession carries the origin instruction into the fresh session', () => {
-    const domain = new ContinuationDomainService({ aiGateway: createGateway(() => completion('x')) });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: createGateway(() => completion('x')) });
     const old = domain.createSession({ chatId: 'c1', originInstruction: '主角回城' });
     const fresh = domain.abandonAndCreateNewSession(old.sessionId);
     expect(domain.getSession(old.sessionId)?.status).toBe('abandoned');
@@ -526,14 +532,19 @@ describe('W2-G abandon/recreate + web guard (P2-8, P0-4)', () => {
     domain.dispose();
   });
 
-  it('web provider is never called when the TT guard rejects the channel', async () => {
+  it('web provider is never called when the TT guard rejects the channel (CT-11: only when NO channel is usable)', async () => {
     const provider = vi.fn(async () => 'web text');
     const settings = makeSettingsDomain({
       continuationSettings: {
-        webResearch: { enabled: true, sources: { baidu: true }, searchProvider: 'duckduckgo', searxngBaseUrl: '' },
+        webResearch: {
+          enabled: true,
+          sources: { moegirl: false, wikipediaZh: false, wikipediaEn: false, baidu: true },
+          searchProvider: 'duckduckgo',
+          searxngBaseUrl: '',
+        },
       },
     });
-    const domain = new ContinuationDomainService({
+    const domain = new ContinuationDomainService({ agenticMode: false,
       aiGateway: createGateway(() => completion('directive')),
       settings,
       webResearchProvider: provider,

@@ -1269,7 +1269,33 @@ export interface AgentRecordRunCacheRequest {
 export interface AgentCheckPromptDriftRequest {
   readonly systemPrompt: string;
   readonly iteration: number;
+  /** Drift scope (e.g. `main` vs `composer`); distinct prompt families never share a scope (CT-31). */
+  readonly scope?: string;
   readonly signal?: AbortSignal;
+}
+
+/** One fixed opening-workflow step outcome (CT-05/P0-05 master workflow parity). */
+export interface AgentOpeningWorkflowStep {
+  readonly agentName: string;
+  readonly status: 'ok' | 'failed' | 'skipped' | 'no_change';
+  readonly summary: string;
+}
+
+/** Request handed to the host-supplied fixed opening workflow at `open_round`. */
+export interface AgentOpeningWorkflowRequest {
+  readonly focus: string;
+  readonly summary: string;
+  readonly dispatchWebResearcher: boolean;
+  readonly iteration?: number;
+  readonly signal?: AbortSignal;
+}
+
+/** Result of the fixed opening workflow: a composed instruction ready for the host turn. */
+export interface AgentOpeningWorkflowResult {
+  readonly instruction: string;
+  readonly summary?: string;
+  readonly steps?: readonly AgentOpeningWorkflowStep[];
+  readonly constraints?: AgentConstraintsDelta | null;
 }
 
 export interface AgentCheckPromptDriftResult {
@@ -1299,6 +1325,13 @@ export interface AgentToolRuntimePorts {
   readonly recordRunCache?: (request: AgentRecordRunCacheRequest) => Promise<void> | void;
   readonly checkPromptDrift?: (request: AgentCheckPromptDriftRequest) => Promise<AgentCheckPromptDriftResult>;
   readonly summarizeHandoff?: (request: AgentSummarizeHandoffRequest) => Promise<string>;
+  /**
+   * Fixed opening workflow (master `agent-workflow.ts` parity): when present,
+   * `open_round` runs context maintenance → storyArc → planning → instruction
+   * composition → final review (→ web research when dispatched) through this
+   * port instead of forwarding the bare `focus` text to the host.
+   */
+  readonly runOpeningWorkflow?: (request: AgentOpeningWorkflowRequest) => Promise<AgentOpeningWorkflowResult>;
 }
 
 // ─── V39 default prompts (ported from agent-default-prompts-v39.ts) ─────────

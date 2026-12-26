@@ -157,6 +157,10 @@ export interface ContinuationWebResearchProviderDeps extends ContinuationWebRese
    */
   readonly sources?: readonly string[];
   readonly blockedDomains?: string;
+  /** Per-provider tool-round cap across invocations (CT-29); 0/unset = unlimited. */
+  readonly maxToolRounds?: number;
+  /** Per-provider fetched-page cap across invocations (CT-29); 0/unset = unlimited. */
+  readonly maxPages?: number;
   readonly pageCharLimit?: number;
   readonly hostOrigin?: string;
   /** Fallback abort signal used when the provider is called without one. */
@@ -330,6 +334,121 @@ export function evaluateWebUrlPolicy(rawUrl: string, blockedDomains: readonly st
  * documented self-hosted setup and is allowed; everything else follows the
  * generic web URL policy.
  */
+/** Live web-research budget settings (CT-29): rounds/pages caps + blocked domains. */
+export interface ContinuationWebResearchBudgetSettings {
+  readonly maxToolRounds?: number;
+  readonly maxPages?: number;
+  readonly blockedDomains?: string | readonly string[];
+}
+
+/**
+ * Stateful per-run web budget (CT-29): counts tool rounds and fetched pages
+ * and applies the blocked-domain policy. `0`/unset means unlimited for that
+ * dimension. The runner consumes one round per web tool execution and one
+ * page per encyclopedia/web page read.
+ */
+export class ContinuationWebResearchBudget {
+  private readonly maxToolRounds: number;
+  private readonly maxPages: number;
+  private readonly blockedDomains: readonly string[];
+  private roundsUsed = 0;
+  private pagesUsed = 0;
+
+  constructor(settings: ContinuationWebResearchBudgetSettings = {}) {
+    this.maxToolRounds = settings.maxToolRounds !== undefined && Number.isFinite(settings.maxToolRounds)
+      ? Math.max(0, Math.floor(settings.maxToolRounds))
+      : 0;
+    this.maxPages = settings.maxPages !== undefined && Number.isFinite(settings.maxPages)
+      ? Math.max(0, Math.floor(settings.maxPages))
+      : 0;
+    const raw = settings.blockedDomains;
+    this.blockedDomains = Array.isArray(raw)
+      ? parseBlockedDomains((raw as readonly string[]).join(' '))
+      : parseBlockedDomains(typeof raw === 'string' ? raw : '');
+  }
+
+  get rounds(): number {
+    return this.roundsUsed;
+  }
+
+  get pages(): number {
+    return this.pagesUsed;
+  }
+
+  get limits(): { readonly maxToolRounds: number; readonly maxPages: number; readonly blockedDomains: readonly string[] } {
+    return { maxToolRounds: this.maxToolRounds, maxPages: this.maxPages, blockedDomains: this.blockedDomains };
+  }
+
+  /** Host of `rawUrl` is blocked (or the URL is malformed); empty input is not blocked. */
+  isBlockedUrl(rawUrl: string): boolean {
+    const trimmed = String(rawUrl ?? '').trim();
+    if (!trimmed) return false;
+    let host = '';
+    try {
+      host = new URL(trimmed).hostname.toLowerCase();
+    } catch {
+      return true;
+    }
+    return this.blockedDomains.some((blocked: string): boolean => host === blocked || host.endsWith(`.${blocked}`));
+  }
+
+  /** Consumes one tool round; false when `maxToolRounds` is exhausted. */
+  tryConsumeRound(): boolean {
+    if (this.maxToolRounds > 0 && this.roundsUsed >= this.maxToolRounds) return false;
+    this.roundsUsed += 1;
+    return true;
+  }
+
+  /** Consumes one fetched page; false when `maxPages` is exhausted. */
+  tryConsumePage(): boolean {
+    if (this.maxPages > 0 && this.pagesUsed >= this.maxPages) return false;
+    this.pagesUsed += 1;
+    return true;
+  }
+
+  reset(): void {
+    this.roundsUsed = 0;
+    this.pagesUsed = 0;
+  }
+}
+
+/** Normalized routing of one agent web tool call (CT-29 accurate dispatch). */
+export interface ContinuationWebToolRoute {
+  readonly kind: 'encyclopedia_search' | 'encyclopedia_read' | 'web_search' | 'web_read';
+  /** Search query / read title / read URL, per kind. */
+  readonly query: string;
+  /** Requested encyclopedia sources for `encyclopedia_search` ([] = provider default). */
+  readonly sources: readonly string[];
+  /** Requested encyclopedia source for `encyclopedia_read` ('' for other kinds). */
+  readonly source: string;
+  /** Target URL for `web_read` ('' for other kinds). */
+  readonly url: string;
+  /** Whether this tool fetches a full page (counts against `maxPages`). */
+  readonly isPageRead: boolean;
+}
+
+/** Derives the accurate route for an agent web tool call without touching the network. */
+export function resolveContinuationWebToolRoute(tool: {
+  readonly kind: string;
+  readonly query?: string;
+  readonly sources?: readonly string[];
+  readonly source?: string;
+  readonly title?: string;
+  readonly url?: string;
+}): ContinuationWebToolRoute {
+  switch (tool.kind) {
+    case 'encyclopedia_search':
+      return { kind: 'encyclopedia_search', query: String(tool.query ?? '').trim(), sources: tool.sources ?? [], source: '', url: '', isPageRead: false };
+    case 'encyclopedia_read':
+      return { kind: 'encyclopedia_read', query: String(tool.title ?? '').trim(), sources: [], source: String(tool.source ?? '').trim(), url: '', isPageRead: true };
+    case 'web_read':
+      return { kind: 'web_read', query: String(tool.url ?? '').trim(), sources: [], source: '', url: String(tool.url ?? '').trim(), isPageRead: true };
+    case 'web_search':
+    default:
+      return { kind: 'web_search', query: String(tool.query ?? '').trim(), sources: [], source: '', url: '', isPageRead: false };
+  }
+}
+
 export function evaluateSearxngBaseUrlPolicy(rawBaseUrl: string): string | null {
   const trimmed: string = String(rawBaseUrl ?? '').trim();
   let host = '';
@@ -687,6 +806,11 @@ export function createContinuationWebResearchProvider(
     : DEFAULT_WEB_PAGE_CHAR_LIMIT;
   const searxngBaseUrl: string = deps.searxngBaseUrl ?? '';
   const searchProvider: string = deps.searchProvider ?? 'searxng';
+  const webBudget = new ContinuationWebResearchBudget({
+    ...(deps.maxToolRounds !== undefined ? { maxToolRounds: deps.maxToolRounds } : {}),
+    ...(deps.maxPages !== undefined ? { maxPages: deps.maxPages } : {}),
+    ...(deps.blockedDomains !== undefined ? { blockedDomains: deps.blockedDomains } : {}),
+  });
 
   const resolveSources = (): { encyclopedia: ContinuationEncyclopediaSource[]; searxng: boolean } => {
     if (deps.sources === undefined) {
@@ -720,11 +844,19 @@ export function createContinuationWebResearchProvider(
     for (const source of encyclopedia) {
       throwIfAborted(effectiveSignal);
       const label: string = CONTINUATION_ENCYCLOPEDIA_SOURCE_LABELS[source];
+      if (!webBudget.tryConsumeRound()) {
+        blocks.push(`## ${label}：检索轮次已达上限（maxToolRounds=${webBudget.limits.maxToolRounds}），本次未执行`);
+        continue;
+      }
       try {
         const searched: { candidates: ContinuationEncyclopediaCandidate[]; note: string } = await client.searchEncyclopedia(source, trimmed, effectiveSignal);
         const top: ContinuationEncyclopediaCandidate | undefined = searched.candidates[0];
         if (!top) {
           blocks.push(`## ${label}：无结果${searched.note ? `（${searched.note}）` : ''}`);
+          continue;
+        }
+        if (!webBudget.tryConsumePage()) {
+          blocks.push(`## ${label}：读取页数已达上限（maxPages=${webBudget.limits.maxPages}），未精读「${top.title}」\n${top.url}`);
           continue;
         }
         const page: ContinuationFetchedPage = await client.readEncyclopedia(source, top.title, pageCharLimit, effectiveSignal);
@@ -753,10 +885,11 @@ export function createContinuationWebResearchProvider(
           },
           effectiveSignal,
         );
-        if (searched.hits.length === 0) {
+        const visibleHits = searched.hits.filter((hit: ContinuationWebSearchHit): boolean => !webBudget.isBlockedUrl(hit.url));
+        if (visibleHits.length === 0) {
           blocks.push(`## SearXNG：无结果${searched.note ? `（${searched.note}）` : ''}`);
         } else {
-          const lines: string[] = searched.hits.map((hit: ContinuationWebSearchHit): string => `- ${hit.title}\n  ${hit.url}${hit.snippet ? `\n  ${hit.snippet}` : ''}`);
+          const lines: string[] = visibleHits.map((hit: ContinuationWebSearchHit): string => `- ${hit.title}\n  ${hit.url}${hit.snippet ? `\n  ${hit.snippet}` : ''}`);
           blocks.push(`## SearXNG 搜索结果\n${lines.join('\n')}`);
         }
       } catch (error) {

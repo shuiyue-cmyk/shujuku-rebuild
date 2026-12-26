@@ -370,7 +370,7 @@ function buildRejectionReport(
  * reads past the ceiling). Also tracks read keys for read-before-write.
  */
 export class AgentReadGate {
-  private readonly config: ReadGateConfig;
+  private config: ReadGateConfig;
   private readonly countTokens: ReadGateTokenCounter | undefined;
   private readonly readKeys = new Set<string>();
   private granted = 0;
@@ -378,6 +378,36 @@ export class AgentReadGate {
   constructor(config: ReadGateConfig, countTokens?: ReadGateTokenCounter) {
     this.config = config;
     this.countTokens = countTokens;
+  }
+
+  /** Current gate config (CT-22 resume diagnostics). */
+  getConfig(): ReadGateConfig {
+    return this.config;
+  }
+
+  /**
+   * Replaces the gate config in place while preserving every read key and the
+   * granted-token counter, so a resumed run can pick up fresh settings
+   * (per-turn `getSettings()`) without losing its budget lineage (CT-22).
+   */
+  updateConfig(config: ReadGateConfig): this {
+    this.config = config;
+    return this;
+  }
+
+  /**
+   * Restores read keys + granted counter from a previous gate snapshot
+   * (CT-22 resume). Additive: existing keys are kept, granted only grows.
+   */
+  restoreState(readKeys: readonly string[], grantedTokens: number): this {
+    for (const key of readKeys) {
+      const trimmed = key.trim();
+      if (trimmed) this.readKeys.add(trimmed);
+    }
+    if (Number.isFinite(grantedTokens) && grantedTokens > this.granted) {
+      this.granted = Math.floor(grantedTokens);
+    }
+    return this;
   }
 
   getBudget(): ReadBudgetResolution {

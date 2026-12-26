@@ -555,8 +555,20 @@ function applyAgentChannel(role: AgentChannelRole, value: string): void {
 }
 
 function cloneSettings(settings: ContinuationSettings_ACU): ContinuationSettings_ACU {
+  // Numeric UbInputs must never receive null (their model is string|number):
+  // seed the custom-range fields with the standard-range defaults for
+  // display; normalizeSettingsDraft still persists null when the matching
+  // mode is not 'custom'.
+  const volumePlan = (['short', 'medium', 'long', 'custom'] as const)
+    .includes(settings.storyArcVolumePlan as 'short' | 'medium' | 'long' | 'custom')
+    ? settings.storyArcVolumePlan
+    : 'medium';
   return {
     ...settings,
+    storyArcVolumePlan: volumePlan,
+    customTurnMin: settings.customTurnMin ?? 6,
+    customTurnMax: settings.customTurnMax ?? 10,
+    customStoryArcVolumeCount: settings.customStoryArcVolumeCount ?? 12,
     contextExtractRules: settings.contextExtractRules.map(rule => ({ ...rule })),
     contextExcludeRules: settings.contextExcludeRules.map(rule => ({ ...rule })),
     agentRunBudget: { ...settings.agentRunBudget },
@@ -642,12 +654,15 @@ function ensureCurrentDraftChat(): boolean {
   return false;
 }
 
-/** 会话发送：没有任务时创建任务；运行中会打断当前迭代并带着这句话重新开始。 */
+/** 会话发送：没有任务时创建任务；运行中由领域层排队/打断迭代处理这句话（不静默强停宿主正文）。 */
 async function sendMessage(text: string): Promise<void> {
   if (!ensureCurrentDraftChat()) return;
   if (messageSending.value) return;
   if (!runtime.task.value && !(await confirmFirstSendRpmWarning())) return;
   if (messageSending.value) return;
+  // Record the user's own message into the live session stream immediately,
+  // so it stays visible while the domain queues/replans around it.
+  session.recordUserMessage?.(text);
   messageSending.value = true;
   try {
     const accepted = await runtime.sendAgentMessage(text);

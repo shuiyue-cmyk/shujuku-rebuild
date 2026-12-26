@@ -140,6 +140,72 @@ export function applyContinuationContextRules(
   return result;
 }
 
+function normalizeContinuationContextRuleLists(
+  rulesOrExtract: readonly ContinuationContextRule[] | ContinuationContextRulesOptions,
+  excludeRulesArg: readonly ContinuationContextRule[],
+): { readonly extractRules: readonly ContinuationContextRule[]; readonly excludeRules: readonly ContinuationContextRule[] } {
+  if (Array.isArray(rulesOrExtract)) {
+    return { extractRules: rulesOrExtract, excludeRules: excludeRulesArg };
+  }
+  const options = rulesOrExtract as ContinuationContextRulesOptions;
+  return {
+    extractRules: options.extractRules ?? options.contextExtractRules ?? [],
+    excludeRules: options.excludeRules ?? options.contextExcludeRules ?? [],
+  };
+}
+
+/** Rules bundle accepted by {@link applyContinuationContextRulesToTexts} (settings names included). */
+export interface ContinuationContextRulesOptions {
+  readonly extractRules?: readonly ContinuationContextRule[];
+  readonly excludeRules?: readonly ContinuationContextRule[];
+  readonly contextExtractRules?: readonly ContinuationContextRule[];
+  readonly contextExcludeRules?: readonly ContinuationContextRule[];
+}
+
+/**
+ * Applies continuation `contextExtractRules` / `contextExcludeRules` to every
+ * string field of a text carrier (CT-30) — not just material blocks, but also
+ * story prose (`storyText`/`storyProse`/`storyTail`) and worldbook scan text
+ * (`worldbookText`/`worldbookScanText`). Non-string fields pass through
+ * untouched and the input object is never mutated.
+ */
+export function applyContinuationContextRulesToTexts<T extends object>(
+  texts: T,
+  rulesOrExtract: readonly ContinuationContextRule[] | ContinuationContextRulesOptions = [],
+  excludeRulesArg: readonly ContinuationContextRule[] = [],
+): T {
+  if (texts === null || typeof texts !== 'object') return texts;
+  const { extractRules, excludeRules } = normalizeContinuationContextRuleLists(rulesOrExtract, excludeRulesArg);
+  if (extractRules.length === 0 && excludeRules.length === 0) return texts;
+  const source: Record<string, unknown> = texts as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...source };
+  for (const key of Object.keys(out)) {
+    const value: unknown = out[key];
+    if (typeof value === 'string') {
+      out[key] = applyContinuationContextRules(value, extractRules, excludeRules);
+    }
+  }
+  return out as T;
+}
+
+/** Alias emphasizing the story-prose + worldbook-scan use case (CT-30). */
+export const applyContinuationContextRulesToStoryProseAndWorldbook: typeof applyContinuationContextRulesToTexts =
+  applyContinuationContextRulesToTexts;
+
+/** Alias of {@link applyContinuationContextRulesToTexts}. */
+export const applyContextRulesToContinuationTexts: typeof applyContinuationContextRulesToTexts =
+  applyContinuationContextRulesToTexts;
+
+/** Applies context rules to a list of texts (e.g. per-floor story prose), preserving order. */
+export function applyContinuationContextRulesToTextList(
+  texts: readonly string[],
+  rulesOrExtract: readonly ContinuationContextRule[] | ContinuationContextRulesOptions = [],
+  excludeRulesArg: readonly ContinuationContextRule[] = [],
+): string[] {
+  const { extractRules, excludeRules } = normalizeContinuationContextRuleLists(rulesOrExtract, excludeRulesArg);
+  return texts.map((text: string): string => applyContinuationContextRules(text, extractRules, excludeRules));
+}
+
 export interface FormatCatalogSummaryOptions {
   readonly maxRowsPerSheet?: number;
   readonly maxCellChars?: number;
@@ -540,6 +606,15 @@ export class ContinuationMaterialStore {
     options?: FormatCatalogSummaryOptions,
   ): string {
     return formatReadOnlyCatalogSummary(catalog, options);
+  }
+
+  /** Instance convenience wrapper over {@link applyContinuationContextRulesToTexts} (CT-30). */
+  applyContextRulesToTexts<T extends object>(
+    texts: T,
+    rulesOrExtract: readonly ContinuationContextRule[] | ContinuationContextRulesOptions = [],
+    excludeRules: readonly ContinuationContextRule[] = [],
+  ): T {
+    return applyContinuationContextRulesToTexts(texts, rulesOrExtract, excludeRules);
   }
 
   /**

@@ -364,6 +364,29 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   const eventRouterRef: { current: HostEventRouter | null } = { current: null };
   let continuationBridgeRef: ContinuationHostGenerationBridge | null = null;
 
+  // P0-01: exactly ONE ContinuationHostGenerationBridge per runtime, shared by
+  // ContinuationDomainService and HostEventRouter (master continuation-runtime
+  // parity). The domain executor must never lazily spawn its own bridge.
+  interface ContinuationBridgeAttachable {
+    attachHostGenerationBridge?(bridge: ContinuationHostGenerationBridge): void;
+    getHostGenerationBridge?(): ContinuationHostGenerationBridge | undefined;
+  }
+  const attachContinuationBridge = (domain: unknown, bridge: ContinuationHostGenerationBridge): void => {
+    const attachable = domain as ContinuationBridgeAttachable | null;
+    if (attachable && typeof attachable.attachHostGenerationBridge === 'function') {
+      attachable.attachHostGenerationBridge(bridge);
+    }
+  };
+  const getOrCreateContinuationBridge = (c: AppContainer): ContinuationHostGenerationBridge => {
+    if (continuationBridgeRef) return continuationBridgeRef;
+    const bridge = new ContinuationHostGenerationBridge({
+      host: c.resolve(APP_TOKENS.HostGateway),
+      clock: c.resolve(APP_TOKENS.Clock),
+    });
+    continuationBridgeRef = bridge;
+    return bridge;
+  };
+
   const defaultNoticeHandler: UdbNoticeHandler = (
     level: UdbNoticeLevel,
     message: string,
@@ -939,8 +962,9 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   } else {
     container.register(
       APP_TOKENS.ContinuationDomain,
-      c =>
-        new ContinuationDomainService({
+      c => {
+        const continuationBridge = getOrCreateContinuationBridge(c);
+        const domainService = new ContinuationDomainService({
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
           settings: c.resolve(APP_TOKENS.SettingsDomain),
           host: c.resolve(APP_TOKENS.HostGateway),
@@ -952,7 +976,8 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           // Moegirl / Zh-Wiki / En-Wiki / SearXNG actually execute
           // (encyclopedia APIs directly, SearXNG via the TT same-origin
           // proxy with host CSRF headers) instead of silently skipping.
-          webResearchProvider: async (query: string): Promise<string> => {
+          // CT-05: forward the caller's AbortSignal so stop cancels in-flight research.
+          webResearchProvider: async (query: string, signal?: AbortSignal): Promise<string> => {
             const webSettings: ContinuationWebResearchProviderSettings =
               readContinuationWebResearchProviderSettings(
                 c.resolve(APP_TOKENS.SettingsDomain).getActiveProfile().sections[CONTINUATION_SETTINGS_SECTION],
@@ -973,9 +998,12 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
                   ? { blockedDomains: webSettings.blockedDomains }
                   : {}),
               });
-            return provider(query);
+            return provider(query, signal);
           },
-        }),
+        });
+        attachContinuationBridge(domainService, continuationBridge);
+        return domainService;
+      },
     );
   }
 
@@ -1042,11 +1070,11 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         const optimization = c.resolve(APP_TOKENS.OptimizationDomain);
         const clock = c.resolve(APP_TOKENS.Clock);
         const bridgeLogger = c.resolve(APP_TOKENS.Logger);
-        const continuationBridge = new ContinuationHostGenerationBridge({
-          host,
-          clock,
-        });
-        continuationBridgeRef = continuationBridge;
+        // P0-01: reuse the single runtime bridge (also attached to the
+        // ContinuationDomainService above) — never a second instance.
+        const continuation = c.resolve(APP_TOKENS.ContinuationDomain);
+        const continuationBridge = getOrCreateContinuationBridge(c);
+        attachContinuationBridge(continuation, continuationBridge);
         const mvuGate = new MvuAnalysisGate({
           host,
           getWindow,
@@ -1072,7 +1100,7 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           plot: c.resolve(APP_TOKENS.PlotDomain),
           vector: c.resolve(APP_TOKENS.VectorDomain),
           optimization,
-          continuation: c.resolve(APP_TOKENS.ContinuationDomain),
+          continuation,
           epochGuard: c.resolve(APP_TOKENS.EpochGuard),
           tracer: c.resolve(APP_TOKENS.PerformanceTracer),
           mvuGate,
@@ -1112,6 +1140,14 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         return router;
       },
     );
+  }
+
+  // P0-01 safety net: override paths (custom continuation/router instances)
+  // must still share the single bridge instead of letting the domain lazily
+  // spawn an unattached third bridge on its first host turn.
+  if (!continuationBridgeRef) {
+    const bridge = getOrCreateContinuationBridge(container);
+    attachContinuationBridge(container.resolve(APP_TOKENS.ContinuationDomain), bridge);
   }
 
   // Resolve in deterministic dependency order so LIFO disposal tears down

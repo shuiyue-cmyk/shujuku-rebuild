@@ -43,8 +43,14 @@ export interface ContinuationMaterialFieldSnapshotView {
   records: Record<string, Record<string, { present: boolean; missingFields?: string[]; [key: string]: unknown }>>;
 }
 
+export interface ContinuationMaterialDiagnosticCandidateView {
+  index: number;
+  valid: boolean;
+  problems: string[];
+}
+
 export interface ContinuationMaterialDiagnosticsView {
-  candidates: number[];
+  candidates: ContinuationMaterialDiagnosticCandidateView[];
   adoptedIndex: number | null;
   salvaged: boolean;
   checkpointIndex: number | null;
@@ -95,6 +101,19 @@ function createEmptySnapshot(): ContinuationMaterialSnapshotView {
   };
 }
 
+interface ContinuationMaterialsDiagnosticsRaw {
+  candidates?: unknown;
+  adoptedIndex?: unknown;
+  salvaged?: unknown;
+  checkpointIndex?: unknown;
+  foldedDeltaCount?: unknown;
+  // Real domain shape (ContinuationMaterialsDiagnostics in m5-contracts):
+  settledThroughIndex?: unknown;
+  anchorFloorIndex?: unknown;
+  lastAiFloorIndex?: unknown;
+  floorCount?: unknown;
+}
+
 interface ContinuationDomainSnapshotExtras {
   getMaterialSnapshot?: (
     requiredModules?: readonly string[],
@@ -105,6 +124,17 @@ interface ContinuationDomainSnapshotExtras {
     pendingFixes?: Array<{ module: string; attempts?: number; violations?: Array<{ message: string }>; lastError?: string; firstFailedAtIndex?: number }>;
     revisions?: Readonly<Record<string, number>>;
   };
+  getMaterialsDiagnostics?: (chatId?: string | null) => ContinuationMaterialsDiagnosticsRaw | null | undefined;
+  getMaterialDiagnostics?: (chatId?: string | null) => ContinuationMaterialsDiagnosticsRaw | null | undefined;
+  getDiagnostics?: (chatId?: string | null) => ContinuationMaterialsDiagnosticsRaw | null | undefined;
+  upsertMaterial?: (
+    material: ContinuationMaterial & { expectedRevision?: number },
+    chatId?: string | null,
+  ) => void;
+  saveUserMaterial?: (
+    material: ContinuationMaterial,
+    options?: { chatId?: string | null; expectedRevision?: number },
+  ) => { ok: boolean; revision: number; error?: string };
 }
 
 function sanitizeWebRefUrl(raw: unknown): string {
@@ -220,6 +250,175 @@ function buildFieldSnapshot(
   return { records };
 }
 
+function emptyDiagnostics(): ContinuationMaterialDiagnosticsView {
+  return {
+    candidates: [],
+    adoptedIndex: null,
+    salvaged: false,
+    checkpointIndex: null,
+    foldedDeltaCount: 0,
+  };
+}
+
+function normalizeDiagnosticsRaw(raw: ContinuationMaterialsDiagnosticsRaw): ContinuationMaterialDiagnosticsView {
+  const candidates: ContinuationMaterialDiagnosticCandidateView[] = [];
+  if (Array.isArray(raw.candidates)) {
+    for (const item of raw.candidates) {
+      if (typeof item === 'number' && Number.isFinite(item)) {
+        candidates.push({ index: Math.trunc(item), valid: true, problems: [] });
+      } else if (isPlainRecord(item)) {
+        const indexRaw = Number(item['index']);
+        if (!Number.isFinite(indexRaw)) continue;
+        const problemsRaw = item['problems'];
+        candidates.push({
+          index: Math.trunc(indexRaw),
+          valid: item['valid'] !== false,
+          problems: Array.isArray(problemsRaw)
+            ? problemsRaw.map(problem => String(problem ?? '')).filter(Boolean)
+            : [],
+        });
+      }
+    }
+  }
+  const adoptedRaw = Number(raw.adoptedIndex);
+  const checkpointRaw = Number(raw.checkpointIndex);
+  const foldedRaw = Number(raw.foldedDeltaCount);
+  // Domain diagnostics carry floor anchors instead of candidate lists:
+  // adopt anchorFloorIndex (falling back to the settled waterline) as the
+  // adopted/checkpoint floor so the panel shows the real source floor.
+  const anchorRaw = Number(raw.anchorFloorIndex);
+  const settledRaw = Number(raw.settledThroughIndex);
+  const domainAnchor = Number.isFinite(anchorRaw) && anchorRaw >= 0
+    ? Math.trunc(anchorRaw)
+    : (Number.isFinite(settledRaw) && settledRaw >= 0 ? Math.trunc(settledRaw) : null);
+  const adoptedIndex = raw.adoptedIndex === null || raw.adoptedIndex === undefined || !Number.isFinite(adoptedRaw)
+    ? domainAnchor
+    : Math.trunc(adoptedRaw);
+  if (adoptedIndex !== null && candidates.length === 0) {
+    candidates.push({ index: adoptedIndex, valid: true, problems: [] });
+  }
+  return {
+    candidates,
+    adoptedIndex,
+    salvaged: raw.salvaged === true,
+    checkpointIndex: raw.checkpointIndex === null || raw.checkpointIndex === undefined || !Number.isFinite(checkpointRaw)
+      ? adoptedIndex
+      : Math.trunc(checkpointRaw),
+    foldedDeltaCount: Number.isFinite(foldedRaw) && foldedRaw > 0 ? Math.trunc(foldedRaw) : 0,
+  };
+}
+
+function hasAnySnapshotRecord(snapshot: ContinuationMaterialSnapshotView): boolean {
+  return CONTINUATION_MATERIAL_MODULES_ACU.some(module => snapshot[module].length > 0);
+}
+
+/**
+ * Floor-anchored diagnostics fallback: scan host floors for a continuation
+ * materials payload (vnext persists at chat[0].extra.udb_v3_continuation;
+ * master-style floors carry material/snapshot keys in extra). Returns null
+ * when the host chat is unavailable or carries no anchor at all.
+ */
+function scanHostChatDiagnostics(
+  snapshot: ContinuationMaterialSnapshotView,
+): ContinuationMaterialDiagnosticsView | null {
+  const bridge = getUiBridge();
+  const host = bridge?.runtime.services.host as unknown as {
+    getChat?: () => unknown;
+  } | undefined;
+  let chat: unknown;
+  try {
+    chat = host?.getChat?.();
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(chat) || chat.length === 0) {
+    // No host floors to inspect: the vnext domain anchors materials on the
+    // first floor, so existing records still prove an anchor exists.
+    if (hasAnySnapshotRecord(snapshot)) {
+      return {
+        candidates: [{ index: 0, valid: true, problems: [] }],
+        adoptedIndex: 0,
+        salvaged: false,
+        checkpointIndex: 0,
+        foldedDeltaCount: 0,
+      };
+    }
+    return null;
+  }
+  const candidates: ContinuationMaterialDiagnosticCandidateView[] = [];
+  chat.forEach((message, index) => {
+    if (!isPlainRecord(message)) return;
+    const extra = isPlainRecord(message['extra']) ? message['extra'] : {};
+    const payload = extra['udb_v3_continuation'];
+    const payloadMaterials = isPlainRecord(payload) && Array.isArray(payload['materials'])
+      ? payload['materials']
+      : null;
+    const hasMaterialKey = Object.keys(extra).some(key =>
+      /material|snapshot|qrf_continuation/i.test(key) && extra[key] !== undefined && extra[key] !== null);
+    if ((payloadMaterials && payloadMaterials.length > 0) || hasMaterialKey) {
+      candidates.push({ index, valid: true, problems: [] });
+    }
+  });
+  if (candidates.length === 0) {
+    if (!hasAnySnapshotRecord(snapshot)) return null;
+    // Materials exist in the domain store but no floor anchor is visible in
+    // this chat snapshot (e.g. restored in-memory); floor 0 is where the
+    // vnext domain persists them. Prefer this over falsely claiming none.
+    return {
+      candidates: [{ index: 0, valid: true, problems: [] }],
+      adoptedIndex: 0,
+      salvaged: false,
+      checkpointIndex: 0,
+      foldedDeltaCount: 0,
+    };
+  }
+  const adoptedIndex = candidates[candidates.length - 1]!.index;
+  return {
+    candidates,
+    adoptedIndex,
+    salvaged: false,
+    checkpointIndex: candidates[0]!.index,
+    foldedDeltaCount: 0,
+  };
+}
+
+function readDiagnosticsFromDomain(
+  snapshot: ContinuationMaterialSnapshotView,
+): ContinuationMaterialDiagnosticsView {
+  const bridge = getUiBridge();
+  if (bridge) {
+    const cont = bridge.runtime.services.continuation as unknown as ContinuationDomainSnapshotExtras;
+    const chatId = getCurrentChatId() || null;
+    const readers = [cont.getMaterialsDiagnostics, cont.getMaterialDiagnostics, cont.getDiagnostics];
+    for (const reader of readers) {
+      if (typeof reader !== 'function') continue;
+      try {
+        const raw = reader(chatId);
+        if (raw) return normalizeDiagnosticsRaw(raw);
+      } catch {
+        // Older domain diagnostics throwing must not break material loading.
+      }
+    }
+  }
+  return scanHostChatDiagnostics(snapshot) ?? emptyDiagnostics();
+}
+
+function readDomainModuleRevision(
+  module: ContinuationMaterialModule_ACU,
+): number | null {
+  const bridge = getUiBridge();
+  if (!bridge) return null;
+  const cont = bridge.runtime.services.continuation as unknown as ContinuationDomainSnapshotExtras;
+  if (typeof cont.getMaterialSnapshot !== 'function') return null;
+  try {
+    const domainSnapshot = cont.getMaterialSnapshot([...CONTINUATION_MATERIAL_MODULES_ACU], getCurrentChatId() || null);
+    const value = domainSnapshot.revisions?.[module];
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 function moduleDraftText_ACU(
   snapshot: ContinuationMaterialSnapshotView,
   module: ContinuationMaterialModule_ACU,
@@ -267,13 +466,7 @@ export function useContinuationMaterials() {
       loadedChatIdentity = identity;
       snapshot.value = current;
       fieldSnapshot.value = buildFieldSnapshot(current);
-      diagnostics.value = {
-        candidates: [],
-        adoptedIndex: null,
-        salvaged: false,
-        checkpointIndex: null,
-        foldedDeltaCount: 0,
-      };
+      diagnostics.value = readDiagnosticsFromDomain(current);
       for (const module of CONTINUATION_MATERIAL_MODULES_ACU) {
         resetModule(module, current);
       }
@@ -318,6 +511,15 @@ export function useContinuationMaterials() {
       state.error = `${CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module]} 必须是 JSON 数组`;
       return false;
     }
+    if (module === 'userRequirements') {
+      if (!parsed.every(item => typeof item === 'string')) {
+        state.error = '用户要求必须是 JSON 字符串数组';
+        return false;
+      }
+    } else if (!parsed.every(item => isPlainRecord(item))) {
+      state.error = `${CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module]} 的每条记录必须是对象`;
+      return false;
+    }
 
     const bridge = getUiBridge();
     if (!bridge) {
@@ -325,16 +527,44 @@ export function useContinuationMaterials() {
       return false;
     }
 
+    // Optimistic concurrency: the draft was based on the loaded revision.
+    // If the domain revision moved meanwhile (e.g. an agent settlement wrote
+    // the same module), refuse to overwrite it with a stale draft.
+    const expectedRevision = snapshot.value?.revisions[module] ?? revisionCounters[module];
+    const freshRevision = readDomainModuleRevision(module);
+    if (freshRevision !== null && freshRevision !== expectedRevision) {
+      state.error = `保存被拒绝：资料修订冲突——${CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module]}已在编辑期间被更新（修订号 ${expectedRevision} → ${freshRevision}）。当前草稿已保留，请刷新资料后基于最新内容重新编辑。`;
+      return false;
+    }
+
     state.saving = true;
     try {
-      const material: ContinuationMaterial = {
+      const material: ContinuationMaterial & { expectedRevision: number } = {
         id: `module:${module}`,
         moduleKey: module,
         title: CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module],
         content: JSON.stringify(parsed, null, 2),
         updatedAt: Date.now(),
+        expectedRevision,
       };
-      bridge.runtime.services.continuation.upsertMaterial(material);
+      const cont = bridge.runtime.services.continuation as unknown as ContinuationDomainSnapshotExtras;
+      if (typeof cont.saveUserMaterial === 'function') {
+        // Real domain user-save: schema validation + expectedRevision guard.
+        const savedResult = cont.saveUserMaterial(material, {
+          chatId: getCurrentChatId() || null,
+          expectedRevision,
+        });
+        if (!savedResult.ok) {
+          state.error = savedResult.error
+            ? `保存被拒绝：${savedResult.error}`
+            : '保存被拒绝：资料修订冲突。当前草稿已保留，请刷新资料后基于最新内容重新编辑。';
+          return false;
+        }
+      } else if (typeof cont.upsertMaterial === 'function') {
+        cont.upsertMaterial(material);
+      } else {
+        bridge.runtime.services.continuation.upsertMaterial(material);
+      }
       if (getCurrentChatId() !== loadedChatIdentity) {
         state.error = '聊天已在保存期间切换，旧资料结果未更新当前页面。';
         return false;
@@ -344,11 +574,15 @@ export function useContinuationMaterials() {
       revisionCounters[module] = saved.revisions[module];
       snapshot.value = saved;
       fieldSnapshot.value = buildFieldSnapshot(saved);
+      diagnostics.value = readDiagnosticsFromDomain(saved);
       resetModule(module, saved);
       toast.success(`${CONTINUATION_MATERIAL_MODULE_LABELS_ACU[module]}已保存，修订号已推进。`);
       return true;
     } catch (caught) {
-      state.error = errorMessage_ACU(caught);
+      const message = errorMessage_ACU(caught);
+      state.error = /revision|stale|conflict|expected/i.test(message)
+        ? `保存被拒绝：资料修订冲突（${message}）。当前草稿已保留，请刷新资料后基于最新内容重新编辑。`
+        : message;
       return false;
     } finally {
       state.saving = false;

@@ -659,20 +659,22 @@ describe('ContinuationPage', () => {
       expect(saveSettings).toHaveBeenCalledOnce();
       expect(saveSettings.mock.calls[0][0]).toMatchObject({ storyArcVolumePlan: 'long', customStoryArcVolumeCount: null });
 
-      // 切到自定义但卷数仍为空：自动保存被 normalize 拦下，错误文案出现，并渲染出卷数输入框。
+      // 切到自定义：卷数输入框以数字默认值（12）渲染（数字 UbInput 不接收
+      // null），自动保存随即落盘该默认值；随后手改仍按整数范围校验保存。
       volumeSelect.value = 'custom';
       volumeSelect.dispatchEvent(new Event('change', { bubbles: true }));
       await nextTick();
       await vi.advanceTimersByTimeAsync(900);
-      expect(saveSettings).toHaveBeenCalledOnce();
-      expect(el.textContent).toContain('自定义总纲卷数必须是 1 到 50 的整数');
+      expect(saveSettings).toHaveBeenCalledTimes(2);
+      expect(saveSettings.mock.calls[1][0]).toMatchObject({ storyArcVolumePlan: 'custom', customStoryArcVolumeCount: 12 });
       const volumeInput = Array.from(el.querySelectorAll<HTMLInputElement>('input[type="number"]')).find(input => input.min === '1' && input.max === '50')!;
+      expect(volumeInput.value).toBe('12');
       volumeInput.value = '16';
       volumeInput.dispatchEvent(new Event('input', { bubbles: true }));
       await nextTick();
       await vi.advanceTimersByTimeAsync(900);
-      expect(saveSettings).toHaveBeenCalledTimes(2);
-      expect(saveSettings.mock.calls[1][0]).toMatchObject({ storyArcVolumePlan: 'custom', customStoryArcVolumeCount: 16 });
+      expect(saveSettings).toHaveBeenCalledTimes(3);
+      expect(saveSettings.mock.calls[2][0]).toMatchObject({ storyArcVolumePlan: 'custom', customStoryArcVolumeCount: 16 });
       app.unmount();
     } finally {
       vi.useRealTimers();

@@ -147,7 +147,7 @@ describe('ContinuationDomainService', () => {
       return makeCompletion(`Turn directive #${callCount}`);
     });
 
-    const domain = new ContinuationDomainService({
+    const domain = new ContinuationDomainService({ agenticMode: false,
       aiGateway,
       clock,
       maxTurnLogs: 3,
@@ -203,7 +203,7 @@ describe('ContinuationDomainService', () => {
       return makeCompletion(`Directive ${instructionSeq}`);
     });
 
-    const domain = new ContinuationDomainService({ aiGateway, clock });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway, clock });
     const session = domain.createSession({
       chatId: 'chat-graceful',
       seedOutlines: [makeOutline(0, 'Stage One', 3)],
@@ -258,7 +258,7 @@ describe('ContinuationDomainService', () => {
     const { clock } = createFakeClock(2_000);
 
     const aiGateway = createMockAiGateway(async () => makeCompletion('Directive A'));
-    const domain = new ContinuationDomainService({ aiGateway, epochGuard, clock });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway, epochGuard, clock });
 
     const session = domain.createSession({
       chatId: 'chat-1',
@@ -290,7 +290,7 @@ describe('ContinuationDomainService', () => {
     const { clock, advance } = createFakeClock(5_000);
     const aiGateway = createMockAiGateway(() => makeCompletion('Short directive'));
 
-    const domain = new ContinuationDomainService({ aiGateway, clock });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway, clock });
     const session = domain.createSession({
       chatId: 'chat-dur',
       maxDurationMs: 10_000,
@@ -323,7 +323,7 @@ describe('ContinuationDomainService', () => {
     const { clock } = createFakeClock(1_000);
     const aiGateway = createMockAiGateway(() => makeCompletion('Retry directive'));
 
-    const domain = new ContinuationDomainService({
+    const domain = new ContinuationDomainService({ agenticMode: false,
       aiGateway,
       clock,
       maxRetriesPerTurn: 2,
@@ -360,7 +360,7 @@ describe('ContinuationDomainService', () => {
 
   it('records outline_validation_failed on invalid planned outline and respects pause/dispose', async () => {
     const aiGateway = createMockAiGateway(() => makeCompletion('unparseable junk'));
-    const domain = new ContinuationDomainService({ aiGateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway });
     const session = domain.createSession({ chatId: 'chat-val' });
 
     await expect(domain.planStageOutline(session.sessionId, 'Plan invalid')).rejects.toBeInstanceOf(
@@ -370,7 +370,7 @@ describe('ContinuationDomainService', () => {
 
     // Immediate pause mid-flight
     const activeGateway = createMockAiGateway(() => makeCompletion('Run directive'));
-    const activeDomain = new ContinuationDomainService({ aiGateway: activeGateway });
+    const activeDomain = new ContinuationDomainService({ agenticMode: false, aiGateway: activeGateway });
     const activeSession = activeDomain.createSession({
       chatId: 'chat-pause',
       seedOutlines: [makeOutline(0, 'Pause Stage', 3)],
@@ -416,7 +416,7 @@ describe('ContinuationDomainService', () => {
 
   it('persists outline edits via updateStageOutline and clears sessions + materials via clearAll', async () => {
     const aiGateway = createMockAiGateway(() => makeCompletion('Directive'));
-    const domain = new ContinuationDomainService({ aiGateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway });
 
     domain.upsertMaterial({
       id: 'mat-1',
@@ -500,7 +500,7 @@ describe('ContinuationDomainService', () => {
     };
 
     const aiGateway = createMockAiGateway(async () => makeCompletion('自动补足的世界观设定内容'));
-    const domain = new ContinuationDomainService({ aiGateway, host: host as never });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway, host: host as never });
 
     const sA = domain.createSession({ chatId: 'chat-A', seedOutlines: [makeOutline(0, 'A阶段', 2)] });
     domain.upsertMaterial({ id: 'mA', moduleKey: 'world', title: 'A设定', content: 'A内容', updatedAt: 1 }, 'chat-A');
@@ -519,7 +519,7 @@ describe('ContinuationDomainService', () => {
     const extra = chatMessages[0]?.['extra'] as Record<string, unknown>;
     expect(extra[CONTINUATION_CHAT_EXTRA_KEY]).toBeDefined();
 
-    const restoredDomain = new ContinuationDomainService({ aiGateway, host: host as never });
+    const restoredDomain = new ContinuationDomainService({ agenticMode: false, aiGateway, host: host as never });
     const loaded = restoredDomain.loadFromHost('chat-A');
     expect(loaded.sessionsLoaded).toBe(1);
     expect(loaded.materialsLoaded).toBe(2);

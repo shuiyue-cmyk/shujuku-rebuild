@@ -86,6 +86,19 @@ export interface SaveContinuationRunStateInput {
   readonly finalReview?: Partial<ContinuationFinalReviewResumeState>;
 }
 
+/**
+ * Canonical run-cache cursor key: `<sessionId>#<stageIndex>#<turnIndex>`.
+ * The second segment is the TURN index within the stage (CT-22) — the buggy
+ * form repeated `stageIndex` twice, so a resumed run at a different turn
+ * could never hit its cache entry.
+ */
+export function buildContinuationRunCursorKey(sessionId: string, stageIndex: number, turnIndex: number): string {
+  return `${sessionId}#${Math.floor(stageIndex)}#${Math.floor(turnIndex)}`;
+}
+
+/** Alias matching the upstream naming. */
+export const buildCursorKey = buildContinuationRunCursorKey;
+
 /** Optional validation expected at load time; any mismatch evicts + returns null. */
 export interface ContinuationRunCacheValidation {
   readonly taskId?: string;

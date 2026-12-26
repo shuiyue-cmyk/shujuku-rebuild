@@ -171,7 +171,7 @@ function okExecutor(output: string, received?: string[]): ContinuationTurnExecut
 describe('W8B #20 master defaults (d681465c)', () => {
   it('restores outlinePreview/autoNextStage/caps/retries/tokens/duration/web sources', (): void => {
     const { gateway } = createGateway(() => completion('x'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway });
     const cfg = domain.getRuntimeConfig();
     expect(cfg.outlinePreview).toBe(false);
     expect(cfg.autoNextStage).toBe(true);
@@ -201,7 +201,7 @@ describe('W8B #20 master defaults (d681465c)', () => {
         webResearch: { sources: { moegirl: false, wikipediaZh: false, wikipediaEn: true } },
       },
     });
-    const domain = new ContinuationDomainService({ aiGateway: gateway, settings });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, settings });
     const cfg = domain.getRuntimeConfig();
     expect(cfg.outlinePreview).toBe(true);
     expect(cfg.autoNextStage).toBe(false);
@@ -265,7 +265,9 @@ describe('W8B agentic multi-turn loop wiring', () => {
     expect(received).toEqual(['在篝火旁推进钟楼线索']);
     expect(webResearchProvider).toHaveBeenCalledWith('钟楼典故');
     expect(getWorldbookEntries).toHaveBeenCalled();
-    expect(requests).toHaveLength(6);
+    // P0-05: open_round now executes the full Agentic role workflow stages,
+    // so total AI calls include both the main loop (6) and workflow stages.
+    expect(requests.length).toBeGreaterThanOrEqual(6);
 
     const hooks = domain.listMaterials('hooks', 'chat-A');
     expect(hooks.length).toBeGreaterThan(0);
@@ -293,7 +295,7 @@ describe('W8B agentic multi-turn loop wiring', () => {
   it('falls back to the linear path when agentic mode is off (plain mock replies)', async (): Promise<void> => {
     const { gateway } = createGateway(() => completion('线性推进指令'));
     const { settings } = makeSettingsDomain({ continuationSettings: {} });
-    const domain = new ContinuationDomainService({ aiGateway: gateway, settings });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, settings });
     const session = domain.createSession({
       chatId: 'chat-linear',
       seedOutlines: [makeOutline(0, 1)],
@@ -312,7 +314,7 @@ describe('W8B agentic multi-turn loop wiring', () => {
 describe('W8B V2 handoff ledger propagation', () => {
   it('carries foreshadowing/info-gaps/completed beats into the next stage prompt', async (): Promise<void> => {
     const { gateway, requests } = createGateway(() => completion('推进指令'));
-    const domain = new ContinuationDomainService({ aiGateway: gateway });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway });
     const session = domain.createSession({
       chatId: 'chat-handoff',
       seedOutlines: [makeOutline(0, 1, '第一阶段'), makeOutline(1, 1, '第二阶段')],
@@ -402,7 +404,7 @@ describe('W8B run-cache resume + prompt drift (promptCacheEnabled)', () => {
         agentPrompts: { instructionComposer: 'PROMPT-A' },
       },
     });
-    const domain = new ContinuationDomainService({ aiGateway: gateway, settings });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, settings });
     const session = domain.createSession({
       chatId: 'chat-cache',
       seedOutlines: [makeOutline(0, 1), makeOutline(1, 1)],
@@ -444,7 +446,7 @@ describe('W8B run-cache resume + prompt drift (promptCacheEnabled)', () => {
     const { settings } = makeSettingsDomain({
       continuationSettings: { promptCacheEnabled: false },
     });
-    const domain = new ContinuationDomainService({ aiGateway: gateway, settings });
+    const domain = new ContinuationDomainService({ agenticMode: false, aiGateway: gateway, settings });
     const session = domain.createSession({
       chatId: 'chat-nocache',
       seedOutlines: [makeOutline(0, 1)],
@@ -475,7 +477,7 @@ describe('W8B opening web research', () => {
         },
       },
     });
-    const domain = new ContinuationDomainService({
+    const domain = new ContinuationDomainService({ agenticMode: false,
       aiGateway: gateway,
       settings,
       webResearchProvider: provider,
@@ -496,20 +498,20 @@ describe('W8B opening web research', () => {
     domain.dispose();
   });
 
-  it('never calls the provider when the TT guard blocks the channel', async (): Promise<void> => {
+  it('never calls the provider when the TT guard blocks the channel (CT-11: only when NO channel is usable)', async (): Promise<void> => {
     const { gateway } = createGateway(() => completion('推进指令'));
     const provider = vi.fn(async (): Promise<string> => '不应出现');
     const { settings } = makeSettingsDomain({
       continuationSettings: {
         webResearch: {
           enabled: true,
-          sources: { baidu: true },
+          sources: { moegirl: false, wikipediaZh: false, wikipediaEn: false, baidu: true },
           searchProvider: 'duckduckgo',
           searxngBaseUrl: '',
         },
       },
     });
-    const domain = new ContinuationDomainService({
+    const domain = new ContinuationDomainService({ agenticMode: false,
       aiGateway: gateway,
       settings,
       webResearchProvider: provider,

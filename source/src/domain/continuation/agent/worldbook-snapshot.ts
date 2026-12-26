@@ -26,6 +26,7 @@ import {
   isWorldbookEntryBlockedByDefault,
   stripIsolationPrefix,
 } from '../../worldbook/comment-meta';
+import { normalizeWorldbookSourceMode, resolveTargetWorldbooks } from '../../worldbook/read-scope';
 
 /** One enabled worldbook entry as frozen into a snapshot. */
 export interface ContinuationWorldbookEntryView {
@@ -54,9 +55,35 @@ export interface ContinuationWorldbookSnapshot {
   readonly failedBookNames: readonly string[];
 }
 
+/** Worldbook source modes honored by the snapshot (CT-33; mirrors read-scope). */
+export type ContinuationWorldbookSourceMode = 'character' | 'manual' | 'chat' | 'active';
+
+/** Minimal persisted worldbook-read config accepted by the snapshot (CT-33). */
+export interface ContinuationWorldbookSourceConfig {
+  readonly sourceMode?: ContinuationWorldbookSourceMode | WorldbookSourceModeString;
+  readonly manualBookNames?: readonly string[];
+  readonly enabledEntriesByBook?: Readonly<Record<string, readonly (number | string)[]>>;
+  readonly includeConstantEntries?: boolean;
+  readonly includeKeywordEntries?: boolean;
+  readonly excludeDatabaseGenerated?: boolean;
+}
+
+type WorldbookSourceModeString = string;
+
 export interface CaptureContinuationWorldbookSnapshotOptions {
   /** Explicit books to read; wins over the character binding when present. */
   readonly bookNames?: readonly string[];
+  /**
+   * Persisted worldbook source settings (CT-33): `'manual'` reads only
+   * `manualBookNames`, `'active'` reads host story-receivable books plus the
+   * character binding, `'character'`/`'chat'` read the binding. When set (via
+   * this or `worldbookConfig`) it wins over the plain binding fallback.
+   */
+  readonly sourceMode?: ContinuationWorldbookSourceMode | WorldbookSourceModeString;
+  /** Manual book names for `sourceMode: 'manual'` (and `'chat'` extras). */
+  readonly manualBookNames?: readonly string[];
+  /** Full persisted worldbook config; fields override the flat options above. */
+  readonly worldbookConfig?: ContinuationWorldbookSourceConfig;
   /** Alias for `bookNames`; appended after it when both are given. */
   readonly selectedBookNames?: readonly string[];
   /** Plugin-side uid allowlist per book; missing/empty list per book = select all. */
@@ -152,7 +179,11 @@ function readEntryKeys(entry: WorldbookEntryRecord): string[] {
   return keys;
 }
 
-/** Allowlist for one book; null = untouched panel = select all. */
+/**
+ * Allowlist for one book; null = book absent from the panel map = select all.
+ * A present-but-empty list means the user unchecked every entry in that book
+ * and must send ZERO entries (P0-18/CT-33) — it must never flip to allow-all.
+ */
 function allowlistForBook(
   enabledEntriesByBook: Readonly<Record<string, readonly (number | string)[]>> | undefined,
   bookName: string,
@@ -161,7 +192,7 @@ function allowlistForBook(
   for (const key of Object.keys(enabledEntriesByBook)) {
     if (key.trim() !== bookName) continue;
     const list: readonly (number | string)[] | undefined = enabledEntriesByBook[key];
-    if (!Array.isArray(list) || list.length === 0) return null;
+    if (!Array.isArray(list)) return new Set<string>();
     return new Set<string>(list.map((item: number | string): string => String(item).trim()));
   }
   return null;
@@ -182,11 +213,35 @@ async function resolveSnapshotBookNames(
 
   let candidates: string[] = explicit;
   if (candidates.length === 0) {
-    const binding: { readonly primary: string | null; readonly additional: readonly string[] } =
-      await host.getCharacterWorldbookBinding();
-    candidates = [];
-    if (binding.primary) candidates.push(binding.primary);
-    candidates.push(...binding.additional);
+    // CT-33: honor persisted source settings (manual/active/character/chat)
+    // through the shared read-scope resolver instead of always reading only
+    // the character binding.
+    const cfg = options.worldbookConfig;
+    const sourceModeRaw = cfg?.sourceMode ?? options.sourceMode;
+    const manualBookNames = cfg?.manualBookNames ?? options.manualBookNames;
+    if (sourceModeRaw !== undefined || manualBookNames !== undefined || cfg !== undefined) {
+      const resolved = await resolveTargetWorldbooks(host, {
+        // `normalizeWorldbookSourceMode` also yields the runtime-only 'active'
+        // mode, which the shared resolver accepts at runtime (CT-33).
+        sourceMode: normalizeWorldbookSourceMode(sourceModeRaw) as unknown as 'character',
+        manualBookNames: manualBookNames ?? [],
+        includeConstantEntries: cfg?.includeConstantEntries ?? true,
+        includeKeywordEntries: cfg?.includeKeywordEntries ?? true,
+        excludeDatabaseGenerated: cfg?.excludeDatabaseGenerated ?? false,
+        ...(options.enabledEntriesByBook ?? cfg?.enabledEntriesByBook
+          ? { enabledEntriesByBook: options.enabledEntriesByBook ?? cfg?.enabledEntriesByBook }
+          : {}),
+      });
+      // resolveTargetWorldbooks already returns raw host names; seed the
+      // dedupe/resolve loop below with them (resolve is idempotent).
+      candidates = resolved;
+    } else {
+      const binding: { readonly primary: string | null; readonly additional: readonly string[] } =
+        await host.getCharacterWorldbookBinding();
+      candidates = [];
+      if (binding.primary) candidates.push(binding.primary);
+      candidates.push(...binding.additional);
+    }
   }
 
   const resolved: string[] = [];
@@ -252,6 +307,7 @@ export async function captureContinuationWorldbookSnapshot(
   }
 
   const estimate: (text: string) => number = options.tokenEstimator ?? estimateWorldbookTokens;
+  const effectiveEnabledEntries = options.enabledEntriesByBook ?? options.worldbookConfig?.enabledEntriesByBook;
   const entries: ContinuationWorldbookEntryView[] = [];
   const failedBookNames: string[] = [];
 
@@ -266,7 +322,7 @@ export async function captureContinuationWorldbookSnapshot(
       failedBookNames.push(bookName);
       continue;
     }
-    const allowlist: ReadonlySet<string> | null = allowlistForBook(options.enabledEntriesByBook, bookName);
+    const allowlist: ReadonlySet<string> | null = allowlistForBook(effectiveEnabledEntries, bookName);
     for (const raw of rawEntries ?? []) {
       if (!raw || typeof raw !== 'object') continue;
       if (raw.enabled !== true) continue;
@@ -281,7 +337,7 @@ export async function captureContinuationWorldbookSnapshot(
       }
       if (
         isWorldbookEntryBlockedByDefault(raw)
-        && !isEntryExplicitlySelected(options.enabledEntriesByBook, bookName, uid)
+        && !isEntryExplicitlySelected(effectiveEnabledEntries, bookName, uid)
       ) continue;
       const rawType: string = String((raw.raw ?? {})['type'] ?? '');
       const entry: ContinuationWorldbookEntryView = Object.freeze({
@@ -506,6 +562,68 @@ export function selectTriggeredWorldbookEntries(
     if (!changed) break;
   }
   return entries.filter((entry: ContinuationWorldbookEntryView): boolean => triggered.has(entry));
+}
+
+/**
+ * Renders full entry bodies for direct prompt injection (CT-33): the default
+ * (non-agentic) continuation path previously received only a capped title
+ * catalog, so worldbook-dependent prose never saw entry text. Bodies are
+ * emitted verbatim until `maxChars`; overflow is noted, never silent.
+ */
+export function renderContinuationWorldbookFullText(
+  snapshot: ContinuationWorldbookSnapshot,
+  options: { readonly maxChars?: number } = {},
+): string {
+  if (!snapshot.available) return '';
+  if (snapshot.entries.length === 0) return '';
+  const maxChars: number = options.maxChars !== undefined && Number.isFinite(options.maxChars) && options.maxChars > 0
+    ? Math.floor(options.maxChars)
+    : 12000;
+  const parts: string[] = [];
+  let used = 0;
+  let truncated = false;
+  for (const entry of snapshot.entries) {
+    const block = `### 《${entry.bookName}》${entry.title}（uid=${entry.uid}）\n${entry.content}`;
+    if (used + block.length + 2 > maxChars) {
+      truncated = true;
+      break;
+    }
+    parts.push(block);
+    used += block.length + 2;
+  }
+  if (truncated) {
+    parts.push(`（世界书全文已达 ${maxChars} 字注入上限，其余条目请用 read $WORLDBOOK:书名:uid 精读）`);
+  }
+  return parts.join('\n\n');
+}
+
+/**
+ * Returns a copy of the snapshot with every entry body passed through
+ * `filter` (CT-30 context extract/exclude rules). Titles/keys are untouched;
+ * entries emptied by the filter are dropped. Token estimates recompute.
+ */
+export function filterContinuationWorldbookSnapshot(
+  snapshot: ContinuationWorldbookSnapshot,
+  filter: (text: string) => string,
+  tokenEstimator: (text: string) => number = estimateWorldbookTokens,
+): ContinuationWorldbookSnapshot {
+  if (!snapshot.available) return snapshot;
+  const entries: ContinuationWorldbookEntryView[] = [];
+  for (const entry of snapshot.entries) {
+    const content = filter(entry.content);
+    if (!content.trim()) continue;
+    entries.push(Object.freeze({
+      ...entry,
+      content,
+      tokens: Math.max(0, Math.floor(tokenEstimator(content)) || 0),
+    }));
+  }
+  return Object.freeze({
+    entries: Object.freeze(entries),
+    available: snapshot.available,
+    bookNames: snapshot.bookNames,
+    failedBookNames: snapshot.failedBookNames,
+  });
 }
 
 /** Renders cascade hits for the current scan text (catalogue of addresses, no bodies). */
