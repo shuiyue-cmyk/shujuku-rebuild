@@ -1,0 +1,612 @@
+/**
+ * domain/continuation/agent/agent-subagent-runtime.ts — restricted subagent runner (Wave 8A-3).
+ *
+ * Clean port of the upstream restricted read/search small-loop semantics into
+ * strict vnext TypeScript with dependency injection. A subagent may ONLY run
+ * read / search / worldbook_search / web_search-family tools through
+ * `AgentToolRuntimePorts`; writes (`write`/`sql_write`/`write_sql`), nested
+ * spawning (`spawn_subagent`/`delegate`) and every other main-only action are
+ * strictly forbidden and answered with a correction turn, bounded by max turns,
+ * max tool rounds, protocol-retry budget, timeout and `AbortSignal`.
+ *
+ * No global mutable state: all run state lives in locals of one invocation.
+ */
+
+import type { AiChatMessage, FeaturePresetRole, IAiGateway } from '../../contracts';
+import {
+  compactAgentProtocolError,
+  parseAgentJsonPayload,
+  parseAgentSubagentToolCalls,
+  type AgentToolCall,
+  type AgentToolRuntimePorts,
+  type AgentWebToolCall,
+} from './agent-protocol';
+
+function readTextListLocal(value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    return typeof value === 'string' && value.trim() ? [value.trim()] : [];
+  }
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push(item.trim());
+    }
+  }
+  return out;
+}
+
+/** Model invocation port: messages in, raw model text out. Injected by the host/tests. */
+export type AgentModelCaller = (messages: readonly AiChatMessage[], signal?: AbortSignal) => Promise<string>;
+
+/** Adapts an `IAiGateway` to the {@link AgentModelCaller} port. */
+export function modelCallerFromGateway(
+  gateway: IAiGateway,
+  options?: { readonly namespace?: string; readonly role?: FeaturePresetRole },
+): AgentModelCaller {
+  const caller: AgentModelCaller = async (messages: readonly AiChatMessage[], signal?: AbortSignal): Promise<string> => {
+    const result = await gateway.complete({
+      messages: [...messages],
+      namespace: options?.namespace ?? 'continuation-agent',
+      role: options?.role ?? 'continuation',
+      signal,
+    });
+    return result.content;
+  };
+  return caller;
+}
+
+// ─── Tool permission model ──────────────────────────────────────────────────
+
+/** Tool kinds a subagent may execute. Web kinds are the TT web-research family. */
+export const SUBAGENT_ALLOWED_TOOL_KINDS: readonly string[] = [
+  'read',
+  'search',
+  'worldbook_search',
+  'web_search',
+  'encyclopedia_search',
+  'encyclopedia_read',
+  'web_read',
+] as const;
+
+/**
+ * Main-only actions strictly forbidden inside a subagent. Includes spec aliases
+ * (`write`, `sql_write`, `finish`) and upstream names (`delegate`,
+ * `adjust_progress`, `write_sql`).
+ */
+export const SUBAGENT_FORBIDDEN_ACTIONS: readonly string[] = [
+  'write',
+  'sql_write',
+  'write_sql',
+  'spawn_subagent',
+  'delegate',
+  'finalize',
+  'finish',
+  'open_round',
+  'correct_materials',
+  'adjust_progress',
+  'calibrate_progress',
+  'block',
+] as const;
+
+export function isSubagentForbiddenAction(action: string): boolean {
+  return SUBAGENT_FORBIDDEN_ACTIONS.includes(action);
+}
+
+export function isSubagentAllowedToolKind(kind: string): boolean {
+  return SUBAGENT_ALLOWED_TOOL_KINDS.includes(kind);
+}
+
+const DEFAULT_SUBAGENT_SYSTEM_PROMPT: string = [
+  '你是续写链路的子代理，只负责本次派工交代的单一任务，不写正文。',
+  '你只能使用只读工具：read（按地址调阅资料）、search（跨域检索）、worldbook_search（世界书检索）、web_search / encyclopedia_search / encyclopedia_read / web_read（出网检索，仅在工具回执可用时）。',
+  '严禁写入：不得输出 write、sql_write、write_sql 或任何 SQL 写动作；严禁派生：不得输出 spawn_subagent 或 delegate；也不得输出 finalize、open_round、correct_materials、calibrate_progress 等主控动作。这些动作会被运行时拒绝并要求重写。',
+  '调阅对象可多个并行放进同一次回复；拿到工具结果后如需继续调阅再输出下一批。证据齐了就交付最终 JSON：{"summary":"一句话结论","detail":"详细结论","findings":["关键发现"]}。信息不足时在 summary/detail 中如实写明缺口，不要编造。',
+].join('\n');
+
+// ─── Run input / result ─────────────────────────────────────────────────────
+
+export type AgentSubagentOutcome =
+  | 'completed'
+  | 'forbidden_tool'
+  | 'protocol_exhausted'
+  | 'turns_exhausted'
+  | 'aborted'
+  | 'timeout'
+  | 'model_error';
+
+export interface AgentSubagentEvent {
+  readonly type: 'model_turn' | 'tool_result' | 'protocol_correction' | 'forbidden_tool' | 'completed' | 'failed';
+  readonly agentName: string;
+  readonly iteration: number;
+  readonly detail?: string;
+}
+
+export interface AgentSubagentRunInput {
+  readonly agentName?: string;
+  readonly prompt: string;
+  readonly systemPrompt?: string;
+  readonly modelCall: AgentModelCaller;
+  readonly ports: AgentToolRuntimePorts;
+  /** Seed read addresses materialized before the first model turn. */
+  readonly reads?: readonly string[];
+  readonly signal?: AbortSignal;
+  /** Per-run wall-clock timeout in ms; 0 disables. Default 120s. */
+  readonly timeoutMs?: number;
+  /** Max tool rounds after the first turn. Default 3. */
+  readonly maxToolRounds?: number;
+  /** Max protocol-correction rejections before giving up. Default 2. */
+  readonly maxProtocolRetries?: number;
+  /** Total model-turn hard cap. Default: maxToolRounds + maxProtocolRetries + 3. */
+  readonly maxTurns?: number;
+  readonly prefill?: string;
+  readonly onEvent?: (event: AgentSubagentEvent) => void;
+}
+
+export interface AgentSubagentRunResult {
+  readonly agentName: string;
+  readonly ok: boolean;
+  readonly outcome: AgentSubagentOutcome;
+  readonly summary: string;
+  readonly detail: string;
+  readonly findings: readonly string[];
+  /** Model turns actually used (first turn + tool/correction turns). */
+  readonly iterations: number;
+  readonly toolRounds: number;
+  readonly protocolRejections: number;
+  /** Forbidden main-only actions the model attempted, in order. */
+  readonly forbiddenActions: readonly string[];
+  /** Human-readable labels of reads/searches actually executed. */
+  readonly expandedReads: readonly string[];
+  readonly rejectionReason?: string;
+}
+
+// ─── Tool execution through ports ───────────────────────────────────────────
+
+export interface ExecuteAgentToolCallsOptions {
+  readonly agentName?: string;
+  readonly signal?: AbortSignal;
+  /** Already-granted dedup keys; mutated in place (shared across batches of one run). */
+  readonly granted?: Set<string>;
+}
+
+export interface ExecuteAgentToolCallsResult {
+  readonly text: string;
+  readonly expandedReads: string[];
+  readonly executedCount: number;
+}
+
+function toolDedupKey(call: AgentToolCall | AgentWebToolCall): string {
+  if (call.kind === 'read') {
+    return `read:${call.reads.join(',')}`;
+  }
+  if (call.kind === 'search') {
+    return `search:${call.isRegex ? 're' : 'kw'}:${[...call.scope].sort().join('+')}:${call.maxResults}:${call.query}`;
+  }
+  if (call.kind === 'worldbook_search') {
+    return `worldbook_search:${call.maxResults}:${call.query}`;
+  }
+  if (call.kind === 'encyclopedia_search') {
+    return `encyclopedia_search:${call.query}:${[...call.sources].sort().join('+')}`;
+  }
+  if (call.kind === 'encyclopedia_read') {
+    return `encyclopedia_read:${call.source}:${call.title}`;
+  }
+  if (call.kind === 'web_search') {
+    return `web_search:${call.query}`;
+  }
+  return `web_read:${call.url}`;
+}
+
+function toolLabel(call: AgentToolCall | AgentWebToolCall): string {
+  if (call.kind === 'read') {
+    return `read ${call.reads.join('、')}`;
+  }
+  if (call.kind === 'search') {
+    return `search "${call.query}"（域：${call.scope.join('、')}）`;
+  }
+  if (call.kind === 'worldbook_search') {
+    return `worldbook_search "${call.query}"`;
+  }
+  if (call.kind === 'encyclopedia_search') {
+    return `encyclopedia_search "${call.query}"`;
+  }
+  if (call.kind === 'encyclopedia_read') {
+    return `encyclopedia_read ${call.source}:${call.title}`;
+  }
+  if (call.kind === 'web_search') {
+    return `web_search "${call.query}"`;
+  }
+  return `web_read ${call.url}`;
+}
+
+function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+/**
+ * Executes one tool batch through the injected ports and renders the result text
+ * fed back to the model. Duplicate calls (same run) are answered with a one-line
+ * note instead of re-executing. Port failures are rendered in-place; only aborts
+ * propagate (as thrown AbortErrors) so callers can stop cleanly.
+ */
+export async function executeAgentToolCalls(
+  calls: readonly (AgentToolCall | AgentWebToolCall)[],
+  ports: AgentToolRuntimePorts,
+  options: ExecuteAgentToolCallsOptions = {},
+): Promise<ExecuteAgentToolCallsResult> {
+  const granted = options.granted ?? new Set<string>();
+  const sections: string[] = [];
+  const expandedReads: string[] = [];
+  let executedCount = 0;
+
+  for (const call of calls) {
+    if (options.signal?.aborted) {
+      const aborted = new Error('agent tool execution aborted');
+      aborted.name = 'AbortError';
+      throw aborted;
+    }
+    const key = toolDedupKey(call);
+    const label = toolLabel(call);
+    if (granted.has(key)) {
+      sections.push(`### ${label}\n本次运行已调阅过，完整内容见上文，不再重复注入。`);
+      continue;
+    }
+    try {
+      let text: string;
+      if (call.kind === 'read') {
+        text = ports.readMaterial
+          ? await ports.readMaterial({ reads: call.reads, agentName: options.agentName, signal: options.signal })
+          : 'readMaterial 端口未装配：本次无法调阅资料，请基于已有上下文交付并注明缺口。';
+      } else if (call.kind === 'search') {
+        text = ports.searchCorpus
+          ? await ports.searchCorpus({
+              query: call.query,
+              scope: call.scope,
+              isRegex: call.isRegex,
+              maxResults: call.maxResults,
+              agentName: options.agentName,
+              signal: options.signal,
+            })
+          : 'searchCorpus 端口未装配：本次无法检索资料语料，请基于已有上下文交付并注明缺口。';
+      } else if (call.kind === 'worldbook_search') {
+        text = ports.searchWorldbook
+          ? await ports.searchWorldbook({
+              query: call.query,
+              maxResults: call.maxResults,
+              agentName: options.agentName,
+              signal: options.signal,
+            })
+          : 'searchWorldbook 端口未装配：本次无法检索世界书，请基于已有上下文交付并注明缺口。';
+      } else {
+        text = ports.webResearch
+          ? await ports.webResearch({ tool: call, agentName: options.agentName, signal: options.signal })
+          : 'webResearch 端口未装配：本次出网检索不可用（TT 通道未接线），请基于已有上下文交付并注明缺口。';
+      }
+      granted.add(key);
+      expandedReads.push(label);
+      executedCount += 1;
+      sections.push(`### ${label}\n${text}`);
+    } catch (error) {
+      if (isAbortLike(error, options.signal)) {
+        throw error;
+      }
+      sections.push(`### ${label}\n调阅失败：${compactAgentProtocolError(error)}`);
+    }
+  }
+
+  if (!sections.length) {
+    sections.push('本次工具批次没有任何有效的调阅请求。请检查 read 的 reads 数组与 search 的 query。');
+  }
+  return { text: `【工具结果】\n${sections.join('\n\n')}`, expandedReads, executedCount };
+}
+
+// ─── Forbidden-action detection ─────────────────────────────────────────────
+
+/** Returns the first forbidden main-only action name in the output, if any. */
+export function detectForbiddenSubagentAction(raw: string, prefill: string = ''): string | null {
+  try {
+    const payload = parseAgentJsonPayload(raw, prefill, ['action']);
+    const action = typeof payload.action === 'string' ? payload.action.trim() : '';
+    return action && isSubagentForbiddenAction(action) ? action : null;
+  } catch {
+    return null;
+  }
+}
+
+function readPayloadText(payload: Record<string, unknown>, key: string): string {
+  const value = payload[key];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function parseFinalOutput(raw: string, prefill: string): { summary: string; detail: string; findings: string[] } | null {
+  let payload: Record<string, unknown>;
+  try {
+    payload = parseAgentJsonPayload(raw, prefill, ['summary', 'findings', 'detail', 'instruction', 'recommendation', 'verdict']);
+  } catch {
+    const text = raw.trim();
+    return text ? { summary: text.slice(0, 300), detail: text, findings: [] } : null;
+  }
+  const action = readPayloadText(payload, 'action');
+  if (action) {
+    // An unknown action object is not a final contract; the caller corrects it.
+    return null;
+  }
+  const summary = readPayloadText(payload, 'summary');
+  const instruction = readPayloadText(payload, 'instruction');
+  const recommendation = readPayloadText(payload, 'recommendation');
+  const verdict = readPayloadText(payload, 'verdict');
+  const detail = readPayloadText(payload, 'detail') || instruction || recommendation || verdict || summary;
+  const findings = readTextListLocal(payload.findings);
+  if (!summary && !detail && !findings.length) {
+    return null;
+  }
+  return { summary: summary || detail.slice(0, 300), detail, findings };
+}
+
+// ─── Restricted runner ──────────────────────────────────────────────────────
+
+/**
+ * Runs one restricted subagent delegation to completion.
+ *
+ * Turn loop: model output → (tool batch ? execute read-only tools, feed results
+ * back : forbidden action ? correction turn : final contract ? return).
+ * Never throws for model/protocol failures — outcomes are reported structurally
+ * (`ok:false` with `rejectionReason`) so the main loop can feed them back.
+ */
+export async function runContinuationSubagent(input: AgentSubagentRunInput): Promise<AgentSubagentRunResult> {
+  const agentName = input.agentName?.trim() || 'subagent';
+  const ports = input.ports;
+  const maxToolRounds = Math.max(0, Math.floor(input.maxToolRounds ?? 3));
+  const maxProtocolRetries = Math.max(0, Math.floor(input.maxProtocolRetries ?? 2));
+  const maxTurns = Math.max(1, Math.floor(input.maxTurns ?? maxToolRounds + maxProtocolRetries + 3));
+  const timeoutMs = input.timeoutMs !== undefined ? Math.max(0, Math.floor(input.timeoutMs)) : 120_000;
+  const prefill = input.prefill ?? '';
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onExternalAbort = (): void => {
+    controller.abort(input.signal?.reason ?? new Error('subagent aborted'));
+  };
+  if (input.signal) {
+    if (input.signal.aborted) {
+      onExternalAbort();
+    } else {
+      input.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  if (timeoutMs > 0) {
+    timer = setTimeout((): void => {
+      timedOut = true;
+      controller.abort(new Error('subagent timeout'));
+    }, timeoutMs);
+  }
+
+  const emit = (type: AgentSubagentEvent['type'], iteration: number, detail?: string): void => {
+    try {
+      input.onEvent?.({ type, agentName, iteration, ...(detail !== undefined ? { detail } : {}) });
+    } catch {
+      // Event sinks must never break the run.
+    }
+  };
+  const abortOutcome = (): AgentSubagentOutcome => (timedOut ? 'timeout' : 'aborted');
+
+  const messages: AiChatMessage[] = [
+    { role: 'system', content: input.systemPrompt?.trim() || DEFAULT_SUBAGENT_SYSTEM_PROMPT },
+    { role: 'user', content: input.prompt },
+  ];
+  const granted = new Set<string>();
+  const expandedReads: string[] = [];
+  const forbiddenActions: string[] = [];
+  let iterations = 0;
+  let toolRounds = 0;
+  let protocolRejections = 0;
+
+  const finish = (
+    outcome: AgentSubagentOutcome,
+    summary: string,
+    detail: string,
+    findings: readonly string[] = [],
+    rejectionReason?: string,
+  ): AgentSubagentRunResult => ({
+    agentName,
+    ok: outcome === 'completed',
+    outcome,
+    summary,
+    detail,
+    findings: [...findings],
+    iterations,
+    toolRounds,
+    protocolRejections,
+    forbiddenActions: [...forbiddenActions],
+    expandedReads: [...expandedReads],
+    ...(rejectionReason !== undefined ? { rejectionReason } : {}),
+  });
+
+  try {
+    // Seed reads are materialized once before the first model turn (not a tool round).
+    if (input.reads && input.reads.length > 0 && !controller.signal.aborted) {
+      try {
+        const seeded = await executeAgentToolCalls(
+          [{ kind: 'read', reads: [...input.reads] }],
+          ports,
+          { agentName, signal: controller.signal, granted },
+        );
+        expandedReads.push(...seeded.expandedReads);
+        messages.push({ role: 'user', content: `【种子资料】\n${seeded.text}` });
+      } catch (error) {
+        if (isAbortLike(error, controller.signal)) {
+          emit('failed', iterations, compactAgentProtocolError(error));
+          return finish(abortOutcome(), `${agentName} 已取消`, '', [], '种子资料调阅被中断');
+        }
+        messages.push({ role: 'user', content: `【种子资料】调阅失败：${compactAgentProtocolError(error)}` });
+      }
+    }
+
+    while (iterations < maxTurns) {
+      if (controller.signal.aborted) {
+        emit('failed', iterations, abortOutcome());
+        return finish(abortOutcome(), `${agentName} 已取消`, '', [], '运行被取消（AbortSignal）');
+      }
+      iterations += 1;
+      emit('model_turn', iterations);
+
+      let raw: string;
+      try {
+        raw = await input.modelCall([...messages], controller.signal);
+      } catch (error) {
+        if (controller.signal.aborted || isAbortLike(error, controller.signal)) {
+          emit('failed', iterations, compactAgentProtocolError(error));
+          return finish(abortOutcome(), `${agentName} 已取消`, '', [], '模型调用被中断（AbortSignal 或超时）');
+        }
+        const reason = compactAgentProtocolError(error);
+        emit('failed', iterations, reason);
+        return finish('model_error', `${agentName} 模型调用失败`, '', [], reason);
+      }
+      if (controller.signal.aborted) {
+        emit('failed', iterations, abortOutcome());
+        return finish(abortOutcome(), `${agentName} 已取消`, '', [], '模型返回时运行已被取消（AbortSignal 或超时）');
+      }
+      const rawText = typeof raw === 'string' ? raw : String(raw ?? '');
+
+      // 1) Tool batch?
+      let toolCalls: (AgentToolCall | AgentWebToolCall)[] | null = null;
+      try {
+        toolCalls = parseAgentSubagentToolCalls(rawText, prefill);
+      } catch (error) {
+        const reason = compactAgentProtocolError(error);
+        protocolRejections += 1;
+        emit('protocol_correction', iterations, reason);
+        if (protocolRejections > maxProtocolRetries) {
+          return finish('protocol_exhausted', `${agentName} 连续多次返回不合规工具输出`, '', [], reason);
+        }
+        messages.push({ role: 'assistant', content: rawText || '(空输出)' });
+        messages.push({
+          role: 'user',
+          content: `你上一次的工具输出没有被采纳。原因：${reason}\n请修正后重新输出 read/search/worldbook_search/web_search 批次，或直接交付最终 JSON {"summary":"...","detail":"...","findings":[...]}。`,
+        });
+        continue;
+      }
+
+      if (toolCalls && toolCalls.length > 0) {
+        messages.push({ role: 'assistant', content: rawText });
+        if (toolRounds >= maxToolRounds) {
+          messages.push({
+            role: 'user',
+            content: `只读工具轮次已用尽（上限 ${maxToolRounds} 轮）。请基于已有资料直接交付最终 JSON；无法证实的内容注明信息不足，不要编造。`,
+          });
+          continue;
+        }
+        toolRounds += 1;
+        try {
+          const executed = await executeAgentToolCalls(toolCalls, ports, { agentName, signal: controller.signal, granted });
+          expandedReads.push(...executed.expandedReads);
+          emit('tool_result', iterations, executed.expandedReads.join('；'));
+          messages.push({ role: 'user', content: executed.text });
+        } catch (error) {
+          if (isAbortLike(error, controller.signal)) {
+            emit('failed', iterations, compactAgentProtocolError(error));
+            return finish(abortOutcome(), `${agentName} 已取消`, '', [], '工具执行被中断（AbortSignal 或超时）');
+          }
+          messages.push({ role: 'user', content: `工具执行失败：${compactAgentProtocolError(error)}。请修正后重新输出，或直接交付最终 JSON。` });
+        }
+        continue;
+      }
+
+      // 2) Forbidden main-only action?
+      const forbidden = detectForbiddenSubagentAction(rawText, prefill);
+      if (forbidden) {
+        forbiddenActions.push(forbidden);
+        protocolRejections += 1;
+        emit('forbidden_tool', iterations, forbidden);
+        const reason = `子代理禁止执行动作「${forbidden}」：子代理只能调阅资料（read/search/worldbook_search/web_search）或交付最终结论，不能写入、不能派生子代理、不能输出主控动作。`;
+        if (protocolRejections > maxProtocolRetries) {
+          return finish(
+            'forbidden_tool',
+            `${agentName} 反复尝试禁止动作 ${forbidden}，已拒绝其交付`,
+            '',
+            [],
+            reason,
+          );
+        }
+        messages.push({ role: 'assistant', content: rawText || '(空输出)' });
+        messages.push({
+          role: 'user',
+          content: `${reason}\n请改用允许的调阅工具继续取证，或直接输出最终 JSON {"summary":"一句话结论","detail":"详细结论","findings":["关键发现"]}；不要输出任何 action 写动作或派工动作。`,
+        });
+        continue;
+      }
+
+      // 3) Final contract output.
+      const final = parseFinalOutput(rawText, prefill);
+      if (final) {
+        emit('completed', iterations, final.summary);
+        return finish('completed', final.summary, final.detail, final.findings);
+      }
+
+      // 4) Unrecognized output → correction turn.
+      const reason = '输出既不是允许的工具批次，也不是可用的最终结论 JSON';
+      protocolRejections += 1;
+      emit('protocol_correction', iterations, reason);
+      if (protocolRejections > maxProtocolRetries) {
+        return finish('protocol_exhausted', `${agentName} 连续多次返回不合规输出`, '', [], reason);
+      }
+      messages.push({ role: 'assistant', content: rawText || '(空输出)' });
+      messages.push({
+        role: 'user',
+        content: `你上一次的输出没有被采纳。原因：${reason}。请输出只读工具批次（read/search/worldbook_search/web_search），或直接输出最终 JSON {"summary":"一句话结论","detail":"详细结论","findings":["关键发现"]}。`,
+      });
+    }
+
+    emit('failed', iterations, 'turns_exhausted');
+    return finish(
+      'turns_exhausted',
+      `${agentName} 在 ${maxTurns} 次模型调用内没有交付结论`,
+      '',
+      [],
+      `已达最大轮次上限 ${maxTurns}`,
+    );
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (input.signal) {
+      input.signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+/** Object wrapper matching the upstream runtime-class shape, with injected defaults. */
+export class ContinuationSubagentRuntime {
+  private readonly defaultModelCall: AgentModelCaller | undefined;
+  private readonly defaultPorts: AgentToolRuntimePorts | undefined;
+
+  constructor(deps?: { readonly modelCall?: AgentModelCaller; readonly ports?: AgentToolRuntimePorts }) {
+    this.defaultModelCall = deps?.modelCall;
+    this.defaultPorts = deps?.ports;
+  }
+
+  async run(input: AgentSubagentRunInput): Promise<AgentSubagentRunResult> {
+    const modelCall = input.modelCall ?? this.defaultModelCall;
+    if (!modelCall) {
+      return {
+        agentName: input.agentName?.trim() || 'subagent',
+        ok: false,
+        outcome: 'model_error',
+        summary: '子代理缺少模型调用端口',
+        detail: '',
+        findings: [],
+        iterations: 0,
+        toolRounds: 0,
+        protocolRejections: 0,
+        forbiddenActions: [],
+        expandedReads: [],
+        rejectionReason: 'AgentSubagentRunInput.modelCall 与 runtime 默认模型端口均未装配',
+      };
+    }
+    return runContinuationSubagent({ ...input, modelCall, ports: input.ports ?? this.defaultPorts ?? {} });
+  }
+}

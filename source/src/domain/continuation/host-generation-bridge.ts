@@ -92,26 +92,40 @@ function defaultEstimateTokens(text: string): number {
   return Math.max(1, Math.round(weight));
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/**
+ * Splits a `loopTags` CSV list per upstream `d681465c` `validateLoopTags_ACU`:
+ * split by comma or Chinese comma (`/[,，]/`), trim each piece, drop empties.
+ * No other separator is honored — a tag may itself contain spaces or brackets.
+ */
+export function parseLoopTags(loopTagsCsv: string): string[] {
+  if (typeof loopTagsCsv !== 'string' || !loopTagsCsv.trim()) return [];
+  return loopTagsCsv
+    .split(/[,，]/)
+    .map((tag: string): string => tag.trim())
+    .filter((tag: string): boolean => tag.length > 0);
 }
 
-/** Validates that every tag listed in comma-separated `loopTags` appears as a closed block. */
+/**
+ * Validates `loopTags` with `d681465c`'s exact semantics: an empty tag list
+ * passes; otherwise EVERY tag must appear in `text` as a case-sensitive plain
+ * substring (`text.includes(tag)`). Plain-text markers (`【完成】`), single
+ * tags (`<end>`), and XML tags (`</story>`) all work without paired-tag
+ * matching, so a valid generation cannot fall into an infinite retry loop.
+ */
 export function validateContinuationLoopTags(text: string, loopTagsCsv: string): boolean {
-  const tags = String(loopTagsCsv ?? '')
-    .split(/[,，;；\s]+/)
-    .map(t => t.trim().replace(/^<\/?|\/?>$/g, ''))
-    .filter(Boolean);
+  const tags: string[] = parseLoopTags(loopTagsCsv);
   if (tags.length === 0) return true;
+  const haystack: string = typeof text === 'string' ? text : '';
   for (const tag of tags) {
-    const escaped = escapeRegExp(tag);
-    const regex = new RegExp(`<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?</${escaped}\\s*>`, 'i');
-    if (!regex.test(text)) {
+    if (!haystack.includes(tag)) {
       return false;
     }
   }
   return true;
 }
+
+/** Alias matching the upstream `validateLoopTags_ACU` name (clean vnext spelling). */
+export const validateLoopTags: (text: string, loopTagsCsv: string) => boolean = validateContinuationLoopTags;
 
 /**
  * Coordinates host generation lifecycle events for an active smart continuation turn.

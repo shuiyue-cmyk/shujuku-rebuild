@@ -355,6 +355,18 @@ describe('useContinuationRuntime (W4-F)', () => {
     expect(rt.task.value).toBeNull();
   });
 
+  it('default settings align with upstream #20 defaults (no stored section)', () => {
+    const rt = useContinuationRuntime();
+    const s = rt.settings.value;
+    expect(s.outlinePreview).toBe(false);
+    expect(s.autoNextStage).toBe(true);
+    expect(s.maxAutomaticStages).toBe(6);
+    expect(s.generationRetryLimit).toBe(3);
+    expect(s.minGenerationTokens).toBe(1000);
+    expect(s.totalDurationMinutes).toBe(0);
+    expect(s.webResearch.sources).toMatchObject({ moegirl: true, wikipediaZh: true });
+  });
+
   it('prompt segments round-trip enabled/deletable flags (domain-readable schema)', () => {
     const rt = useContinuationRuntime();
     const bundle = rt.parsePromptBundle(JSON.stringify({

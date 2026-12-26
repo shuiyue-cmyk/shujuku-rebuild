@@ -45,7 +45,16 @@ import {
   OutlineValidationError,
   planContinuationStageOutline,
   validateStageOutline,
+  type RichStageOutline,
+  type StageOutlinePacingContext,
+  type StageTempo,
 } from './outline-planner';
+import type { SqlWriteExecutor } from './agent/sql-write-transaction';
+import type {
+  ContinuationPromptDriftReport,
+} from './agent/run-cache-and-drift';
+import type { ContinuationWorldbookSnapshot } from './agent/worldbook-snapshot';
+import type { ContinuationHandoffLedgerV2 } from './agent/handoff-summarizer';
 
 export const DEFAULT_CONTINUATION_MATERIAL_MODULES = [
   'hooks',
@@ -130,6 +139,8 @@ export interface ContinuationRuntimeConfig {
     maxConcurrent: number; maxReads: number; maxExtraReads: number;
   }>;
   readonly promptCacheEnabled: boolean;
+  /** Multi-turn autonomous agent mode (Wave 8B); default false = linear instruction mode. */
+  readonly agenticMode: boolean;
 }
 
 /** TT web-research channel guard: only SearXNG (with an instance URL) can run in TauriTavern. */
@@ -163,6 +174,10 @@ export interface ContinuationDomainOptions {
   readonly defaultMaxDurationMs?: number;
   /** Host-injected web search used only when the TT guard passes (SearXNG). */
   readonly webResearchProvider?: (query: string) => Promise<string>;
+  /** Force multi-turn agentic mode regardless of settings (default: settings `agenticMode`). */
+  readonly agenticMode?: boolean;
+  /** Optional SQL executor handed to agent write transactions at commit. */
+  readonly sqlWriteExecutor?: SqlWriteExecutor;
 }
 
 interface PersistedContinuationPayload {
@@ -340,8 +355,9 @@ function readContinuationConfig(settings?: ISettingsDomain): ContinuationRuntime
   const webBase = {
     enabled: webSrc['enabled'] === true,
     sources: {
-      moegirl: webSourcesSrc['moegirl'] === true,
-      wikipediaZh: webSourcesSrc['wikipediaZh'] === true,
+      // #20 (`d681465c`) defaults: moegirl/zhwiki on; enwiki/baidu off.
+      moegirl: webSourcesSrc['moegirl'] !== false,
+      wikipediaZh: webSourcesSrc['wikipediaZh'] !== false,
       wikipediaEn: webSourcesSrc['wikipediaEn'] === true,
       baidu: webSourcesSrc['baidu'] === true,
     },
@@ -368,16 +384,19 @@ function readContinuationConfig(settings?: ISettingsDomain): ContinuationRuntime
       ? src['storyArcVolumePlan'].trim()
       : 'standard',
     customStoryArcVolumeCount: readOptionalNumber(src['customStoryArcVolumeCount']),
-    outlinePreview: src['outlinePreview'] !== false,
+    // #20 (`d681465c`) defaults restored: no outline preview gate, auto next
+    // stage on, 6 automatic stages, 3 generation retries, 1000-token floor,
+    // unlimited total duration.
+    outlinePreview: src['outlinePreview'] === true,
     loopTags: typeof src['loopTags'] === 'string' ? src['loopTags'].trim() : '',
-    minGenerationTokens: Math.floor(readNumber(src['minGenerationTokens'], 0, 0)),
-    autoNextStage: src['autoNextStage'] === true,
-    maxAutomaticStages: Math.floor(readNumber(src['maxAutomaticStages'], 3, 0)),
+    minGenerationTokens: Math.floor(readNumber(src['minGenerationTokens'], 1000, 0)),
+    autoNextStage: src['autoNextStage'] !== false,
+    maxAutomaticStages: Math.floor(readNumber(src['maxAutomaticStages'], 6, 0)),
     loopDelaySeconds: readNumber(src['loopDelaySeconds'], 5, 0),
     retryDelaySeconds: readNumber(src['retryDelaySeconds'], 3, 0),
-    generationRetryLimit: Math.floor(readNumber(src['generationRetryLimit'], 2, 0)),
-    internalAiRetryLimit: Math.floor(readNumber(src['internalAiRetryLimit'], 2, 0)),
-    totalDurationMinutes: readNumber(src['totalDurationMinutes'], 30, 0),
+    generationRetryLimit: Math.floor(readNumber(src['generationRetryLimit'], 3, 0)),
+    internalAiRetryLimit: Math.floor(readNumber(src['internalAiRetryLimit'], 3, 0)),
+    totalDurationMinutes: readNumber(src['totalDurationMinutes'], 0, 0),
     maxConsecutivePressureTurns: Math.floor(readNumber(src['maxConsecutivePressureTurns'], 0, 0)),
     storyWindowFloors: Math.floor(readNumber(src['storyWindowFloors'], 0, 0)),
     storyTailFloors: Math.floor(readNumber(src['storyTailFloors'], 0, 0)),
@@ -415,6 +434,7 @@ function readContinuationConfig(settings?: ISettingsDomain): ContinuationRuntime
       maxExtraReads: Math.floor(readNumber(budgetSrc['maxExtraReads'], 0, 0)),
     },
     promptCacheEnabled: src['promptCacheEnabled'] !== false,
+    agenticMode: src['agenticMode'] === true,
   };
 }
 
@@ -547,6 +567,8 @@ export class ContinuationDomainService implements IContinuationDomain {
   private readonly stateListeners = new Set<(state: ContinuationSessionState) => void>();
   private readonly materialListeners = new Set<(chatId: string | null) => void>();
   private readonly configuredMaxRetriesPerTurn: number | undefined;
+  private readonly explicitDefaultDurationMs: number | undefined;
+  private readonly configuredAgenticMode: boolean | undefined;
   private attachedBridge: ContinuationHostGenerationBridge | undefined;
   private hostTurnSeq = 0;
   private persistQueue: Promise<boolean> = Promise.resolve(true);
@@ -661,16 +683,23 @@ export class ContinuationDomainService implements IContinuationDomain {
     this.configuredMaxRetriesPerTurn = options.maxRetriesPerTurn !== undefined
       ? Math.max(0, Math.floor(options.maxRetriesPerTurn))
       : undefined;
+    this.explicitDefaultDurationMs = options.defaultMaxDurationMs !== undefined
+      ? Math.max(0, Math.floor(options.defaultMaxDurationMs))
+      : undefined;
+    this.configuredAgenticMode = options.agenticMode;
 
     this.runner = new ContinuationRunner({
       aiGateway: this.aiGateway,
       materialStore: this.materialStore,
       ...(options.epochGuard !== undefined ? { epochGuard: options.epochGuard } : {}),
+      ...(options.host ? { host: options.host } : {}),
       clock: this.clock,
       logger: this.logger,
       maxRetriesPerTurn: options.maxRetriesPerTurn ?? DEFAULT_MAX_RETRIES_PER_TURN,
       maxTurnLogs: options.maxTurnLogs ?? DEFAULT_MAX_TURN_LOGS,
       ...(options.webResearchProvider ? { webResearchProvider: options.webResearchProvider } : {}),
+      ...(this.configuredAgenticMode !== undefined ? { agenticMode: this.configuredAgenticMode } : {}),
+      ...(options.sqlWriteExecutor ? { sqlWriteExecutor: options.sqlWriteExecutor } : {}),
     });
   }
 
@@ -711,6 +740,29 @@ export class ContinuationDomainService implements IContinuationDomain {
     return this.materialStore;
   }
 
+  /** Structured V2 handoff ledger for a session (Wave 8B runner-carried state). */
+  getHandoffLedger(sessionId: string): ContinuationHandoffLedgerV2 | null {
+    return this.runner.getHandoffLedger(sessionId);
+  }
+
+  /** Last read-only worldbook snapshot captured for a session run. */
+  getLastWorldbookSnapshot(sessionId: string): ContinuationWorldbookSnapshot | undefined {
+    return this.runner.getLastWorldbookSnapshot(sessionId);
+  }
+
+  /** Last prompt prefix-drift report for a session (prompt-cache diagnostics). */
+  getPromptDriftReport(sessionId: string): ContinuationPromptDriftReport | undefined {
+    return this.runner.getLastPromptDriftReport(sessionId);
+  }
+
+  /** Iteration run-cache state for `(chatId, sessionId)` when prompt cache ran. */
+  getRunCacheState(sessionId: string, chatId?: string | null): ReturnType<ContinuationRunner['getCachedRunState']> {
+    const scope = chatId !== undefined ? (chatId?.trim() || '__default__') : undefined;
+    const session = this.sessions.get(sessionId);
+    const resolvedChat = scope ?? session?.chatId ?? '__default__';
+    return this.runner.getCachedRunState(resolvedChat, sessionId);
+  }
+
   getSession(sessionId: string): ContinuationSessionState | null {
     const session = this.sessions.get(sessionId);
     return session ? cloneSession(session) : null;
@@ -745,9 +797,11 @@ export class ContinuationDomainService implements IContinuationDomain {
     const defaultTotalStages = volumeCount !== null && volumeCount >= 1
       ? Math.floor(volumeCount)
       : this.defaultMaxStages;
+    // #20: totalDurationMinutes 0 = unlimited unless the host explicitly
+    // configured a constructor-level duration default.
     const defaultDurationMs = cfg.totalDurationMinutes > 0
       ? Math.floor(cfg.totalDurationMinutes * 60_000)
-      : this.defaultMaxDurationMs;
+      : (this.explicitDefaultDurationMs ?? 0);
 
     const session: ContinuationSessionState = {
       sessionId,
@@ -1043,6 +1097,30 @@ export class ContinuationDomainService implements IContinuationDomain {
     const cfg = this.getRuntimeConfig();
     const presetId = this.resolveAgentPresetId('outline');
 
+    // V39 pacing context (#19): previous stage tempo + trailing pressure
+    // streak from the last rich outline, enforced by the planner after parse.
+    let previousTempo: StageTempo | null = null;
+    let leadingPressureStreak = 0;
+    for (let i = session.outlines.length - 1; i >= 0; i -= 1) {
+      const rich = session.outlines[i] as RichStageOutline;
+      const tempo = rich.tempo ?? rich.stageTempo;
+      if (tempo === 'buildup' || tempo === 'mixed' || tempo === 'surge' || tempo === 'aftermath') {
+        previousTempo = tempo;
+      }
+      const turns = rich.turns;
+      if (turns && turns.length > 0) {
+        let streak = 0;
+        for (let t = turns.length - 1; t >= 0; t -= 1) {
+          const pacing = turns[t]?.pacing;
+          if (pacing === 'pressure' || pacing === 'turn') streak += 1;
+          else break;
+        }
+        leadingPressureStreak = streak;
+      }
+      if (previousTempo !== null || leadingPressureStreak > 0) break;
+    }
+    const pacingContext: StageOutlinePacingContext = { previousTempo, leadingPressureStreak };
+
     try {
       const outline = await planContinuationStageOutline({
         sessionId,
@@ -1053,6 +1131,8 @@ export class ContinuationDomainService implements IContinuationDomain {
         ...(presetId ? { presetId } : {}),
         aiGateway: this.aiGateway,
         ...(signal !== undefined ? { signal } : {}),
+        pacingContext,
+        maxConsecutivePressureTurns: cfg.maxConsecutivePressureTurns,
       });
 
       // Custom stage-size bounds clamp the planned turn count.
@@ -1308,6 +1388,19 @@ export class ContinuationDomainService implements IContinuationDomain {
       contextExtractRules: cfg.contextExtractRules,
       contextExcludeRules: cfg.contextExcludeRules,
       webResearchEnabled: cfg.webResearch.effectiveEnabled,
+      webResearchPageCharLimit: cfg.webResearch.pageCharLimit,
+      promptCacheEnabled: cfg.promptCacheEnabled,
+      agenticMode: this.configuredAgenticMode ?? cfg.agenticMode,
+      agentReadTokenBudget: cfg.agentReadTokenBudget,
+      agentReadFallbackTokens: cfg.agentReadFallbackTokens,
+      ...(cfg.agentRunBudget.maxIterations > 0
+        || cfg.agentRunBudget.maxDelegations > 0
+        || cfg.agentRunBudget.maxSameAgent > 0
+        || cfg.agentRunBudget.maxConcurrent > 0
+        || cfg.agentRunBudget.maxReads > 0
+        || cfg.agentRunBudget.maxExtraReads > 0
+        ? { agentRunBudget: cfg.agentRunBudget }
+        : {}),
       onStateChange: (next) => {
         if (this.clearGeneration !== clearGenAtStart || !this.sessions.has(sessionId)) {
           return;

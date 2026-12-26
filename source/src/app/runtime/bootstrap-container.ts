@@ -25,7 +25,11 @@ import {
 import { SupportAssistantService } from '../../domain/assistants/support-assistant';
 import { TemplateAssistantService } from '../../domain/assistants/template-assistant';
 import { VisualizerDomainService } from '../../domain/assistants/visualizer-domain';
-import { ContinuationDomainService } from '../../domain/continuation/continuation-domain';
+import {
+  CONTINUATION_SETTINGS_SECTION,
+  ContinuationDomainService,
+} from '../../domain/continuation/continuation-domain';
+import { createContinuationWebResearchProvider } from '../../domain/continuation/agent/web-research-client';
 import { ContinuationHostGenerationBridge } from '../../domain/continuation/host-generation-bridge';
 import { OptimizationDomainService } from '../../domain/optimization/optimization-domain';
 import { createDefaultVectorFileStore, type VectorIndexedDbFactoryLike } from '../../domain/vector/vector-index-store';
@@ -174,6 +178,69 @@ function restoreGlobalProperty(record: MountedGlobalApiRecord): void {
       }
     }
   }
+}
+
+function isSettingsRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+interface ContinuationWebResearchProviderSettings {
+  readonly sources: readonly string[] | undefined;
+  readonly searchProvider: string;
+  readonly searxngBaseUrl: string;
+  readonly pageCharLimit: number | undefined;
+  readonly blockedDomains: string | undefined;
+}
+
+/**
+ * Reads the live `continuationSettings.webResearch` section tolerantly.
+ * A missing section/sources object keeps `sources: undefined` so the
+ * web-research provider falls back to its encyclopedia defaults; an
+ * explicitly present sources object is honoured exactly (plus `searxng`
+ * when SearXNG with an instance URL is the configured channel).
+ */
+function readContinuationWebResearchProviderSettings(
+  rawSection: unknown,
+): ContinuationWebResearchProviderSettings {
+  if (!isSettingsRecord(rawSection) || !isSettingsRecord(rawSection['webResearch'])) {
+    return {
+      sources: undefined,
+      searchProvider: 'searxng',
+      searxngBaseUrl: '',
+      pageCharLimit: undefined,
+      blockedDomains: undefined,
+    };
+  }
+  const web: Record<string, unknown> = rawSection['webResearch'];
+  const searchProvider: string = typeof web['searchProvider'] === 'string' && web['searchProvider'].trim()
+    ? web['searchProvider'].trim()
+    : 'searxng';
+  const searxngBaseUrl: string = typeof web['searxngBaseUrl'] === 'string'
+    ? web['searxngBaseUrl'].trim()
+    : '';
+  let sources: readonly string[] | undefined;
+  if (isSettingsRecord(web['sources'])) {
+    const sourcesRecord: Record<string, unknown> = web['sources'];
+    const list: string[] = [];
+    if (sourcesRecord['moegirl'] === true) list.push('moegirl');
+    if (sourcesRecord['wikipediaZh'] === true) list.push('zhwiki');
+    if (sourcesRecord['wikipediaEn'] === true) list.push('enwiki');
+    if (sourcesRecord['baidu'] === true) list.push('baidu');
+    if (searchProvider.toLowerCase() === 'searxng' && searxngBaseUrl) list.push('searxng');
+    sources = list;
+  }
+  const pageCharLimitRaw: number = Number(web['pageCharLimit']);
+  return {
+    sources,
+    searchProvider,
+    searxngBaseUrl,
+    pageCharLimit: Number.isFinite(pageCharLimitRaw) && pageCharLimitRaw > 0
+      ? Math.floor(pageCharLimitRaw)
+      : undefined,
+    blockedDomains: typeof web['blockedDomains'] === 'string' && web['blockedDomains']
+      ? web['blockedDomains']
+      : undefined,
+  };
 }
 
 /**
@@ -734,6 +801,34 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           epochGuard: c.resolve(APP_TOKENS.EpochGuard),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
+          // Real TT web research (#17): the provider reads the live
+          // continuation webResearch settings on every invocation so
+          // Moegirl / Zh-Wiki / En-Wiki / SearXNG actually execute
+          // (encyclopedia APIs directly, SearXNG via the TT same-origin
+          // proxy with host CSRF headers) instead of silently skipping.
+          webResearchProvider: async (query: string): Promise<string> => {
+            const webSettings: ContinuationWebResearchProviderSettings =
+              readContinuationWebResearchProviderSettings(
+                c.resolve(APP_TOKENS.SettingsDomain).getActiveProfile().sections[CONTINUATION_SETTINGS_SECTION],
+              );
+            const provider: (query: string, signal?: AbortSignal) => Promise<string> =
+              createContinuationWebResearchProvider({
+                ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+                getRequestHeaders: (): Record<string, string> =>
+                  c.resolve(APP_TOKENS.HostGateway).getRequestHeaders(),
+                logger: c.resolve(APP_TOKENS.Logger),
+                ...(webSettings.sources !== undefined ? { sources: webSettings.sources } : {}),
+                searchProvider: webSettings.searchProvider,
+                searxngBaseUrl: webSettings.searxngBaseUrl,
+                ...(webSettings.pageCharLimit !== undefined
+                  ? { pageCharLimit: webSettings.pageCharLimit }
+                  : {}),
+                ...(webSettings.blockedDomains !== undefined
+                  ? { blockedDomains: webSettings.blockedDomains }
+                  : {}),
+              });
+            return provider(query);
+          },
         }),
     );
   }

@@ -1086,3 +1086,219 @@ describe('createUdbAppRuntime Wave5-A wiring', () => {
     expect(fallbackSpy).toHaveBeenCalledTimes(1);
   });
 });
+
+// ─── Wave 8B-2 bootstrap web-research wiring (#17) ───
+
+interface W8b2RecordedCall {
+  readonly url: string;
+  readonly init: RequestInit | undefined;
+}
+
+function createW8b2FakeResponse(body: { readonly json?: unknown; readonly text?: string }): Response {
+  const fake: Record<string, unknown> = {
+    ok: true,
+    status: 200,
+    json: (): Promise<unknown> => Promise.resolve(body.json ?? {}),
+    text: (): Promise<string> => Promise.resolve(body.text ?? ''),
+  };
+  return fake as unknown as Response;
+}
+
+function createW8b2Fetch(): { fetchFn: typeof fetch; calls: W8b2RecordedCall[] } {
+  const calls: W8b2RecordedCall[] = [];
+  const fetchFn: typeof fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url: string = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+    calls.push({ url, init });
+    if (url.startsWith('/api/search/searxng')) {
+      const html: string = '<article class="result"><h3><a href="https://example.org/a">标题甲</a></h3>'
+        + '<p class="content">摘要甲</p></article>';
+      return Promise.resolve(createW8b2FakeResponse({ text: html }));
+    }
+    const parsed: URL = new URL(url);
+    if (parsed.searchParams.get('action') === 'opensearch') {
+      return Promise.resolve(createW8b2FakeResponse({
+        json: ['q', ['初音未来'], ['desc'], ['https://zh.moegirl.org.cn/初音未来']],
+      }));
+    }
+    if (parsed.searchParams.get('prop') === 'extracts') {
+      const title: string = parsed.searchParams.get('titles') ?? '';
+      return Promise.resolve(createW8b2FakeResponse({
+        json: { query: { pages: { 1: { title, extract: `${title} 词条正文。` } } } },
+      }));
+    }
+    return Promise.resolve(createW8b2FakeResponse({
+      json: { query: { search: [{ title: '初音未来', snippet: '摘要' }] } },
+    }));
+  };
+  return { fetchFn, calls };
+}
+
+describe('createUdbAppRuntime W8B-2 webResearchProvider wiring (#17)', () => {
+  const runtimes: UdbAppRuntime[] = [];
+
+  afterEach(async (): Promise<void> => {
+    while (runtimes.length > 0) {
+      await runtimes.pop()?.dispose();
+    }
+    vi.unstubAllGlobals();
+  });
+
+  function buildWebRuntime(options: {
+    readonly fetchFn: typeof fetch;
+    readonly settings: ISettingsDomain;
+    readonly ai?: IAiGateway;
+  }): UdbAppRuntime {
+    const fakeHost = createW5FakeHost({ chatId: 'chat-web-1', chat: [] });
+    const mutableHost = fakeHost.host as unknown as { getRequestHeaders: () => Record<string, string> };
+    mutableHost.getRequestHeaders = (): Record<string, string> => ({ 'x-csrf-token': 'csrf-w8b2' });
+    const runtime: UdbAppRuntime = createUdbAppRuntime({
+      getWindow: (): Record<string, unknown> => ({}),
+      mountGlobalApi: false,
+      fetchFn: options.fetchFn,
+      overrides: {
+        host: fakeHost.host,
+        settings: options.settings,
+        table: createW5FakeTable(null),
+        worldbook: createW5FakeWorldbook().domain,
+        ai: options.ai ?? createW5FakeAi().gateway,
+      },
+    });
+    runtimes.push(runtime);
+    return runtime;
+  }
+
+  function extractWebProvider(runtime: UdbAppRuntime): (query: string) => Promise<string> {
+    const holder = runtime.services.continuation as unknown as {
+      runner: { readonly webResearchProvider?: (query: string) => Promise<string> };
+    };
+    const provider: ((query: string) => Promise<string>) | undefined = holder.runner.webResearchProvider;
+    expect(provider).toBeDefined();
+    if (!provider) throw new Error('bootstrap did not wire a webResearchProvider');
+    return provider;
+  }
+
+  it('wires a real provider: encyclopedia + TT SearXNG execute with CSRF headers and live settings', async (): Promise<void> => {
+    const { fetchFn, calls } = createW8b2Fetch();
+    const settings: ISettingsDomain = createW5FakeSettings({
+      continuationSettings: {
+        webResearch: {
+          enabled: true,
+          sources: { moegirl: true, wikipediaZh: true, wikipediaEn: false, baidu: false },
+          searchProvider: 'searxng',
+          searxngBaseUrl: 'https://searx.example.org',
+          pageCharLimit: 4000,
+          blockedDomains: '',
+        },
+      },
+    });
+    const runtime: UdbAppRuntime = buildWebRuntime({ fetchFn, settings });
+    const provider: (query: string) => Promise<string> = extractWebProvider(runtime);
+
+    const text: string = await provider('初音未来');
+    expect(text).toContain('萌娘百科');
+    expect(text).toContain('中文维基百科');
+    expect(text).toContain('SearXNG 搜索结果');
+    expect(text).toContain('标题甲');
+    expect(calls.some((c: W8b2RecordedCall): boolean => c.url.includes('zh.moegirl.org.cn'))).toBe(true);
+    expect(calls.some((c: W8b2RecordedCall): boolean => c.url.includes('zh.wikipedia.org'))).toBe(true);
+    const searxCall: W8b2RecordedCall | undefined = calls.find(
+      (c: W8b2RecordedCall): boolean => c.url.startsWith('/api/search/searxng'),
+    );
+    expect(searxCall).toBeDefined();
+    expect(searxCall?.init?.method).toBe('POST');
+    const headers: Record<string, unknown> = (searxCall?.init?.headers ?? {}) as Record<string, unknown>;
+    expect(headers['x-csrf-token']).toBe('csrf-w8b2');
+    const body: Record<string, unknown> = JSON.parse(String(searxCall?.init?.body ?? '{}')) as Record<string, unknown>;
+    expect(body['baseUrl']).toBe('https://searx.example.org');
+    expect(body['query']).toBe('初音未来');
+
+    // Live settings: switching sources is honoured on the next invocation
+    // (the provider re-reads the settings section instead of a frozen copy).
+    const sections = settings.getActiveProfile().sections as Record<string, unknown>;
+    sections['continuationSettings'] = {
+      webResearch: {
+        enabled: true,
+        sources: { moegirl: false, wikipediaZh: false, wikipediaEn: true, baidu: false },
+        searchProvider: 'searxng',
+        searxngBaseUrl: '',
+        pageCharLimit: 4000,
+        blockedDomains: '',
+      },
+    };
+    const before: number = calls.length;
+    const switched: string = await provider('Hatsune Miku');
+    const batch: W8b2RecordedCall[] = calls.slice(before);
+    expect(switched).toContain('英文维基百科');
+    expect(switched).not.toContain('萌娘百科：');
+    expect(batch.some((c: W8b2RecordedCall): boolean => c.url.includes('moegirl'))).toBe(false);
+    expect(batch.some((c: W8b2RecordedCall): boolean => c.url.startsWith('/api/search/searxng'))).toBe(false);
+    expect(batch.some((c: W8b2RecordedCall): boolean => c.url.includes('en.wikipedia.org'))).toBe(true);
+
+    const beforeEmpty: number = calls.length;
+    await expect(provider('   ')).resolves.toBe('');
+    expect(calls).toHaveLength(beforeEmpty);
+  });
+
+  it('a real continuation run executes the provider instead of silently skipping web research', async (): Promise<void> => {
+    const { fetchFn, calls } = createW8b2Fetch();
+    const settings: ISettingsDomain = createW5FakeSettings({
+      continuationSettings: {
+        webResearch: {
+          enabled: true,
+          sources: { moegirl: true, wikipediaZh: true, wikipediaEn: false, baidu: false },
+          searchProvider: 'searxng',
+          searxngBaseUrl: 'https://searx.example.org',
+          pageCharLimit: 4000,
+          blockedDomains: '',
+        },
+      },
+    });
+    const ai: { gateway: IAiGateway; requests: AiCompletionRequest[] } = createW5FakeAi();
+    const runtime: UdbAppRuntime = buildWebRuntime({ fetchFn, settings, ai: ai.gateway });
+    const continuation = runtime.services.continuation as unknown as {
+      createSession: (options: {
+        chatId?: string | null;
+        seedOutlines?: readonly {
+          stageIndex: number; title: string; goal: string; beats: string[];
+          targetTurns: number; status: 'awaiting_review';
+        }[];
+      }) => { readonly sessionId: string };
+      approveOutline: (sessionId: string) => unknown;
+      startOrResume: (
+        sessionId: string,
+        executor: (instruction: string, signal: AbortSignal) => Promise<{ ok: boolean }>,
+      ) => Promise<{ readonly status: string }>;
+    };
+
+    const session: { readonly sessionId: string } = continuation.createSession({
+      chatId: 'chat-web-1',
+      seedOutlines: [{
+        stageIndex: 0,
+        title: '初音未来',
+        goal: '介绍初音未来',
+        beats: ['介绍初音未来'],
+        targetTurns: 1,
+        status: 'awaiting_review',
+      }],
+    });
+    continuation.approveOutline(session.sessionId);
+    const final: { readonly status: string } = await continuation.startOrResume(
+      session.sessionId,
+      async (_instruction: string, _signal: AbortSignal): Promise<{ ok: boolean }> => ({ ok: true }),
+    );
+
+    expect(final.status).not.toBe('failed');
+    // The provider really ran: encyclopedia + SearXNG fetches were issued...
+    expect(calls.some((c: W8b2RecordedCall): boolean => c.url.includes('moegirl') || c.url.includes('wikipedia.org'))).toBe(true);
+    expect(calls.some((c: W8b2RecordedCall): boolean => c.url.startsWith('/api/search/searxng'))).toBe(true);
+    // ...and its text reached the turn-instruction AI request.
+    const aiText: string = ai.requests
+      .flatMap((req: AiCompletionRequest): string[] => req.messages.map((m): string => m.content))
+      .join('\n');
+    expect(aiText).toContain('萌娘百科');
+  });
+});

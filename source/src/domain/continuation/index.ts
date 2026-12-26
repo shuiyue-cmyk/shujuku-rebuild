@@ -3,6 +3,7 @@
  */
 
 export * from './material-store';
+export * from './agent';
 export * from './outline-planner';
 export * from './continuation-runner';
 export * from './host-generation-bridge';

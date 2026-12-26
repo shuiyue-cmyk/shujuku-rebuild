@@ -7,6 +7,12 @@
 
 import { getSortedSheets, type TableCatalog, type TableCellValue } from '../../core/table-model';
 import type { ContinuationMaterial } from '../m5-contracts';
+import {
+  searchContinuationCorpus,
+  type CorpusMaterial,
+  type ContinuationSearchResult,
+  type SearchContinuationCorpusOptions,
+} from './agent/sql-write-transaction';
 
 export interface MaterialModuleStatus {
   readonly moduleKey: string;
@@ -419,6 +425,29 @@ export class ContinuationMaterialStore {
 
   exportSnapshot(chatId?: string | null): ContinuationMaterial[] {
     return this.list(undefined, chatId).map(cloneMaterial);
+  }
+
+  /** Materials shaped for the agent corpus search (`searchContinuationCorpus`). */
+  toCorpusMaterials(chatId?: string | null): CorpusMaterial[] {
+    return this.list(undefined, chatId).map((material) => ({
+      id: material.id,
+      moduleKey: material.moduleKey,
+      title: material.title,
+      content: material.content,
+    }));
+  }
+
+  /** Scoped corpus search over this chat's materials only (structured hits). */
+  searchMaterials(
+    query: string,
+    chatId?: string | null,
+    options?: SearchContinuationCorpusOptions,
+  ): ContinuationSearchResult {
+    return searchContinuationCorpus(
+      { materials: this.toCorpusMaterials(chatId) },
+      query,
+      options ?? {},
+    );
   }
 
   importSnapshot(chatId: string | null | undefined, materials: readonly ContinuationMaterial[]): void {
