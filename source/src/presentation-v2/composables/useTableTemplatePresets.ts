@@ -1,5 +1,5 @@
 import { computed, getCurrentScope, onScopeDispose, ref } from 'vue';
-import type { TableCatalog } from '../../core/table-model';
+import { createEmptySheet, type PlacementConfig, type TableCatalog } from '../../core/table-model';
 import type { ApplyTemplateCatalogOptions, ApplyTemplateCatalogResult } from '../../domain/table/table-domain';
 import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
@@ -11,6 +11,7 @@ import {
   computeDestructiveTemplateBlockers_ACU,
 } from './template-destructive-confirm';
 import type { SettingsSnapshot } from '../../domain/contracts';
+import { DEFAULT_TABLE_TEMPLATE_JSON } from '../../domain/settings/default-table-template';
 import { computeCatalogFingerprint } from '../../domain/assistants/template-assistant';
 import { resolveActiveTemplateJson } from '../../domain/settings/template-preset-manager';
 import { UdbChatMetaStore } from '../../infra/persistence/chat-meta-store';
@@ -57,6 +58,222 @@ function parseTemplateCatalogJson(rawJson: string): TableCatalog | null {
   } catch {
     return null;
   }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cloneJsonValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value ?? null)) as T;
+}
+
+const IMPORT_DEFAULT_PLACEMENT_ACU: PlacementConfig = {
+  position: 'at_depth_as_system',
+  depth: 2,
+  order: 10000,
+};
+
+function normalizeImportedPlacement_ACU(raw: unknown, fallback: PlacementConfig): PlacementConfig {
+  if (!isPlainRecord(raw)) return { ...fallback };
+  const position = typeof raw['position'] === 'string' && raw['position'].trim()
+    ? raw['position']
+    : fallback.position;
+  const depthRaw = raw['depth'];
+  const depthValue = typeof depthRaw === 'number' ? depthRaw : Number(depthRaw);
+  const orderRaw = raw['order'];
+  const orderValue = typeof orderRaw === 'number' ? orderRaw : Number(orderRaw);
+  return {
+    position,
+    depth: Number.isFinite(depthValue) ? depthValue : fallback.depth,
+    order: Number.isFinite(orderValue) ? orderValue : fallback.order,
+  };
+}
+
+const IMPORT_UPDATE_CONFIG_FIELDS_ACU = [
+  'uiSentinel',
+  'contextDepth',
+  'updateFrequency',
+  'batchSize',
+  'skipFloors',
+] as const;
+
+const IMPORT_LEGACY_SENTINEL_FIELDS_ACU = [
+  'contextDepth',
+  'updateFrequency',
+  'batchSize',
+  'skipFloors',
+] as const;
+
+/**
+ * TB-11 (d681465c `parseImportedTemplateData_ACU` parity): fully normalize an
+ * imported template so minimal/legacy exports work reliably. Fills `mate`
+ * (incl. global injection placements + the updateConfig `-1` sentinel
+ * migration for legacy `0` values) and, per sheet, `uid`, `sourceData`,
+ * `updateConfig`, `exportConfig`, and `orderNo` defaults. Unknown extra
+ * fields on sheets/configs are preserved. Returns null when the payload is
+ * not a template object with at least one `sheet_*` entry carrying a header
+ * row.
+ */
+export function normalizeImportedTemplateCatalog_ACU(raw: unknown): TableCatalog | null {
+  let parsed: unknown = raw;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed) as unknown;
+      for (let depth = 0; depth < 2 && typeof parsed === 'string'; depth += 1) {
+        const inner = (parsed as string).trim();
+        if (!inner) return null;
+        parsed = JSON.parse(inner) as unknown;
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!isPlainRecord(parsed)) return null;
+
+  const sheetKeys = Object.keys(parsed).filter(key => key.startsWith('sheet_'));
+  if (sheetKeys.length === 0) return null;
+
+  const rawMate = isPlainRecord(parsed['mate']) ? parsed['mate'] : {};
+  // Baseline `parseImportedTemplateData_ACU` rejects a present-but-wrong
+  // mate.type; a missing mate/type is filled with defaults below.
+  if (rawMate['type'] !== undefined && rawMate['type'] !== 'chatSheets') return null;
+  const alreadyMigrated = rawMate['updateConfigUiSentinel'] === -1;
+  const rawGlobalInjection = isPlainRecord(rawMate['globalInjectionConfig'])
+    ? rawMate['globalInjectionConfig']
+    : {};
+  const mate: Record<string, unknown> = {
+    ...cloneJsonValue(rawMate),
+    type: 'chatSheets',
+    version: typeof rawMate['version'] === 'number' && Number.isFinite(rawMate['version'])
+      ? rawMate['version']
+      : 1,
+    updateConfigUiSentinel: -1,
+    globalInjectionConfig: {
+      readableEntryPlacement: normalizeImportedPlacement_ACU(
+        rawGlobalInjection['readableEntryPlacement'],
+        IMPORT_DEFAULT_PLACEMENT_ACU,
+      ),
+      wrapperPlacement: normalizeImportedPlacement_ACU(
+        rawGlobalInjection['wrapperPlacement'],
+        IMPORT_DEFAULT_PLACEMENT_ACU,
+      ),
+    },
+  };
+
+  const catalog: Record<string, unknown> = { mate };
+  for (let sheetIndex = 0; sheetIndex < sheetKeys.length; sheetIndex += 1) {
+    const sheetKey = sheetKeys[sheetIndex]!;
+    const sheetRaw = parsed[sheetKey];
+    if (!isPlainRecord(sheetRaw)) return null;
+    const content = sheetRaw['content'];
+    if (!Array.isArray(content) || content.length === 0 || !Array.isArray(content[0]) || content[0].length === 0) {
+      return null;
+    }
+    // `name` stays required (baseline parity); the TB-11 defaulting covers
+    // mate/sourceData/updateConfig/exportConfig/orderNo/uid, not the name.
+    if (typeof sheetRaw['name'] !== 'string' || !sheetRaw['name'].trim()) return null;
+    const name = sheetRaw['name'];
+    const uid = typeof sheetRaw['uid'] === 'string' && sheetRaw['uid'].trim()
+      ? sheetRaw['uid']
+      : sheetKey;
+    const orderNoRaw = sheetRaw['orderNo'];
+    const orderNo = typeof orderNoRaw === 'number' && Number.isFinite(orderNoRaw)
+      ? orderNoRaw
+      : sheetIndex;
+    const defaults = createEmptySheet({
+      uid,
+      name,
+      headers: content[0] as Array<string | number | null>,
+      orderNo,
+    });
+
+    // sourceData: string fields default to ''; provided strings win; list /
+    // record extras (ddl, hiddenPhysicalColumns, aliases) are preserved.
+    const rawSourceData = isPlainRecord(sheetRaw['sourceData']) ? sheetRaw['sourceData'] : {};
+    const sourceData: Record<string, unknown> = { ...cloneJsonValue(rawSourceData) };
+    for (const field of ['note', 'initNode', 'deleteNode', 'updateNode', 'insertNode'] as const) {
+      sourceData[field] = typeof rawSourceData[field] === 'string'
+        ? rawSourceData[field]
+        : defaults.sourceData[field];
+    }
+    if (rawSourceData['ddl'] !== undefined && typeof rawSourceData['ddl'] !== 'string') {
+      delete sourceData['ddl'];
+    }
+    if (rawSourceData['hiddenPhysicalColumns'] !== undefined && !Array.isArray(rawSourceData['hiddenPhysicalColumns'])) {
+      delete sourceData['hiddenPhysicalColumns'];
+    }
+    if (rawSourceData['tableAliases'] !== undefined && !Array.isArray(rawSourceData['tableAliases'])) {
+      delete sourceData['tableAliases'];
+    }
+    if (rawSourceData['columnAliases'] !== undefined && !isPlainRecord(rawSourceData['columnAliases'])) {
+      delete sourceData['columnAliases'];
+    }
+
+    // updateConfig: known sentinel fields default to -1; legacy `0` values
+    // migrate to -1 unless the template was already sentinel-migrated.
+    const rawUpdateConfig = isPlainRecord(sheetRaw['updateConfig']) ? sheetRaw['updateConfig'] : {};
+    const updateConfig: Record<string, unknown> = { ...cloneJsonValue(rawUpdateConfig) };
+    for (const field of IMPORT_UPDATE_CONFIG_FIELDS_ACU) {
+      const value = rawUpdateConfig[field];
+      updateConfig[field] = typeof value === 'number' && Number.isFinite(value) ? value : -1;
+    }
+    if (!alreadyMigrated) {
+      updateConfig['uiSentinel'] = -1;
+      for (const field of IMPORT_LEGACY_SENTINEL_FIELDS_ACU) {
+        if (updateConfig[field] === 0) updateConfig[field] = -1;
+      }
+    }
+
+    // exportConfig: overlay provided fields on the canonical defaults, then
+    // repair any required field that is missing or wrongly typed.
+    const rawExportConfig = isPlainRecord(sheetRaw['exportConfig']) ? sheetRaw['exportConfig'] : {};
+    const exportConfig: Record<string, unknown> = {
+      ...cloneJsonValue(defaults.exportConfig),
+      ...cloneJsonValue(rawExportConfig),
+    };
+    for (const field of ['enabled', 'splitByRow', 'preventRecursion', 'extraIndexEnabled'] as const) {
+      if (typeof exportConfig[field] !== 'boolean') exportConfig[field] = defaults.exportConfig[field];
+    }
+    for (const field of ['entryName', 'entryType', 'keywords', 'injectionTemplate', 'extraIndexEntryName', 'extraIndexInjectionTemplate'] as const) {
+      if (typeof exportConfig[field] !== 'string') exportConfig[field] = defaults.exportConfig[field];
+    }
+    if (!Array.isArray(exportConfig['extraIndexColumns'])) {
+      exportConfig['extraIndexColumns'] = [...defaults.exportConfig.extraIndexColumns];
+    }
+    if (!isPlainRecord(exportConfig['extraIndexColumnModes'])) {
+      exportConfig['extraIndexColumnModes'] = { ...defaults.exportConfig.extraIndexColumnModes };
+    }
+    exportConfig['entryPlacement'] = normalizeImportedPlacement_ACU(
+      rawExportConfig['entryPlacement'],
+      defaults.exportConfig.entryPlacement,
+    );
+    exportConfig['extraIndexPlacement'] = normalizeImportedPlacement_ACU(
+      rawExportConfig['extraIndexPlacement'],
+      defaults.exportConfig.extraIndexPlacement,
+    );
+    exportConfig['fixedEntryPlacement'] = normalizeImportedPlacement_ACU(
+      rawExportConfig['fixedEntryPlacement'],
+      defaults.exportConfig.fixedEntryPlacement,
+    );
+    exportConfig['fixedIndexPlacement'] = normalizeImportedPlacement_ACU(
+      rawExportConfig['fixedIndexPlacement'],
+      defaults.exportConfig.fixedIndexPlacement,
+    );
+
+    catalog[sheetKey] = {
+      ...cloneJsonValue(sheetRaw),
+      uid,
+      name,
+      content: cloneJsonValue(content),
+      sourceData,
+      updateConfig,
+      exportConfig,
+      orderNo,
+    };
+  }
+
+  return catalog as TableCatalog;
 }
 
 /**
@@ -322,8 +539,10 @@ export function useTableTemplatePresets() {
     if (catalog && hasRuntimeCatalog && bridge) {
       try {
         const snapshot = bridge.runtime.services.settings.getSnapshot();
-        const libraryJson = override.overridden && override.presetName
-          ? snapshot.templatePresets[override.presetName]?.templateJson ?? ''
+        const libraryJson = override.overridden
+          ? (override.presetName
+            ? snapshot.templatePresets[override.presetName]?.templateJson ?? ''
+            : DEFAULT_TABLE_TEMPLATE_JSON)
           : bridge.runtime.services.settings.getActiveTemplateJson();
         const libraryCatalog = libraryJson ? parseTemplateCatalogJson(libraryJson) : null;
         if (libraryCatalog) {
@@ -336,8 +555,12 @@ export function useTableTemplatePresets() {
     runtimeDiffersFromLibrary.value = differs;
     chatSnapshotDiffersFromLibrary.value = override.overridden ? differs : false;
 
+    // UI-11 (d681465c parity): the default-preset entry carries its sheet
+    // count, and the chat-snapshot entry spells out divergence from / loss
+    // of the same-named library preset instead of silently looking identical.
+    const defaultPresetMeta = formatSheetCountMeta(DEFAULT_TABLE_TEMPLATE_JSON);
     const items: PresetItem[] = [
-      { value: encodeChatPresetValue('global', ''), label: '默认预设（全局）' },
+      { value: encodeChatPresetValue('global', ''), label: '默认预设（全局）', meta: defaultPresetMeta },
     ];
     if (runtimeItem) items.push(runtimeItem);
     for (const preset of presets) {
@@ -350,9 +573,13 @@ export function useTableTemplatePresets() {
     if (override.overridden) {
       const value = encodeChatPresetValue('snapshot', override.presetName);
       if (!items.some(item => item.value === value)) {
+        const libraryMissing = override.presetName !== '' && !names.includes(override.presetName);
+        const metaParts = [formatSheetCountMeta(catalog)].filter(Boolean) as string[];
+        if (libraryMissing) metaParts.push('库中已无同名预设');
         items.push({
           value,
-          label: `${override.presetName || '默认预设'}（当前聊天快照）`,
+          label: `${override.presetName || '默认预设'}（当前聊天快照）${differs && !libraryMissing ? '（内容已偏离库预设）' : ''}`,
+          meta: metaParts.length > 0 ? metaParts.join(' · ') : undefined,
         });
       }
     }
@@ -565,15 +792,42 @@ export function useTableTemplatePresets() {
     });
   }
 
-  async function restoreArchivedChatTemplate(): Promise<void> {
+  async function restoreArchivedChatTemplate(archiveRef?: unknown): Promise<void> {
     await run(async () => {
       const archives = readChatTemplateArchives();
-      const latest = archives.length > 0 ? archives[archives.length - 1] : undefined;
-      if (!latest) {
+      if (archives.length === 0) {
         message.value = { kind: 'info', text: '当前聊天没有可恢复的历史模板归档。' };
         toast.info('当前聊天没有可恢复的历史模板归档。');
         return;
       }
+      // UI-12 (d681465c parity): list EVERY archived snapshot and let the
+      // user pick which one to restore — never silently force the latest.
+      // An explicit string archive id (programmatic callers) skips the
+      // picker; non-string refs (e.g. a click event) fall through to it.
+      let selected: ChatTemplateArchiveEntry_ACU | undefined;
+      if (typeof archiveRef === 'string' && archiveRef.trim()) {
+        selected = archives.find(archive => archive.id === archiveRef.trim());
+        if (!selected) throw new Error('找不到选择的历史模板归档。');
+      } else {
+        const selectedId = await dialogStore.choose({
+          title: '恢复历史模板归档',
+          message: '请选择要恢复为当前聊天表格模板的历史归档。恢复前会按当前数据恢复规则进行检查。',
+          actions: archives.map(archive => {
+            const metaParts = [formatSheetCountMeta(archive.catalog)].filter(Boolean) as string[];
+            if (archive.presetName) metaParts.push(`来源: ${archive.presetName}`);
+            const meta = metaParts.length > 0 ? metaParts.join(' · ') : undefined;
+            return {
+              value: archive.id,
+              label: `${archive.label}${meta ? ` · ${meta}` : ''}`,
+            };
+          }),
+          cancelLabel: '取消',
+        });
+        if (!selectedId) return;
+        selected = archives.find(archive => archive.id === selectedId);
+        if (!selected) throw new Error('找不到选择的历史模板归档。');
+      }
+      const latest = selected;
       const bridge = getUiBridge();
       if (!bridge) throw new Error('运行时未绑定。');
       const guard = await ensureTemplateRecoveryReady_ACU('switch-template');
@@ -636,18 +890,14 @@ export function useTableTemplatePresets() {
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('导入的模板文件必须是 JSON 对象。');
       }
-      // Validate the catalog shape BEFORE anything is stored or applied:
-      // at least one sheet_ entry, each with a header row.
-      const importedCatalog = parseTemplateCatalogJson(content);
+      // TB-11: fully normalize BEFORE anything is stored or applied —
+      // minimal/legacy exports gain mate/sourceData/updateConfig/
+      // exportConfig/orderNo/uid defaults (d681465c
+      // `parseImportedTemplateData_ACU` parity). Sheets without a header
+      // row fail normalization here.
+      const importedCatalog = normalizeImportedTemplateCatalog_ACU(parsed);
       if (!importedCatalog) {
-        throw new Error('导入的模板文件不是有效的表格模板（缺少 sheet_* 表）。');
-      }
-      for (const [sheetKey, entry] of Object.entries(importedCatalog)) {
-        if (!sheetKey.startsWith('sheet_')) continue;
-        const sheetContent = (entry as { content?: unknown })?.content;
-        if (!Array.isArray(sheetContent) || !Array.isArray(sheetContent[0]) || sheetContent[0].length === 0) {
-          throw new Error(`导入的模板文件不合法：${sheetKey} 缺少表头行。`);
-        }
+        throw new Error('导入的模板文件不是有效的表格模板（缺少 sheet_* 表或表头行）。');
       }
       const rawBase = file.name.replace(/\.json$/i, '').trim()
         || `导入模板_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`;

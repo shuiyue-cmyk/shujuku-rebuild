@@ -13,6 +13,7 @@ import {
   parseDDLColumnInfos,
 } from '../../core/sql-ddl';
 import { getSortedSheets, type TableSheet } from '../../core/table-model';
+import type { ApiPresetConfig } from '../../domain/contracts';
 import { isLocalRecallActive, normalizeRecallSettings } from '../../domain/recall/recall-settings';
 import { isSummaryOrChronicleSheet } from '../../domain/table/summary-timeline';
 import {
@@ -33,6 +34,7 @@ import {
   readManualFillProgress_ACU,
   type ChatActionScope_ACU,
 } from './chat-action-scope';
+import { deriveTrackedAiFloorBySheet } from './useManualUpdate';
 
 type HealthKind = 'ok' | 'info' | 'warning' | 'error';
 type BadgeVariant = 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
@@ -222,7 +224,29 @@ function makeHealthItem(input: {
   };
 }
 
-function buildApiHealthItem(coreReady: boolean): DashboardHealthItem {
+interface ChatBoundApiPresetResolver {
+  resolveChatBoundApiPreset?: (chatKey: string) => ApiPresetConfig | null | undefined;
+}
+
+function readChatBoundPresetRef(
+  sections: Readonly<Record<string, unknown>>,
+  chatKey: string,
+): string {
+  const raw = sections['apiPresetBindingsByChat'];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return '';
+  const entry = (raw as Record<string, unknown>)[chatKey];
+  if (typeof entry === 'string') return entry.trim();
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const record = entry as Record<string, unknown>;
+    for (const key of ['presetName', 'presetId', 'name', 'id']) {
+      const value = record[key];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+  }
+  return '';
+}
+
+function buildApiHealthItem(coreReady: boolean, chatKey = ''): DashboardHealthItem {
   const action = { label: dashboardCopy.api.action, pageId: 'api' };
   const bridge = getUiBridge();
   if (!coreReady || !bridge) {
@@ -235,7 +259,48 @@ function buildApiHealthItem(coreReady: boolean): DashboardHealthItem {
       action,
     });
   }
-  const preset = bridge.runtime.services.settings.resolveApiPreset('table');
+  // UI-13: the health card must reflect the preset the API page shows as
+  // current — chat-bound preset first (master `resolveCurrentApiPreset`),
+  // then the user's active preset (`profile.activeApiPresetId`) — not the
+  // table-fill feature preset. The table preset is only the fallback when
+  // no active preset is set/found.
+  const settings = bridge.runtime.services.settings;
+  let preset: ApiPresetConfig | null = null;
+  if (chatKey) {
+    try {
+      const resolver = settings as unknown as ChatBoundApiPresetResolver;
+      preset = resolver.resolveChatBoundApiPreset?.(chatKey) ?? null;
+    } catch {
+      preset = null;
+    }
+    if (!preset) {
+      try {
+        const boundRef = readChatBoundPresetRef(settings.getActiveProfile().sections, chatKey);
+        if (boundRef) {
+          preset = settings.listApiPresets().find(item => item.id === boundRef || item.name === boundRef) ?? null;
+        }
+      } catch {
+        preset = null;
+      }
+    }
+  }
+  if (!preset) {
+    try {
+      const activeId = settings.getActiveProfile().activeApiPresetId?.trim() ?? '';
+      if (activeId) {
+        preset = settings.listApiPresets().find(item => item.id === activeId || item.name === activeId) ?? null;
+      }
+    } catch {
+      preset = null;
+    }
+  }
+  if (!preset) {
+    try {
+      preset = settings.resolveApiPreset('table');
+    } catch {
+      preset = null;
+    }
+  }
   const endpoint = (preset?.endpoint ?? '').trim();
   const model = (preset?.model ?? '').trim();
   if (!endpoint || !model) {
@@ -477,11 +542,18 @@ function logEntryTag(entry: UiLogEntry): string {
   return match?.[1] ?? 'UDB-V3';
 }
 
-function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthItem {
-  const entries = getUiLogBuffer().getEntries();
-  const errorEntries = entries.filter(e => e.level === 'error');
-  const warnCount = entries.filter(e => e.level === 'warn').length;
-  if (errorEntries.length === 0) {
+interface DashboardLogCounts {
+  errorCount: number;
+  warnCount: number;
+  latestError: UiLogEntry | null;
+}
+
+function buildLogHealthItem(
+  showDeveloperDiagnostics: boolean,
+  counts: DashboardLogCounts,
+): DashboardHealthItem {
+  const { errorCount, warnCount, latestError } = counts;
+  if (errorCount === 0 || !latestError) {
     return makeHealthItem({
       key: 'logs',
       title: dashboardCopy.logs.title,
@@ -490,15 +562,15 @@ function buildLogHealthItem(showDeveloperDiagnostics: boolean): DashboardHealthI
       summary: dashboardCopy.logs.noErrorSummary(showDeveloperDiagnostics ? warnCount : 0, showDeveloperDiagnostics),
     });
   }
-  const latest = errorEntries[errorEntries.length - 1]!;
+  const latest = latestError;
   return makeHealthItem({
     key: 'logs',
     title: dashboardCopy.logs.title,
-    badge: dashboardCopy.logs.errorBadge(errorEntries.length),
+    badge: dashboardCopy.logs.errorBadge(errorCount),
     kind: 'error',
     summary: dashboardCopy.logs.errorSummary(
       interpretLogEntry(latest),
-      errorEntries.length,
+      errorCount,
       warnCount,
       logEntryTag(latest),
     ),
@@ -549,6 +621,67 @@ export function useDashboardPage(): DashboardPageState {
   let unsubscribeLogs: (() => void) | null = null;
   let unsubscribeLogsClear: (() => void) | null = null;
   let unsubscribeFillRunEnded: (() => void) | null = null;
+  // UI-13: O(1) incremental log counters. The buffer is scanned once to
+  // seed the counters (per bound buffer); afterwards each recorded entry
+  // updates them in O(1) instead of re-copying/filtering the whole ring
+  // buffer on every log line. A bound-buffer swap (rebind) re-seeds.
+  let logCountsBuffer: ReturnType<typeof getUiLogBuffer> | null = null;
+  let logCountsSeeded = false;
+  let incrementalErrorCount = 0;
+  let incrementalWarnCount = 0;
+  let latestErrorEntry: UiLogEntry | null = null;
+
+  function seedLogCounts(buffer: ReturnType<typeof getUiLogBuffer>): void {
+    let errors = 0;
+    let warns = 0;
+    let latest: UiLogEntry | null = null;
+    for (const entry of buffer.getEntries()) {
+      if (entry.level === 'error') {
+        errors += 1;
+        latest = entry;
+      } else if (entry.level === 'warn') {
+        warns += 1;
+      }
+    }
+    incrementalErrorCount = errors;
+    incrementalWarnCount = warns;
+    latestErrorEntry = latest;
+    logCountsSeeded = true;
+  }
+
+  function ensureLogSubscription(): void {
+    const buffer = getUiLogBuffer();
+    if (logCountsBuffer !== buffer) {
+      unsubscribeLogs?.();
+      unsubscribeLogsClear?.();
+      unsubscribeLogs = null;
+      unsubscribeLogsClear = null;
+      logCountsBuffer = buffer;
+      logCountsSeeded = false;
+      seedLogCounts(buffer);
+      unsubscribeLogs = buffer.subscribe(entry => {
+        if (entry.level === 'error') {
+          incrementalErrorCount += 1;
+          latestErrorEntry = entry;
+        } else if (entry.level === 'warn') {
+          incrementalWarnCount += 1;
+        }
+        if (entry.level !== 'debug') {
+          logRefreshTick.value += 1;
+        }
+      });
+      unsubscribeLogsClear = buffer.subscribeToClear(() => {
+        incrementalErrorCount = 0;
+        incrementalWarnCount = 0;
+        latestErrorEntry = null;
+        logRefreshTick.value += 1;
+      });
+      return;
+    }
+    if (!logCountsSeeded) {
+      seedLogCounts(buffer);
+    }
+  }
 
   const sortedSheets = computed(() => {
     void dataRefreshTick.value;
@@ -593,6 +726,23 @@ export function useDashboardPage(): DashboardPageState {
       chatFileIdentifier.value,
       isolationKey.value,
     );
+    // UI-13: per-sheet watermarks from the chat's real table history
+    // (v3 frames + legacy containers). Auto-fill commits frames without
+    // writing the manual progress record, so manual-only rows misreported
+    // auto-filled sheets as never updated.
+    let trackedHistory: ReturnType<typeof deriveTrackedAiFloorBySheet> = {
+      tracked: new Map<string, number>(),
+      hasAnyFrame: false,
+    };
+    try {
+      trackedHistory = deriveTrackedAiFloorBySheet(
+        bridge.runtime.services.host.getChat(),
+        isolationKey.value,
+        sortedSheets.value.map(item => item.sheetKey),
+      );
+    } catch {
+      trackedHistory = { tracked: new Map<string, number>(), hasAnyFrame: false };
+    }
 
     return sortedSheets.value.map(({ sheetKey, sheet }) => {
       const cfg = sheet.updateConfig;
@@ -603,12 +753,17 @@ export function useDashboardPage(): DashboardPageState {
       const disabled = frequency <= 0;
       const hasAnyData = sheet.content.length > 1;
       const recordedFloor = perSheetProgress?.[sheetKey];
-      const sheetLastTracked = recordedFloor !== undefined
-        ? recordedFloor
-        : perSheetProgress !== null
+      const historyFloor = trackedHistory.tracked.get(sheetKey);
+      const trackedCandidates = [recordedFloor, historyFloor].filter(
+        (value): value is number => value !== undefined,
+      );
+      const sheetLastTracked = trackedCandidates.length > 0
+        ? Math.max(...trackedCandidates)
+        : perSheetProgress !== null || trackedHistory.hasAnyFrame
           ? 0
           : globalLastTracked;
-      const hasTrackedUpdate = sheetLastTracked > 0 && (hasAnyData || recordedFloor !== undefined);
+      const hasTrackedUpdate = sheetLastTracked > 0
+        && (hasAnyData || recordedFloor !== undefined || historyFloor !== undefined);
       const lastFloor = hasTrackedUpdate ? sheetLastTracked : 0;
 
       if (disabled) {
@@ -769,7 +924,8 @@ export function useDashboardPage(): DashboardPageState {
     // Per-card fallback: one failing health check renders a failure card
     // instead of crashing the whole dashboard.
     return [
-      safeHealthItem('api', dashboardCopy.api.title, () => buildApiHealthItem(coreApisReady.value)),
+      safeHealthItem('api', dashboardCopy.api.title, () =>
+        buildApiHealthItem(coreApisReady.value, chatFileIdentifier.value)),
       safeHealthItem('tables', dashboardCopy.tableHealth.title, () =>
         buildTableHealthItem(tableRows.value, hasTables.value, aiMessageCount.value, hasActiveChat)),
       safeHealthItem('sql-template', dashboardCopy.sqlHealth.title, () =>
@@ -780,8 +936,13 @@ export function useDashboardPage(): DashboardPageState {
 
   const logHealthItem = computed<DashboardHealthItem>(() => {
     void logRefreshTick.value;
+    ensureLogSubscription();
     return safeHealthItem('logs', dashboardCopy.logs.title, () =>
-      buildLogHealthItem(developerOptionsEnabled.value === true));
+      buildLogHealthItem(developerOptionsEnabled.value === true, {
+        errorCount: incrementalErrorCount,
+        warnCount: incrementalWarnCount,
+        latestError: latestErrorEntry,
+      }));
   });
 
   const contentReplaceGateEnabled = computed(() => {
@@ -790,14 +951,7 @@ export function useDashboardPage(): DashboardPageState {
   });
 
   onMounted(() => {
-    const buffer = getUiLogBuffer();
-    unsubscribeLogs = buffer.subscribe(entry => {
-      if (entry.level === 'debug') return;
-      logRefreshTick.value += 1;
-    });
-    unsubscribeLogsClear = buffer.subscribeToClear(() => {
-      logRefreshTick.value += 1;
-    });
+    ensureLogSubscription();
     unsubscribeFillRunEnded = onTableFillRunEnded(() => {
       dataRefreshTick.value += 1;
     });
@@ -808,6 +962,8 @@ export function useDashboardPage(): DashboardPageState {
     unsubscribeLogs = null;
     unsubscribeLogsClear?.();
     unsubscribeLogsClear = null;
+    logCountsBuffer = null;
+    logCountsSeeded = false;
     unsubscribeFillRunEnded?.();
     unsubscribeFillRunEnded = null;
   });

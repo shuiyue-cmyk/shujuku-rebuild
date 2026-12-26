@@ -134,9 +134,10 @@ describe('createUdbApp end-to-end integration (real sql.js WASM)', () => {
     expect(queryRes.columns).toEqual(['name', 'status']);
     expect(queryRes.values).toEqual([['林雾', '探索中']]);
 
-    // Mutate via public CRUD API (writes udb_v3, leaves legacy field untouched)
+    // Mutate via public CRUD API (writes udb_v3, leaves legacy field untouched).
+    // PR-34: insertRow returns the new 1-based data row index (1 seeded row -> 2).
     const inserted = await api.insertRow('人物表', { 姓名: '苏晴', 状态: '同行' });
-    expect(inserted).toBe(true);
+    expect(inserted).toBe(2);
     expect(chat[1]?.['TavernDB_ACU_IsolatedData']).toBe(legacySerialized);
     expect(chat[1]?.[UDB_V3_MESSAGE_FIELD]).toBeDefined();
 

@@ -643,6 +643,9 @@ const LEGACY_INVENTORY: readonly string[] = [
   'runAgentWorldbookSkillify',
   'saveAgentWorldbookSkillMeta',
   'deleteAgentWorldbookSkillMeta',
+  'skillifyWorldbookEntries',
+  'saveWorldbookEntrySkillMeta',
+  'deleteWorldbookEntrySkillMeta',
   'syncWorldbookEntries',
   'refreshDataAndWorldbook',
   'reoptimizeMessage',
@@ -797,7 +800,8 @@ describe('AutoCardUpdaterAPI External Contract Facade', () => {
     disposers.push(() => created.dispose());
     const api = created.api;
 
-    // Insert row by Chinese table name (stripping legacy option flags)
+    // Insert row by Chinese table name (stripping legacy option flags);
+    // PR-34: success returns the new 1-based data row index (2 seeded -> 3).
     expect(
       await api.insertRow('角色表', {
         姓名: '陆景',
@@ -806,7 +810,7 @@ describe('AutoCardUpdaterAPI External Contract Facade', () => {
         isImportMode: true,
         skipNotify: true,
       }),
-    ).toBe(true);
+    ).toBe(3);
 
     let exported = api.exportTableAsJson() as TableCatalog;
     let sheet = exported['sheet_chars'] as TableSheet;
@@ -977,14 +981,15 @@ describe('AutoCardUpdaterAPI External Contract Facade', () => {
     expect(api.loadApiPreset('x')).toBe(false);
     expect(api.deleteApiPreset('x')).toBe(false);
 
-    // Update config & manual selected tables
-    expect(api.setUpdateConfigParams({ autoUpdateThreshold: 5, updateBatchSize: 3 })).toBe(true);
-    expect(api.setManualSelectedTables(['sheet_chars', 'sheet_missing'])).toBe(true);
+    // Update config & manual selected tables (PR-39: setters await the
+    // settings write and report its real outcome)
+    expect(await api.setUpdateConfigParams({ autoUpdateThreshold: 5, updateBatchSize: 3 })).toBe(true);
+    expect(await api.setManualSelectedTables(['sheet_chars', 'sheet_missing'])).toBe(true);
     expect(api.getManualSelectedTables()).toEqual({
       selectedTables: ['sheet_chars'],
       hasManualSelection: true,
     });
-    expect(api.clearManualSelectedTables()).toBe(true);
+    expect(await api.clearManualSelectedTables()).toBe(true);
     expect(api.getManualSelectedTables()).toEqual({ selectedTables: [], hasManualSelection: false });
 
     // Agent prompt config (10-field structure aligned with d681465c)

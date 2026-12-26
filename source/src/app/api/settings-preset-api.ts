@@ -20,7 +20,7 @@
  * ES2020-compatible for both root `tsconfig.json` and `tsconfig.vnext.json`.
  */
 
-import { getSortedSheets, type TableCatalog } from '../../core/table-model';
+import { getSortedSheets, isSheetKey, type TableCatalog, type TableRow, type TableSheet } from '../../core/table-model';
 import { DEFAULT_TABLE_TEMPLATE_JSON } from '../../domain/settings/default-table-template';
 import { normalizeTemplatePreset, resolveActiveTemplateJson } from '../../domain/settings/template-preset-manager';
 import type { AiChatMessage } from '../../domain/contracts';
@@ -36,6 +36,7 @@ import {
   isPlainRecord,
   logPublicApiError,
   resolvePersistedManualSelection,
+  validateTemplateCatalogObject,
   type ManualSelectionState,
   type PublicApiSharedState,
 } from './helpers';
@@ -226,6 +227,160 @@ function parseTemplateCatalogJson(jsonText: string): TableCatalog | null {
   } catch {
     return null;
   }
+}
+
+// ─── Template import data modes (PR-32, master `template-data-mode`) ────────
+
+type TemplateImportDataMode = 'replace' | 'merge' | 'seed';
+type TemplateMergeConflictPolicy = 'keep-current' | 'template-wins' | 'reject';
+
+interface TemplateDeduplicationEntry {
+  readonly sheetKey: string;
+  readonly sheetName: string;
+  readonly removedCount: number;
+  readonly rowIds: string[];
+}
+
+interface TemplateMergeConflict {
+  readonly sheetKey: string;
+  readonly sheetName: string;
+  readonly rowId: string;
+  readonly policy: TemplateMergeConflictPolicy;
+}
+
+function normalizeImportDataMode(raw: unknown): TemplateImportDataMode | null {
+  return raw === 'replace' || raw === 'merge' || raw === 'seed' ? raw : null;
+}
+
+function normalizeConflictPolicy(raw: unknown): TemplateMergeConflictPolicy {
+  return raw === 'template-wins' || raw === 'reject' ? raw : 'keep-current';
+}
+
+function catalogHasDataRows(catalog: TableCatalog | null): boolean {
+  if (!catalog) return false;
+  return getSortedSheets(catalog).some(({ sheet }) => {
+    const contentRows = Array.isArray(sheet.content) ? sheet.content.length : 0;
+    const seedRows = Array.isArray(sheet.seedRows) ? sheet.seedRows.length : 0;
+    return contentRows > 1 || seedRows > 0;
+  });
+}
+
+/**
+ * Cross-source deduplication (master `normalizeTemplateRowIds_ACU` with
+ * `deduplicateIdenticalCrossSourceRows`): seed rows identical to content
+ * rows are removed from `seedRows` (content wins), with a structured audit.
+ * Mutates the freshly cloned raw template object.
+ */
+function deduplicateSeedRows(raw: Record<string, unknown>): TemplateDeduplicationEntry[] {
+  const deduplication: TemplateDeduplicationEntry[] = [];
+  for (const key of Object.keys(raw)) {
+    if (!isSheetKey(key)) continue;
+    const sheet = raw[key];
+    if (!isPlainRecord(sheet)) continue;
+    const content = Array.isArray(sheet['content']) ? sheet['content'] : [];
+    const seedRows = Array.isArray(sheet['seedRows']) ? sheet['seedRows'] : null;
+    if (!seedRows || seedRows.length === 0) continue;
+    const contentKeys = new Set(content.slice(1).map(row => JSON.stringify(row)));
+    const removed = seedRows.filter(row => contentKeys.has(JSON.stringify(row)));
+    if (removed.length === 0) continue;
+    sheet['seedRows'] = seedRows.filter(row => !contentKeys.has(JSON.stringify(row)));
+    deduplication.push({
+      sheetKey: key,
+      sheetName: typeof sheet['name'] === 'string' && sheet['name'].trim() ? sheet['name'] : key,
+      removedCount: removed.length,
+      rowIds: removed.map(row => (Array.isArray(row) ? String(row[0] ?? '') : '')),
+    });
+  }
+  return deduplication;
+}
+
+/** Seed mode: template content rows become guide seed rows; runtime stays header-only. */
+function toSeedCatalog(catalog: TableCatalog): TableCatalog {
+  const cloned = deepClonePlainValue(catalog);
+  for (const { sheetKey } of getSortedSheets(cloned)) {
+    const sheet = cloned[sheetKey] as TableSheet;
+    if (!sheet || !Array.isArray(sheet.content) || sheet.content.length <= 1) continue;
+    const header = sheet.content[0]!;
+    const dataRows = sheet.content.slice(1);
+    sheet.seedRows = [...(Array.isArray(sheet.seedRows) ? sheet.seedRows : []), ...dataRows];
+    sheet.content = [header];
+  }
+  return cloned;
+}
+
+function headerIndexByName(headers: readonly unknown[], name: unknown): number {
+  const target = name === null || name === undefined ? '' : String(name);
+  for (let i = 0; i < headers.length; i += 1) {
+    const header = headers[i];
+    const text = header === null || header === undefined ? '' : String(header);
+    if (text === target) return i;
+  }
+  return -1;
+}
+
+/**
+ * Merge mode: template rows are merged into current runtime rows by row_id
+ * identity. Conflicts follow `conflictPolicy` (keep-current default,
+ * template-wins overwrites, reject is reported to the caller pre-write).
+ */
+function buildMergedTemplateCatalog(
+  templateCatalog: TableCatalog,
+  currentCatalog: TableCatalog | null,
+  conflictPolicy: TemplateMergeConflictPolicy,
+): { catalog: TableCatalog; conflicts: TemplateMergeConflict[] } {
+  const conflicts: TemplateMergeConflict[] = [];
+  const result: TableCatalog = { mate: deepClonePlainValue(templateCatalog.mate) };
+  const claimed = new Set<string>();
+  const currentSheets = currentCatalog ? getSortedSheets(currentCatalog) : [];
+  for (const { sheetKey, sheet: tplSheet } of getSortedSheets(templateCatalog)) {
+    const tplHeaders = Array.isArray(tplSheet.content[0]) ? tplSheet.content[0]! : ['row_id'];
+    let matched: { sheetKey: string; sheet: TableSheet } | null = null;
+    const direct = currentSheets.find(entry => entry.sheetKey === sheetKey && !claimed.has(entry.sheetKey));
+    if (direct) {
+      matched = direct;
+    } else {
+      const byName = currentSheets.find(entry => entry.sheet.name === tplSheet.name && !claimed.has(entry.sheetKey));
+      if (byName) matched = byName;
+    }
+    if (matched) claimed.add(matched.sheetKey);
+
+    const rows: TableRow[] = [];
+    const rowIndexById = new Map<string, number>();
+    if (matched) {
+      const curHeaders = Array.isArray(matched.sheet.content[0]) ? matched.sheet.content[0]! : ['row_id'];
+      for (const row of matched.sheet.content.slice(1)) {
+        const aligned: TableRow = tplHeaders.map((header, idx) => {
+          if (idx === 0) return row[0] ?? null;
+          const srcIdx = headerIndexByName(curHeaders, header);
+          return srcIdx >= 0 ? (row[srcIdx] ?? null) : null;
+        });
+        const rowIdKey = String(row[0] ?? '').trim();
+        if (rowIdKey) rowIndexById.set(rowIdKey, rows.length);
+        rows.push(aligned);
+      }
+    }
+    for (const tplRow of tplSheet.content.slice(1)) {
+      const cells: TableRow = tplHeaders.map((_, idx) => tplRow[idx] ?? null);
+      const rowIdKey = String(tplRow[0] ?? '').trim();
+      const existingIdx = rowIdKey ? rowIndexById.get(rowIdKey) : undefined;
+      if (rowIdKey && existingIdx !== undefined) {
+        conflicts.push({ sheetKey, sheetName: tplSheet.name, rowId: rowIdKey, policy: conflictPolicy });
+        if (conflictPolicy === 'template-wins') {
+          const existingRow = rows[existingIdx]!;
+          cells[0] = existingRow[0] ?? null;
+          rows[existingIdx] = cells;
+        }
+        continue;
+      }
+      if (rowIdKey) rowIndexById.set(rowIdKey, rows.length);
+      rows.push(cells);
+    }
+    const mergedSheet = deepClonePlainValue(tplSheet);
+    mergedSheet.content = [tplHeaders.slice(), ...rows];
+    delete mergedSheet.seedRows;
+    result[sheetKey] = mergedSheet;
+  }
+  return { catalog: result, conflicts };
 }
 
 interface AutoFillPatch {
@@ -438,41 +593,46 @@ export function createSettingsPresetApi(
     return resolvePersistedManualSelection(services);
   };
 
-  const writeManualSelection = (next: ManualSelectionState): void => {
+  /**
+   * PR-39: awaits the settings write and reports its real outcome. The
+   * synchronous overlay is installed before the first await (so an
+   * immediate getter reflects the write); on failure the overlay is
+   * dropped, rolling the visible selection back to the persisted value.
+   */
+  const writeManualSelection = async (next: ManualSelectionState): Promise<boolean> => {
     const seq = ++manualSelectionSeq;
     const isolationCode = services.settings.getActiveIsolationCode();
     pendingManualSelection = next;
     if (sharedState) {
       sharedState.manualSelection = next;
     }
-    const clearPending = (): void => {
-      if (manualSelectionSeq !== seq) return;
+    let ok = false;
+    try {
+      const res = await services.settings.withWrite(draft => {
+        const profile = draft.profiles[isolationCode];
+        if (!profile) return;
+        const existing = profile.sections[MANUAL_UPDATE_SECTION];
+        const base = isPlainRecord(existing) ? { ...existing } : {};
+        base['selectedKeys'] = next.selectedTables.slice();
+        base['hasSelection'] = next.hasManualSelection;
+        profile.sections[MANUAL_UPDATE_SECTION] = base;
+        delete profile.sections[MANUAL_SELECTION_LEGACY_SECTION];
+      });
+      ok = res.ok;
+      if (!res.ok) {
+        logPublicApiError('setManualSelectedTables', res.error ?? 'settings write failed');
+      }
+    } catch (error) {
+      logPublicApiError('setManualSelectedTables', error);
+      ok = false;
+    }
+    if (manualSelectionSeq === seq) {
       pendingManualSelection = null;
       if (sharedState && sharedState.manualSelection === next) {
         sharedState.manualSelection = null;
       }
-    };
-    trackWrite(
-      (async () => {
-        try {
-          return await services.settings.withWrite(draft => {
-            const profile = draft.profiles[isolationCode];
-            if (!profile) return;
-            const existing = profile.sections[MANUAL_UPDATE_SECTION];
-            const base = isPlainRecord(existing) ? { ...existing } : {};
-            base['selectedKeys'] = next.selectedTables.slice();
-            base['hasSelection'] = next.hasManualSelection;
-            profile.sections[MANUAL_UPDATE_SECTION] = base;
-            delete profile.sections[MANUAL_SELECTION_LEGACY_SECTION];
-          });
-        } catch (error) {
-          logPublicApiError('setManualSelectedTables', error);
-          return { ok: false, error: error instanceof Error ? error.message : String(error) };
-        }
-      })(),
-      'setManualSelectedTables',
-      clearPending,
-    );
+    }
+    return ok;
   };
 
   const computeTemplateBlockers = (
@@ -638,8 +798,11 @@ export function createSettingsPresetApi(
       const launcher = getUiLauncher();
       if (!launcher?.openVisualizer) return false;
       try {
-        await launcher.openVisualizer();
-        return true;
+        // PR-39 (master surface contract): propagate the launcher's real
+        // boolean — an explicit `false` (e.g. close-guard refusal) is a
+        // failure, while legacy void hooks still count as success.
+        const result: unknown = await launcher.openVisualizer();
+        return result !== false;
       } catch (error) {
         logPublicApiError('openVisualizer', error);
         return false;
@@ -650,8 +813,8 @@ export function createSettingsPresetApi(
       const launcher = getUiLauncher();
       if (!launcher?.openSettings) return false;
       try {
-        await launcher.openSettings(typeof pageId === 'string' ? pageId : undefined);
-        return true;
+        const result: unknown = await launcher.openSettings(typeof pageId === 'string' ? pageId : undefined);
+        return result !== false;
       } catch (error) {
         logPublicApiError('openSettings', error);
         return false;
@@ -686,7 +849,7 @@ export function createSettingsPresetApi(
       };
     },
 
-    setUpdateConfigParams(params: unknown): boolean {
+    async setUpdateConfigParams(params: unknown): Promise<boolean> {
       if (!isPlainRecord(params)) return false;
       const isolationCode = services.settings.getActiveIsolationCode();
 
@@ -708,33 +871,34 @@ export function createSettingsPresetApi(
       }
       if (Object.keys(patch).length === 0) return true;
 
+      // PR-39: install the optimistic overlay synchronously, then await the
+      // real settings write. Failure drops the overlay (rollback to the
+      // persisted values) and returns false instead of unconditional true.
       const seq = ++autoFillSeq;
       pendingAutoFill = { ...(pendingAutoFill ?? {}), ...patch };
-      trackWrite(
-        (async () => {
-          try {
-            return await services.settings.withWrite(draft => {
-              const profile = draft.profiles[isolationCode];
-              if (!profile) return;
-              if (patch.floorThreshold !== undefined) profile.autoFill.floorThreshold = patch.floorThreshold;
-              if (patch.updateFrequency !== undefined) profile.autoFill.updateFrequency = patch.updateFrequency;
-              if (patch.batchSize !== undefined) profile.autoFill.batchSize = patch.batchSize;
-              if (patch.tokenThreshold !== undefined) profile.autoFill.tokenThreshold = patch.tokenThreshold;
-              if (patch.minResponseLength !== undefined) profile.autoFill.minResponseLength = patch.minResponseLength;
-            });
-          } catch (error) {
-            logPublicApiError('setUpdateConfigParams', error);
-            return { ok: false, error: error instanceof Error ? error.message : String(error) };
-          }
-        })(),
-        'setUpdateConfigParams',
-        () => {
-          if (autoFillSeq === seq) {
-            pendingAutoFill = null;
-          }
-        },
-      );
-      return true;
+      let ok = false;
+      try {
+        const res = await services.settings.withWrite(draft => {
+          const profile = draft.profiles[isolationCode];
+          if (!profile) return;
+          if (patch.floorThreshold !== undefined) profile.autoFill.floorThreshold = patch.floorThreshold;
+          if (patch.updateFrequency !== undefined) profile.autoFill.updateFrequency = patch.updateFrequency;
+          if (patch.batchSize !== undefined) profile.autoFill.batchSize = patch.batchSize;
+          if (patch.tokenThreshold !== undefined) profile.autoFill.tokenThreshold = patch.tokenThreshold;
+          if (patch.minResponseLength !== undefined) profile.autoFill.minResponseLength = patch.minResponseLength;
+        });
+        ok = res.ok;
+        if (!res.ok) {
+          logPublicApiError('setUpdateConfigParams', res.error ?? 'settings write failed');
+        }
+      } catch (error) {
+        logPublicApiError('setUpdateConfigParams', error);
+        ok = false;
+      }
+      if (autoFillSeq === seq) {
+        pendingAutoFill = null;
+      }
+      return ok;
     },
 
     // ── Manual Selected Tables ──────────────────────────────────────────────
@@ -742,7 +906,7 @@ export function createSettingsPresetApi(
       return readManualSelection();
     },
 
-    setManualSelectedTables(sheetKeys: unknown): boolean {
+    async setManualSelectedTables(sheetKeys: unknown): Promise<boolean> {
       if (!Array.isArray(sheetKeys)) return false;
       const catalog = services.table.getCatalog();
       const available = catalog ? new Set(getSortedSheets(catalog).map(entry => entry.sheetKey)) : null;
@@ -755,19 +919,17 @@ export function createSettingsPresetApi(
           validKeys.push(trimmed);
         }
       }
-      writeManualSelection({
+      return writeManualSelection({
         selectedTables: validKeys,
         hasManualSelection: true,
       });
-      return true;
     },
 
-    clearManualSelectedTables(): boolean {
-      writeManualSelection({
+    async clearManualSelectedTables(): Promise<boolean> {
+      return writeManualSelection({
         selectedTables: [],
         hasManualSelection: false,
       });
-      return true;
     },
 
     // ── API Presets (Security-hardened deprecated public surface) ───────────
@@ -925,33 +1087,71 @@ export function createSettingsPresetApi(
       const rawPresetName = typeof opts['presetName'] === 'string' ? opts['presetName'].trim() : '';
       const fallbackName = `导入模板_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`;
       const presetName = rawPresetName || fallbackName;
+      const conflictPolicy = normalizeConflictPolicy(opts['conflictPolicy']);
+      const destructiveChangeConfirmed = opts['destructiveChangeConfirmed'] === true;
 
-      let templateJson = '';
+      // PR-32 (master `parseImportedTemplateData_ACU`): strict structural
+      // validation with clear Chinese errors before anything is written.
+      let parsedRaw: unknown;
       if (typeof templateData === 'string') {
         const trimmed = templateData.trim();
         if (!trimmed) {
-          return { success: false, scope, message: 'Template data is empty.', error: 'empty_template' };
+          return { success: false, scope, message: '模板导入失败：模板数据为空。', error: '模板数据为空。' };
         }
         try {
-          JSON.parse(trimmed);
-          templateJson = trimmed;
+          parsedRaw = JSON.parse(trimmed) as unknown;
         } catch (error) {
           const msg = error instanceof Error ? error.message : String(error);
-          return { success: false, scope, message: `Invalid JSON: ${msg}`, error: msg };
+          return { success: false, scope, message: `导入失败: JSON解析错误: ${msg}`, error: msg };
         }
       } else if (isPlainRecord(templateData)) {
-        templateJson = JSON.stringify(templateData);
+        parsedRaw = templateData;
       } else {
-        return { success: false, scope, message: 'Template data must be a JSON string or object.', error: 'invalid_template' };
+        return {
+          success: false,
+          scope,
+          message: '模板导入失败：无效的模板数据：必须是 JSON 对象或 JSON 字符串',
+          error: '无效的模板数据：必须是 JSON 对象或 JSON 字符串',
+        };
+      }
+      if (!isPlainRecord(parsedRaw)) {
+        return {
+          success: false,
+          scope,
+          message: '模板导入失败：模板数据必须是 JSON 对象。',
+          error: '模板数据必须是 JSON 对象。',
+        };
+      }
+      const validationError = validateTemplateCatalogObject(parsedRaw);
+      if (validationError) {
+        return {
+          success: false,
+          scope,
+          message: `模板导入失败：${validationError}`,
+          error: validationError,
+        };
       }
 
+      const rawClone = JSON.parse(JSON.stringify(parsedRaw)) as Record<string, unknown>;
+      const deduplication = deduplicateSeedRows(rawClone);
+      const templateJson = JSON.stringify(rawClone);
       const normalized = normalizeTemplatePreset(
         { name: presetName, templateJson, updatedAt: Date.now() },
         presetName,
       );
       if (!normalized) {
-        return { success: false, scope, message: 'Unable to normalize template preset.', error: 'invalid_template' };
+        return { success: false, scope, message: '模板导入失败：无法规范化模板预设。', error: '无法规范化模板预设。' };
       }
+
+      const templateCatalog = createMinimalCatalogFromRaw(rawClone);
+      const currentCatalog = services.table.getCatalog();
+      const runtimeHasData = catalogHasDataRows(currentCatalog);
+      const templateHasData = catalogHasDataRows(templateCatalog);
+      // Master derivation (`resolveDefaultTemplateDataMode_ACU`): an
+      // explicit dataMode wins; otherwise a data-carrying template replaces
+      // only into an empty runtime and seeds into a populated one.
+      const dataMode: TemplateImportDataMode = normalizeImportDataMode(opts['dataMode'])
+        ?? (templateHasData ? (runtimeHasData ? 'seed' : 'replace') : 'seed');
 
       if (scope === 'chat') {
         const chat = services.host.getChat();
@@ -960,17 +1160,75 @@ export function createSettingsPresetApi(
           return {
             success: false,
             scope,
-            message: 'No active chat message to attach chat-scoped template preset.',
+            message: '模板导入失败：当前没有可绑定的目标聊天，已取消模板提交。',
             error: 'empty_chat',
+            dataMode,
+            conflictPolicy,
+            deduplication,
           };
         }
+
+        // Destructive blockers are checked BEFORE any preset/override write
+        // (master reconciliation returns `saved:false` with blockers).
+        const blockers = computeTemplateBlockers(templateCatalog);
+        if (blockers.length > 0 && !destructiveChangeConfirmed) {
+          const joined = blockers.join('；');
+          return {
+            success: false,
+            scope,
+            message: `模板导入失败：模板变更会删除现有表或列：${joined}`,
+            error: joined,
+            blockers,
+            dataMode,
+            conflictPolicy,
+            deduplication,
+          };
+        }
+
+        let applyCatalog: TableCatalog = templateCatalog;
+        let preserveExistingRows = true;
+        let conflicts: TemplateMergeConflict[] = [];
+        if (dataMode === 'seed') {
+          applyCatalog = toSeedCatalog(templateCatalog);
+          preserveExistingRows = true;
+        } else if (dataMode === 'replace') {
+          applyCatalog = templateCatalog;
+          preserveExistingRows = false;
+        } else {
+          const merged = buildMergedTemplateCatalog(templateCatalog, currentCatalog, conflictPolicy);
+          conflicts = merged.conflicts;
+          if (conflictPolicy === 'reject' && conflicts.length > 0) {
+            const messages = conflicts.map(
+              conflict => `合并冲突：${conflict.sheetName} (${conflict.sheetKey}) 行 ${conflict.rowId} 与当前数据冲突，策略 reject 已拒绝导入。`,
+            );
+            const joined = messages.join('；');
+            return {
+              success: false,
+              scope,
+              message: `模板导入失败：${joined}`,
+              error: joined,
+              blockers: messages,
+              conflicts,
+              dataMode,
+              conflictPolicy,
+              deduplication,
+            };
+          }
+          applyCatalog = merged.catalog;
+          preserveExistingRows = false;
+        }
+
         const presetWrite = await services.settings.upsertTemplatePreset(normalized);
         if (!presetWrite.ok) {
           return {
             success: false,
             scope,
-            message: presetWrite.error ?? 'Failed to save template preset.',
+            message: `模板导入失败：模板已解析，但保存模板预设失败：${presetWrite.error ?? 'settings write failed'}`,
             error: presetWrite.error ?? 'save_failed',
+            dataMode,
+            conflictPolicy,
+            deduplication,
+            conflicts,
           };
         }
         const isolationCode = services.settings.getActiveIsolationCode();
@@ -986,22 +1244,26 @@ export function createSettingsPresetApi(
           return {
             success: false,
             scope,
-            message: overrideWrite.error ?? 'Failed to bind chat template preset.',
+            message: `模板导入失败：绑定聊天模板预设失败：${overrideWrite.error ?? 'write_failed'}`,
             error: overrideWrite.error ?? 'write_failed',
+            dataMode,
+            conflictPolicy,
+            deduplication,
+            conflicts,
           };
         }
-        const catalog = parseTemplateCatalogJson(normalized.templateJson);
-        const applied = catalog
-          ? await applyTemplateCatalogToTable(services, catalog, true)
-          : false;
+        const applied = await applyTemplateCatalogToTable(services, applyCatalog, preserveExistingRows);
         return {
           success: true,
           scope,
           presetName: normalized.name,
           message: `模板已成功导入到当前聊天（预设名：${normalized.name}）`,
           runtimeReady: services.table.isSqlReadReady(),
+          dataMode,
+          conflictPolicy,
+          deduplication,
+          conflicts,
           ...(applied ? {} : { warning: '模板已保存到当前聊天，但运行时尚未应用（运行时未就绪）。' }),
-          deduplication: [],
         };
       }
 
@@ -1010,8 +1272,11 @@ export function createSettingsPresetApi(
         return {
           success: false,
           scope,
-          message: writeRes.error ?? 'Failed to save template preset.',
+          message: `模板导入失败：模板已解析，但保存全局模板预设失败：${writeRes.error ?? 'settings write failed'}`,
           error: writeRes.error ?? 'save_failed',
+          dataMode,
+          conflictPolicy,
+          deduplication,
         };
       }
 
@@ -1019,8 +1284,10 @@ export function createSettingsPresetApi(
         success: true,
         scope,
         presetName: normalized.name,
-        message: `模板已保存为全局预设：${normalized.name}`,
-        deduplication: [],
+        message: `模板已保存为全局预设：${normalized.name}。你可以在"全局模板预设"下拉中手动切换到它。`,
+        dataMode,
+        conflictPolicy,
+        deduplication,
       };
     },
 

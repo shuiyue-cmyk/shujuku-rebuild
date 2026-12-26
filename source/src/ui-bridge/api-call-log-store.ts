@@ -500,6 +500,7 @@ export class UiApiCallLogStore {
   private writeChain: Promise<void> = Promise.resolve();
   private persistEpoch = 0;
   private persistWarned = false;
+  private restoredEntryIds: ReadonlySet<number> = new Set<number>();
 
   constructor(capacity = DEFAULT_API_CALL_LOG_CAPACITY, options: UiApiCallLogStoreOptions = {}) {
     this.capacity = Math.max(1, Math.trunc(capacity));
@@ -558,6 +559,7 @@ export class UiApiCallLogStore {
         }
       }
       this.entries = [...byId.values()].sort((a, b) => a.startedAt - b.startedAt || a.id - b.id);
+      this.restoredEntryIds = new Set(this.entries.map(item => item.id));
       const maxId = this.entries.reduce((acc, item) => Math.max(acc, item.id || 0), 0);
       this.nextId = maxId + 1;
     } catch {
@@ -585,7 +587,11 @@ export class UiApiCallLogStore {
     // be scheduled when nothing else changed).
     if (this.entries.length > 0) {
       const idbIds = new Set(idbEntries.map(entry => entry.id));
-      if (this.entries.every(entry => idbIds.has(entry.id))) {
+      const restoredPresent = this.entries.filter(entry => this.restoredEntryIds.has(entry.id));
+      const allRestoredInIdb = restoredPresent.length > 0
+        ? restoredPresent.every(entry => idbIds.has(entry.id))
+        : this.entries.every(entry => idbIds.has(entry.id));
+      if (allRestoredInIdb) {
         try {
           this.storage?.removeItem(FALLBACK_ENTRIES_STORAGE_KEY);
         } catch {
@@ -594,10 +600,41 @@ export class UiApiCallLogStore {
       }
     }
     const hasLocalOnlyEntries = idbEntries.length === 0 && this.entries.length > 0;
-    const byId = new Map<number, ApiCallLogEntry>();
-    for (const entry of idbEntries) byId.set(entry.id, entry);
-    for (const entry of this.entries) byId.set(entry.id, entry);
-    const merged = [...byId.values()]
+    // Hydration race (master `hydrateApiCallLogs_ACU`): entries started while
+    // IDB was still loading may reuse ids 1..k that historical IDB entries
+    // already own. Never let one side overwrite the other: restored local
+    // copies dedupe against their IDB twins, while IDB entries colliding
+    // with live entries are re-indexed above every known id (live ids stay
+    // stable, so callers holding the id from `start()` can still `finish()`).
+    const runtimeEntries = this.entries;
+    const restoredPresentIds = new Set(
+      runtimeEntries.filter(entry => this.restoredEntryIds.has(entry.id)).map(entry => entry.id),
+    );
+    const liveIds = new Set(
+      runtimeEntries.filter(entry => !this.restoredEntryIds.has(entry.id)).map(entry => entry.id),
+    );
+    let maxKnownId = this.nextId - 1;
+    for (const entry of runtimeEntries) maxKnownId = Math.max(maxKnownId, entry.id);
+    for (const entry of idbEntries) maxKnownId = Math.max(maxKnownId, entry.id);
+    const usedIds = new Set<number>();
+    const mergedList: ApiCallLogEntry[] = [];
+    for (const entry of idbEntries) {
+      if (restoredPresentIds.has(entry.id)) continue;
+      if (liveIds.has(entry.id) || usedIds.has(entry.id)) {
+        maxKnownId += 1;
+        mergedList.push({ ...entry, id: maxKnownId });
+        usedIds.add(maxKnownId);
+      } else {
+        mergedList.push(entry);
+        usedIds.add(entry.id);
+      }
+    }
+    for (const entry of runtimeEntries) {
+      if (usedIds.has(entry.id)) continue;
+      mergedList.push(entry);
+      usedIds.add(entry.id);
+    }
+    const merged = mergedList
       .sort((a, b) => a.startedAt - b.startedAt || a.id - b.id)
       .slice(-this.capacity);
     const changed =
@@ -605,7 +642,7 @@ export class UiApiCallLogStore {
     if (changed) {
       this.entries = merged;
       const maxId = merged.reduce((acc, item) => Math.max(acc, item.id || 0), 0);
-      this.nextId = Math.max(this.nextId, maxId + 1);
+      this.nextId = Math.max(this.nextId, maxId + 1, maxKnownId + 1);
     }
     if (changed || localDirty || hasLocalOnlyEntries) {
       this.schedulePersist();

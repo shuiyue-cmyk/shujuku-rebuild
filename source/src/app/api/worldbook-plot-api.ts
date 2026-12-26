@@ -102,8 +102,37 @@ function normalizeBookNamesArg(raw: unknown): string[] {
   return [];
 }
 
-function isValidRole(role: unknown): role is AiChatMessage['role'] {
-  return role === 'system' || role === 'user' || role === 'assistant';
+/**
+ * Role normalization for `callAI` (master passthrough compat): the extended
+ * `'developer'` role is accepted and mapped to `'system'` (the gateway's
+ * protocol adapters translate system -> developer where supported).
+ */
+function normalizeCallAiRole(role: unknown): AiChatMessage['role'] | null {
+  if (role === 'system' || role === 'user' || role === 'assistant') return role;
+  if (role === 'developer') return 'system';
+  return null;
+}
+
+function extractCallAiTextContent(content: unknown): string | null {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const part of content) {
+    if (typeof part === 'string') {
+      if (part) parts.push(part);
+      continue;
+    }
+    if (!isPlainRecord(part)) continue;
+    const text = part['text'] ?? part['content'];
+    if (typeof text === 'string' && text) {
+      parts.push(text);
+    } else if (part['type'] === 'image_url') {
+      const imageUrl = part['image_url'];
+      const url = isPlainRecord(imageUrl) && typeof imageUrl['url'] === 'string' ? imageUrl['url'] : '';
+      if (url) parts.push(`[image: ${url}]`);
+    }
+  }
+  return parts.join('');
 }
 
 function toSkillMetaUpdatedBy(value: unknown): AgentSkillMeta['updatedBy'] | null {
@@ -460,6 +489,164 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     return undefined;
   };
 
+  interface AgentControlView {
+    readonly control: Record<string, unknown>;
+    readonly source: 'worldbook' | 'legacy_settings' | 'default';
+    readonly bookName: string;
+    readonly entryUid: string | number | undefined;
+    readonly duplicateCount: number;
+    readonly writableBookName: string;
+    readonly reason: string | undefined;
+  }
+
+  /**
+   * Builds the agent-worldbook control view plus the legacy read fields
+   * (PR-35, master `readAgentWorldbookControlFromWorldbooks_ACU` result):
+   * `source` / `bookName` / `entryUid` / `duplicateCount` /
+   * `writableBookName` / `reason`. A persisted worldbook state entry wins;
+   * otherwise the settings-stored control is reported as the legacy
+   * fallback, and finally the built-in default.
+   */
+  const buildAgentControlView = async (): Promise<AgentControlView> => {
+    const mode = getEffectiveMode();
+    const sections = services.settings.getActiveProfile().sections;
+    const primary = sections['agentWorldbookControl'];
+    const plotSettings = isPlainRecord(sections['plotSettings']) ? sections['plotSettings'] : {};
+    const rawControl = isPlainRecord(primary)
+      ? primary
+      : isPlainRecord(plotSettings['agentWorldbookControl'])
+        ? plotSettings['agentWorldbookControl']
+        : {};
+    const ctxRaw = isPlainRecord(rawControl['contextSettings']) ? rawControl['contextSettings'] : {};
+    const readCount = (key: string, fallback: number): number => {
+      const num = Number(ctxRaw[key]);
+      return Number.isFinite(num) && num > 0 ? Math.trunc(num) : fallback;
+    };
+    const toSegments = (raw: unknown): Array<{ role: string; content: string }> => {
+      if (!Array.isArray(raw)) return [];
+      const out: Array<{ role: string; content: string }> = [];
+      for (const item of raw) {
+        if (!isPlainRecord(item) || typeof item['content'] !== 'string') continue;
+        out.push({
+          role: typeof item['role'] === 'string' && item['role'].trim() ? item['role'].trim() : 'user',
+          content: item['content'],
+        });
+      }
+      return out;
+    };
+    const positiveOr = (value: unknown, fallback: number): number => {
+      const num = Number(value);
+      return Number.isFinite(num) && num > 0 ? Math.trunc(num) : fallback;
+    };
+    const scopeRaw = isPlainRecord(rawControl['worldbookScope']) ? rawControl['worldbookScope'] : {};
+    const control: Record<string, unknown> = {
+      mode,
+      enabled: mode !== 'disabled',
+      contextSettings: {
+        decisionRecentContextCharLimit: readCount('decisionRecentContextCharLimit', 2),
+        decisionPreviousPlotCharLimit: readCount('decisionPreviousPlotCharLimit', 1),
+        decisionWorldbookContentPreviewLimit: readCount('decisionWorldbookContentPreviewLimit', 1000),
+        decisionWorldbookCandidateLimit: readCount('decisionWorldbookCandidateLimit', 100),
+        skillifyContentPreviewLimit: readCount('skillifyContentPreviewLimit', 1200),
+        skillifyMaxEntries: readCount('skillifyMaxEntries', 100),
+        plotWorldbookScanMessageLimit: readCount('plotWorldbookScanMessageLimit', 3),
+        agentAiMaxRetries: readCount('agentAiMaxRetries', 2),
+        greenlightMinTkBudget: readCount('greenlightMinTkBudget', 20000),
+        greenlightMaxTkBudget: readCount('greenlightMaxTkBudget', 80000),
+      },
+      agentDecisionPromptSegments: toSegments(rawControl['agentDecisionPromptSegments']),
+      agentSkillifyPromptSegments: toSegments(rawControl['agentSkillifyPromptSegments']),
+      agentApiPreset: typeof rawControl['agentApiPreset'] === 'string' ? rawControl['agentApiPreset'] : '',
+      agentSkillApiPreset: typeof rawControl['agentSkillApiPreset'] === 'string' ? rawControl['agentSkillApiPreset'] : '',
+      agentDecisionConcurrency: positiveOr(rawControl['agentDecisionConcurrency'], 1),
+      maxSkillifyConcurrency: positiveOr(rawControl['maxSkillifyConcurrency'], 1),
+      worldbookScope: {
+        source: scopeRaw['source'] === 'manual' ? 'manual' : 'character',
+        manualSelection: Array.isArray(scopeRaw['manualSelection'])
+          ? scopeRaw['manualSelection'].filter((item): item is string => typeof item === 'string')
+          : [],
+      },
+    };
+
+    let boundNames: string[] = [];
+    try {
+      boundNames = await resolveBoundWorldbookNames();
+    } catch {
+      boundNames = [];
+    }
+    const writableBookName = boundNames[0] ?? '';
+
+    let candidateCount = 0;
+    let foundBookName = '';
+    let foundEntryUid: string | number | undefined;
+    for (const bookName of boundNames) {
+      let entries: WorldbookEntryRecord[] = [];
+      try {
+        entries = await services.host.getWorldbookEntries(bookName);
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        let isStateEntry = false;
+        const comment = typeof entry.comment === 'string' ? entry.comment.trim() : '';
+        if (comment === 'TavernDB-ACU-AgentWorldbookConfig') {
+          isStateEntry = true;
+        } else if (typeof entry.content === 'string' && entry.content.trim().startsWith('{')) {
+          try {
+            const parsed: unknown = JSON.parse(entry.content);
+            if (
+              isPlainRecord(parsed)
+              && (parsed['kind'] === 'agent_worldbook_state' || parsed['kind'] === 'agent_worldbook_config')
+            ) {
+              isStateEntry = true;
+            }
+          } catch {
+            // Not a JSON state entry; ignore.
+          }
+        }
+        if (!isStateEntry) continue;
+        candidateCount += 1;
+        if (!foundBookName) {
+          foundBookName = bookName;
+          foundEntryUid = entry.uid;
+        }
+      }
+    }
+
+    if (candidateCount > 0) {
+      return {
+        control,
+        source: 'worldbook',
+        bookName: foundBookName,
+        entryUid: foundEntryUid,
+        duplicateCount: Math.max(0, candidateCount - 1),
+        writableBookName,
+        reason: undefined,
+      };
+    }
+    const hasStoredControl = isPlainRecord(primary) || isPlainRecord(plotSettings['agentWorldbookControl']);
+    if (hasStoredControl) {
+      return {
+        control,
+        source: 'legacy_settings',
+        bookName: '',
+        entryUid: undefined,
+        duplicateCount: 0,
+        writableBookName,
+        reason: 'legacy_settings_fallback',
+      };
+    }
+    return {
+      control,
+      source: 'default',
+      bookName: '',
+      entryUid: undefined,
+      duplicateCount: 0,
+      writableBookName,
+      reason: writableBookName ? 'worldbook_config_not_found' : 'no_config_host_book',
+    };
+  };
+
   const importPlotPresetFromDataImpl = async (
     presetData: unknown,
     options?: unknown,
@@ -535,7 +722,7 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     };
   };
 
-  return {
+  const methods: Record<string, PublicApiMethod> = {
     // ── Plot Preset Group ───────────────────────────────────────────────────
     getPlotPresets(): PlotPresetConfig[] {
       return services.plot.listPresets().map(clonePlotPreset);
@@ -545,8 +732,17 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
       return services.plot.getActivePreset().name;
     },
 
-    switchPlotPreset(presetName: unknown): Promise<boolean> {
-      return activatePlotPreset(presetName, 'global');
+    switchPlotPreset(presetName: unknown, options?: unknown): Promise<boolean> {
+      // PR-36 (master `plot-preset-api.ts`): switching defaults to the
+      // current-chat scope; the global default only changes when the
+      // caller explicitly passes `{ scope: 'global' }`.
+      const scopeRaw = typeof options === 'string'
+        ? options
+        : (isPlainRecord(options) ? options['scope'] : undefined);
+      const scope = typeof scopeRaw === 'string' && scopeRaw.trim().toLowerCase() === 'global'
+        ? 'global'
+        : 'chat';
+      return activatePlotPreset(presetName, scope);
     },
 
     injectPlotPresetToCurrentChat(presetName: unknown): Promise<boolean> {
@@ -726,70 +922,20 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
     // ── Worldbook, Agent/Skill & AI Group ───────────────────────────────────
     async getAgentWorldbookControl(): Promise<Record<string, unknown>> {
       try {
-        const mode = getEffectiveMode();
-        const sections = services.settings.getActiveProfile().sections;
-        const primary = sections['agentWorldbookControl'];
-        const plotSettings = isPlainRecord(sections['plotSettings']) ? sections['plotSettings'] : {};
-        const rawControl = isPlainRecord(primary)
-          ? primary
-          : isPlainRecord(plotSettings['agentWorldbookControl'])
-            ? plotSettings['agentWorldbookControl']
-            : {};
-        const ctxRaw = isPlainRecord(rawControl['contextSettings']) ? rawControl['contextSettings'] : {};
-        const readCount = (key: string, fallback: number): number => {
-          const num = Number(ctxRaw[key]);
-          return Number.isFinite(num) && num > 0 ? Math.trunc(num) : fallback;
-        };
-        const toSegments = (raw: unknown): Array<{ role: string; content: string }> => {
-          if (!Array.isArray(raw)) return [];
-          const out: Array<{ role: string; content: string }> = [];
-          for (const item of raw) {
-            if (!isPlainRecord(item) || typeof item['content'] !== 'string') continue;
-            out.push({
-              role: typeof item['role'] === 'string' && item['role'].trim() ? item['role'].trim() : 'user',
-              content: item['content'],
-            });
-          }
-          return out;
-        };
-        const positiveOr = (value: unknown, fallback: number): number => {
-          const num = Number(value);
-          return Number.isFinite(num) && num > 0 ? Math.trunc(num) : fallback;
-        };
-        const scopeRaw = isPlainRecord(rawControl['worldbookScope']) ? rawControl['worldbookScope'] : {};
-        const control: Record<string, unknown> = {
-          mode,
-          enabled: mode !== 'disabled',
-          contextSettings: {
-            decisionRecentContextCharLimit: readCount('decisionRecentContextCharLimit', 2),
-            decisionPreviousPlotCharLimit: readCount('decisionPreviousPlotCharLimit', 1),
-            decisionWorldbookContentPreviewLimit: readCount('decisionWorldbookContentPreviewLimit', 1000),
-            decisionWorldbookCandidateLimit: readCount('decisionWorldbookCandidateLimit', 100),
-            skillifyContentPreviewLimit: readCount('skillifyContentPreviewLimit', 1200),
-            skillifyMaxEntries: readCount('skillifyMaxEntries', 100),
-            plotWorldbookScanMessageLimit: readCount('plotWorldbookScanMessageLimit', 3),
-            agentAiMaxRetries: readCount('agentAiMaxRetries', 2),
-            greenlightMinTkBudget: readCount('greenlightMinTkBudget', 20000),
-            greenlightMaxTkBudget: readCount('greenlightMaxTkBudget', 80000),
-          },
-          agentDecisionPromptSegments: toSegments(rawControl['agentDecisionPromptSegments']),
-          agentSkillifyPromptSegments: toSegments(rawControl['agentSkillifyPromptSegments']),
-          agentApiPreset: typeof rawControl['agentApiPreset'] === 'string' ? rawControl['agentApiPreset'] : '',
-          agentSkillApiPreset: typeof rawControl['agentSkillApiPreset'] === 'string' ? rawControl['agentSkillApiPreset'] : '',
-          agentDecisionConcurrency: positiveOr(rawControl['agentDecisionConcurrency'], 1),
-          maxSkillifyConcurrency: positiveOr(rawControl['maxSkillifyConcurrency'], 1),
-          worldbookScope: {
-            source: scopeRaw['source'] === 'manual' ? 'manual' : 'character',
-            manualSelection: Array.isArray(scopeRaw['manualSelection'])
-              ? scopeRaw['manualSelection'].filter((item): item is string => typeof item === 'string')
-              : [],
-          },
-        };
+        // PR-35: master shape is `{ success, ...readResult }` — the legacy
+        // top-level fields sit alongside `control`.
+        const view = await buildAgentControlView();
         return {
           success: true,
-          mode,
-          enabled: mode !== 'disabled',
-          control,
+          mode: view.control['mode'],
+          enabled: view.control['enabled'] === true,
+          control: view.control,
+          source: view.source,
+          bookName: view.bookName,
+          entryUid: view.entryUid,
+          duplicateCount: view.duplicateCount,
+          writableBookName: view.writableBookName,
+          reason: view.reason,
         };
       } catch (error) {
         logPublicApiError('getAgentWorldbookControl', error);
@@ -814,10 +960,34 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
           ...(typeof opts['runTakeover'] === 'boolean' ? { runTakeover: opts['runTakeover'] } : {}),
           ...(typeof opts['restoreOnDisable'] === 'boolean' ? { restoreOnDisable: opts['restoreOnDisable'] } : {}),
         });
+        // PR-35 (master): legacy callers read `.control` / `.write` /
+        // `.takeover` / `.restore` directly off the result.
+        let view: AgentControlView | null = null;
+        try {
+          view = await buildAgentControlView();
+        } catch {
+          view = null;
+        }
+        const control = view?.control ?? {};
+        const bookName = view?.bookName || bookNames[0] || view?.writableBookName || '';
+        const writeReason = result.ok
+          ? undefined
+          : (result.errors.join('; ') || '写入 Agent 世界书控制配置失败。');
+        const write = {
+          updated: result.ok,
+          bookName,
+          entryUid: view?.entryUid,
+          reason: writeReason,
+          control,
+        };
         return {
           success: result.ok,
           mode: normalizedMode,
+          control,
+          write,
           result,
+          ...(normalizedMode === 'agent' ? { takeover: result } : {}),
+          ...(normalizedMode === 'disabled' ? { restore: result } : {}),
           ...(result.errors.length > 0 ? { error: result.errors.join('; ') } : {}),
         };
       } catch (error) {
@@ -1156,14 +1326,13 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
       }
       const sanitizedMessages: AiChatMessage[] = [];
       for (const rawMsg of messages) {
-        if (!isPlainRecord(rawMsg) || !isValidRole(rawMsg['role']) || typeof rawMsg['content'] !== 'string') {
+        const role = isPlainRecord(rawMsg) ? normalizeCallAiRole(rawMsg['role']) : null;
+        const content = isPlainRecord(rawMsg) ? extractCallAiTextContent(rawMsg['content']) : null;
+        if (!role || content === null) {
           logPublicApiError('callAI', 'each message must have a valid role and string content');
           return null;
         }
-        sanitizedMessages.push({
-          role: rawMsg['role'],
-          content: rawMsg['content'],
-        });
+        sanitizedMessages.push({ role, content });
       }
 
       const presetName = typeof opts['presetName'] === 'string' ? opts['presetName'].trim() : '';
@@ -1195,7 +1364,9 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
             ...(presetId !== undefined ? { presetId } : {}),
             ...(maxTokens !== undefined ? { maxTokens } : {}),
           });
-          return result.content;
+          // Master (`callAIWithPreset_ACU`): trimmed text, `null` when empty.
+          const text = typeof result.content === 'string' ? result.content.trim() : '';
+          return text ? text : null;
         } catch (error) {
           if (isAbortError(error) || attempt >= maxAttempts || !isRetryableAiError(error)) {
             logPublicApiError('callAI', 'AI call failed, returning null');
@@ -1233,4 +1404,11 @@ export function createWorldbookPlotApi(services: UdbAppServices): Record<string,
       }
     },
   };
+
+  // PR-35 (master `agent-worldbook-api.ts`): legacy alias names delegate to
+  // the canonical implementations (same function identity, as in master).
+  methods['skillifyWorldbookEntries'] = methods['runAgentWorldbookSkillify']!;
+  methods['saveWorldbookEntrySkillMeta'] = methods['saveAgentWorldbookSkillMeta']!;
+  methods['deleteWorldbookEntrySkillMeta'] = methods['deleteAgentWorldbookSkillMeta']!;
+  return methods;
 }

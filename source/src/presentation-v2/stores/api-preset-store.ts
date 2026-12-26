@@ -19,6 +19,7 @@ import {
   sanitizeProviderErrorText,
 } from '../../domain/ai/protocol-adapter';
 import { FEATURE_PRESET_ROLES, normalizeApiPreset } from '../../domain/settings/api-preset-manager';
+import { bumpApiPresetRevision_ACU } from '../composables/useApiPresetStaleness';
 
 export type AcuV2ApiMode = 'custom';
 
@@ -916,13 +917,20 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
       if (target && !findPresetByName(presets, target)) {
         return this.applyWriteResult({ ok: false, error: `Preset "${target}" not found.` });
       }
+      const previousDefault = readDefaultPresetName();
       const bindings = readBindings();
       // Setting the star default only writes the default name: the current
       // chat's runtime-active preset and sections.apiConfig stay untouched.
       const result = await persistPresetsAndMeta(presets, target, bindings, undefined, {
         preserveActiveApiPresetId: true,
       });
-      return this.applyWriteResult(result);
+      const applied = this.applyWriteResult(result);
+      // A default-only binding change does not move the snapshot
+      // `apiPresetRevision` (its signature covers presets/active/feature
+      // ids, not the default name), so bump the local revision explicitly
+      // or stale selectors would never re-highlight for this change.
+      if (applied && target !== previousDefault) bumpApiPresetRevision_ACU();
+      return applied;
     },
     async setActivePresetForCurrentChat(name: string): Promise<boolean> {
       const chatKey = getCurrentChatId();

@@ -3,6 +3,7 @@ import {
   isSensitiveSecretKey,
   maskSensitiveLogText,
   sanitizeHeaderLinesText,
+  type UiLogClearRecord,
   type UiLogEntry,
 } from '../../ui-bridge/log-buffer';
 import { getUiApiCallLogStore, getUiBridge, getUiLogBuffer } from '../../ui-bridge/runtime-context';
@@ -208,6 +209,72 @@ const debugActive_ACU = ref(false);
 const debugPrivacyMode_ACU = ref<DebugPrivacyMode>('private');
 const clearHistoryRecords: Array<{ at: number; reason: string }> = [];
 
+/**
+ * Merge the debug panel's own stop-export records with the log buffer's
+ * clear audit trail (manual log-viewer clears included), newest-capped at
+ * the buffer's 20-record limit like master `getClearHistory_ACU`.
+ */
+function collectDebugClearHistory_ACU(): Array<{ at: number; reason: string }> {
+  let fromBuffer: readonly UiLogClearRecord[] = [];
+  try {
+    fromBuffer = getUiLogBuffer().getClearHistory();
+  } catch {
+    fromBuffer = [];
+  }
+  const merged: Array<{ at: number; reason: string }> = [];
+  const seen = new Set<string>();
+  for (const rec of [...fromBuffer, ...clearHistoryRecords]) {
+    const key = `${rec.at}|${rec.reason}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push({ at: rec.at, reason: rec.reason });
+  }
+  merged.sort((a, b) => a.at - b.at);
+  return merged.slice(-20);
+}
+
+function cloneDebugValue_ACU(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  try {
+    return JSON.parse(JSON.stringify(value)) as unknown;
+  } catch {
+    return value;
+  }
+}
+
+function wbSourceOf(value: unknown): string {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
+  const source = (value as Record<string, unknown>)['source'];
+  return typeof source === 'string' ? source : '';
+}
+
+function readWorldbookSource_ACU(
+  sections: Readonly<Record<string, unknown>> | undefined,
+  chatId: string,
+): string {
+  if (!sections) return '';
+  const direct = wbSourceOf(sections['worldbookConfig']);
+  if (direct) return direct;
+  const trimmedChatId = chatId.trim();
+  if (!trimmedChatId) return '';
+  const byCharacter: unknown = sections['worldbookConfigByCharacter'];
+  if (byCharacter && typeof byCharacter === 'object' && !Array.isArray(byCharacter)) {
+    const entrySource = wbSourceOf((byCharacter as Record<string, unknown>)[trimmedChatId]);
+    if (entrySource) return entrySource;
+  }
+  const charSettings: unknown = sections['characterSettings'];
+  if (charSettings && typeof charSettings === 'object' && !Array.isArray(charSettings)) {
+    const entry: unknown = (charSettings as Record<string, unknown>)[trimmedChatId];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const nested = wbSourceOf((entry as Record<string, unknown>)['worldbookConfig']);
+      if (nested) return nested;
+      const entryDirect = wbSourceOf(entry);
+      if (entryDirect) return entryDirect;
+    }
+  }
+  return '';
+}
+
 function debugExportFilename_ACU(): string {
   return `acu-debug-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
 }
@@ -248,11 +315,7 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
     }
     return 0;
   })();
-  const rawWbCfg = activeProfile?.sections['worldbookConfig'];
-  const worldbookSource =
-    rawWbCfg && typeof rawWbCfg === 'object' && !Array.isArray(rawWbCfg) && typeof (rawWbCfg as Record<string, unknown>)['source'] === 'string'
-      ? String((rawWbCfg as Record<string, unknown>)['source'])
-      : '';
+  const worldbookSource = readWorldbookSource_ACU(activeProfile?.sections, chatId);
   const nonPrefillSupport = activePreset?.nonPrefillSupport === true;
 
   const runtimeEnv = {
@@ -287,6 +350,49 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
       }
     : {};
 
+  // Full export keeps the whole snapshot picture (master exported the entire
+  // settings object): globalMeta, every profile, and the vector config, not
+  // just the active profile's sections.
+  const profileSummaries: Record<string, unknown> = {};
+  if (settingsSnapshot?.profiles) {
+    for (const [code, prof] of Object.entries(settingsSnapshot.profiles)) {
+      profileSummaries[code] = {
+        activeApiPresetId: prof.activeApiPresetId,
+        activeTemplatePresetName: prof.activeTemplatePresetName,
+        featurePresetIds: { ...prof.featurePresetIds },
+        autoFill: { ...prof.autoFill },
+        apiPresetCount: prof.apiPresets.length,
+      };
+    }
+  }
+  const vectorMemoryConfigGlobal =
+    settingsSnapshot?.globalMeta?.vectorMemoryConfigGlobal
+    ?? activeProfile?.sections['vectorMemoryConfigGlobal']
+    ?? activeProfile?.sections['vectorMemoryConfig']
+    ?? null;
+  const enrichedSettingsRecord: Record<string, unknown> = {
+    ...settingsRecord,
+    // Deep-clone the snapshot parts: the same objects are reachable via
+    // several keys (globalMeta vs profiles vs top-level vector config) and
+    // the masking walk would otherwise collapse repeats to '[Circular]'.
+    globalMeta: cloneDebugValue_ACU(settingsSnapshot?.globalMeta ?? null),
+    profiles: cloneDebugValue_ACU(settingsSnapshot?.profiles ?? {}),
+    profileSummaries,
+    vectorMemoryConfigGlobal: cloneDebugValue_ACU(vectorMemoryConfigGlobal),
+    activeIsolationCode: settingsSnapshot?.activeIsolationCode ?? '',
+    apiPresetRevision: settingsSnapshot?.apiPresetRevision ?? 0,
+  };
+  const rawApiMode: unknown = activeProfile?.sections['apiMode'];
+  const presetApiModeRaw: unknown = activePreset
+    ? (activePreset as unknown as Record<string, unknown>)['apiMode']
+    : undefined;
+  const realApiMode =
+    typeof rawApiMode === 'string' && rawApiMode
+      ? rawApiMode
+      : typeof presetApiModeRaw === 'string' && presetApiModeRaw
+        ? presetApiModeRaw
+        : '';
+
   const lastApiCall = apiCallLogs.length > 0 ? apiCallLogs[apiCallLogs.length - 1] : null;
   const richLastApiBody = buildRichLastApiBody();
   const lastApiBody = richLastApiBody ?? (lastApiCall
@@ -311,7 +417,7 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
       env: runtimeEnv,
       lastApiBodyAt,
       logCount: logs.length,
-      clearHistory: clearHistoryRecords.map(({ at }) => ({ at })),
+      clearHistory: collectDebugClearHistory_ACU().map(({ at }) => ({ at })),
       apiCallLogCount: apiCallLogs.length,
       perfSpanCount: perfSpans.length,
       ...buildPrivateDebugSections(logs, settingsRecord, tableCatalog, lastApiBody, lastWorldbookDebug),
@@ -327,7 +433,7 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
     activePresetName: activePreset?.name ?? '',
     worldbookSource,
     nonPrefillSupportPreset: activePreset ? activePreset.nonPrefillSupport === true : undefined,
-    apiMode: 'custom',
+    apiMode: realApiMode,
     apiConfig: {
       url: activePreset?.endpoint ? maskSensitiveLogText(activePreset.endpoint) : '',
       model: activePreset?.model ?? '',
@@ -347,14 +453,14 @@ export function buildDebugExportPayload_ACU(logs: DebugLogRecord[]) {
   return {
     meta,
     env,
-    settingsSnapshot: maskSensitiveFields(settingsRecord),
+    settingsSnapshot: maskSensitiveFields(enrichedSettingsRecord),
     worldbookDebug: lastWorldbookDebug !== null && lastWorldbookDebug !== undefined ? maskSensitiveFields(lastWorldbookDebug) : null,
     lastApiBody: lastApiBody ? maskSensitiveFields(lastApiBody) : null,
     lastApiBodyAt,
     apiCallLogs: maskSensitiveFields(apiCallLogs),
     performanceSpans: maskSensitiveFields(perfSpans),
     logCount: logs.length,
-    clearHistory: [...clearHistoryRecords],
+    clearHistory: collectDebugClearHistory_ACU(),
     logs: logs.map(e => ({
       time: new Date(e.timestamp).toISOString(),
       level: e.level,
@@ -398,6 +504,9 @@ export function useDebugPanel() {
       const logs = buffer.getEntries().map(toDebugLogRecord);
       if (logs.length > 0) {
         clearHistoryRecords.push({ at: Date.now(), reason: 'debugPanel.stopDebug.autoExport' });
+        if (clearHistoryRecords.length > 20) {
+          clearHistoryRecords.splice(0, clearHistoryRecords.length - 20);
+        }
         const payload = buildDebugExportPayload_ACU(logs);
         downloadJsonToHost_ACU(debugExportFilename_ACU(), payload);
         buffer.clear('debugPanel.stopDebug.autoExport');

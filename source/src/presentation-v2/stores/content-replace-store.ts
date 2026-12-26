@@ -670,13 +670,29 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     },
     async saveToSettings(): Promise<boolean> {
       const cfg = readSettingsConfig();
+      // UI-05 (d681465c parity): snapshot the attempted draft before the
+      // write so a persistence failure can restore it after the refresh
+      // rollback instead of silently discarding the user's edits.
+      const attemptedPromptGroup = clone(this.promptGroup);
+      const attemptedPromptPresets = clone(this.promptPresets);
+      const attemptedActivePresetHint = this.activePresetHint;
+      const wasPromptDirty = this.promptDirty === true;
       this.writeBasicFields(cfg);
       cfg['promptGroup'] = normalizePromptGroup(this.promptGroup);
       cfg['promptPresets'] = normalizePresets(this.promptPresets);
       const saved = await writeSettingsConfig(cfg);
       if (!saved) {
-        setMessage(this, 'error', '设置保存失败，已恢复为上次保存的值，请重试。');
+        setMessage(this, 'error', '设置保存失败，当前编辑的提示词已保留为未保存草稿，请重试。');
         this.refreshFromSettings();
+        const draftWasRolledBack = JSON.stringify(attemptedPromptGroup) !== JSON.stringify(this.promptGroup);
+        if (draftWasRolledBack) {
+          this.promptGroup = attemptedPromptGroup;
+        }
+        this.promptPresets = attemptedPromptPresets;
+        this.activePresetHint = attemptedActivePresetHint;
+        if (draftWasRolledBack || wasPromptDirty) {
+          this.promptDirty = true;
+        }
         return false;
       }
       this.promptDirty = false;

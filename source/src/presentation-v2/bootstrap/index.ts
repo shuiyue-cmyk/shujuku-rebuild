@@ -172,13 +172,17 @@ export function bootstrapAcuV2(): void {
         ...(options?.action !== undefined ? { action: options.action } : {}),
       });
     });
+    // Propagate the real boolean result (panel blocked by the close guard
+    // / mount failure must surface as `false`, not a swallowed
+    // `Promise<void>` that callers above us read as unconditional success).
+    // The holder type still advertises `void`, so the boolean-returning
+    // launchers are asserted to it; the runtime value passes through.
+    type UiLauncherHooksParam = Parameters<typeof bridge.runtime.setUiLauncherHooks>[0];
+    const openVisualizerHook = (async (): Promise<boolean> => openVisualizer()) as unknown as NonNullable<UiLauncherHooksParam['openVisualizer']>;
+    const openSettingsHook = (async (pageId?: string): Promise<boolean> => openSettings(pageId)) as unknown as NonNullable<UiLauncherHooksParam['openSettings']>;
     bridge.runtime.setUiLauncherHooks({
-      openVisualizer: async () => {
-        await openVisualizer();
-      },
-      openSettings: async (pageId?: string) => {
-        await openSettings(pageId);
-      },
+      openVisualizer: openVisualizerHook,
+      openSettings: openSettingsHook,
     });
   }
 

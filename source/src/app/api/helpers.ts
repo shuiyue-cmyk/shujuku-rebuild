@@ -312,12 +312,32 @@ export function buildSheetColumnIndex(sheet: TableSheet): SheetColumnIndex {
   const ddlColNames = ddl ? parseDDLColumnNames(ddl) : [];
   const ddlComments = ddl ? parseDDLColumnComments(ddl) : new Map<string, string>();
 
+  const usedPhysical = new Set<string>();
   for (let i = 0; i < headers.length; i += 1) {
     const mapping = mappings[i];
     const rawHeader = headers[i];
     const displayName = rawHeader !== null && rawHeader !== undefined ? String(rawHeader) : (i === 0 ? 'row_id' : '');
-    const sqlName = mapping?.sqlName ?? (i === 0 ? 'row_id' : `col_${i + 1}`);
     const isRowId = i === 0 || mapping?.isRowId === true;
+    let sqlName = mapping?.sqlName ?? (i === 0 ? 'row_id' : `col_${i + 1}`);
+    // With an explicit DDL the physical SQLite columns are the DDL column
+    // names, NOT the header pinyin slugs (schema-hydrator
+    // `resolveColumnPairs` passes 1-3). Prefer the provably matched DDL
+    // column so `sqlName` is the real physical name in both worlds.
+    let matchedDdlCol: string | undefined;
+    if (isRowId) {
+      sqlName = 'row_id';
+    } else if (ddlColNames.length > 0) {
+      const available = (col: string): boolean => !usedPhysical.has(col.toLowerCase());
+      matchedDdlCol = ddlColNames.find(
+        col => available(col) && (col === displayName || ddlComments.get(col) === displayName),
+      ) ?? ddlColNames.find(
+        col => available(col) && col.toLowerCase() === sqlName.toLowerCase(),
+      ) ?? (ddlColNames[i] && available(ddlColNames[i]!) ? ddlColNames[i] : undefined);
+      if (matchedDdlCol) {
+        sqlName = matchedDdlCol;
+      }
+    }
+    usedPhysical.add(sqlName.toLowerCase());
     const entry: SheetColumnAliasEntry = {
       headerIndex: i,
       displayName,
@@ -332,10 +352,9 @@ export function buildSheetColumnIndex(sheet: TableSheet): SheetColumnIndex {
       registerAlias('row_id', entry);
       registerAlias('行号', entry);
     }
-    const ddlCol = ddlColNames[i];
-    if (ddlCol) {
-      registerAlias(ddlCol, entry);
-      const comment = ddlComments.get(ddlCol);
+    if (matchedDdlCol) {
+      registerAlias(matchedDdlCol, entry);
+      const comment = ddlComments.get(matchedDdlCol);
       if (comment) {
         registerAlias(comment, entry);
       }
@@ -375,12 +394,75 @@ export function resolveColumnEntry(
   return null;
 }
 
+/**
+ * A valid catalog sheet entry: a plain record whose `content[0]` is the
+ * header row array. Entries failing this shape are silently dropped by
+ * `createMinimalCatalogFromRaw`, so callers must not accept a catalog whose
+ * valid-sheet count is zero (it would wipe live tables with an empty shell).
+ */
+export function isValidCatalogSheetEntry(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const content = value['content'];
+  return Array.isArray(content) && content.length > 0 && Array.isArray(content[0]);
+}
+
+export function countValidCatalogSheets(value: unknown): number {
+  if (!isPlainRecord(value)) return 0;
+  let count = 0;
+  for (const key of Object.keys(value)) {
+    if (isSheetKey(key) && isValidCatalogSheetEntry(value[key])) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function isPlainCatalogObject(value: unknown): value is TableCatalog {
   if (!isPlainRecord(value)) return false;
-  if ('mate' in value && value['mate'] !== undefined) {
-    return isPlainRecord(value['mate']);
+  if ('mate' in value && value['mate'] !== undefined && !isPlainRecord(value['mate'])) {
+    return false;
   }
-  return Object.keys(value).some(isSheetKey);
+  // Strict (PR-33): `{"mate":{}}` and catalogs whose every `sheet_*` entry is
+  // malformed have zero valid sheets and must be rejected, never applied.
+  return countValidCatalogSheets(value) > 0;
+}
+
+/**
+ * Strict template-structure validation (PR-31/PR-32, master
+ * `parseImportedTemplateData_ACU`): requires `mate.type === 'chatSheets'`,
+ * at least one `sheet_*` entry, and every `sheet_*` entry to carry a
+ * non-empty `name`, a header-row `content` array, and a `sourceData` record.
+ * Returns a Chinese error message, or `null` when the template is valid.
+ */
+export function validateTemplateCatalogObject(value: unknown): string | null {
+  if (!isPlainRecord(value)) {
+    return '模板数据必须是 JSON 对象。';
+  }
+  const mate = value['mate'];
+  if (!isPlainRecord(mate) || mate['type'] !== 'chatSheets') {
+    return '缺少 "mate" 对象或 "type" 属性不正确。模板必须包含 `"mate": {"type": "chatSheets", ...}`。';
+  }
+  const sheetKeys = Object.keys(value).filter(isSheetKey);
+  if (sheetKeys.length === 0) {
+    return '模板中未找到任何表格数据 (缺少 "sheet_..." 键)。';
+  }
+  if (countValidCatalogSheets(value) === 0) {
+    return '模板中没有任何有效的表格（sheet_* 条目缺少表头 content）。';
+  }
+  for (const key of sheetKeys) {
+    const sheet = value[key];
+    if (
+      !isPlainRecord(sheet)
+      || typeof sheet['name'] !== 'string'
+      || !sheet['name'].trim()
+      || !Array.isArray(sheet['content'])
+      || !Array.isArray(sheet['content'][0])
+      || !isPlainRecord(sheet['sourceData'])
+    ) {
+      return `表格 "${key}" 结构不完整，缺少 "name"、"content" 或 "sourceData" 关键属性。`;
+    }
+  }
+  return null;
 }
 
 export function createMinimalCatalogFromRaw(raw: Record<string, unknown>): TableCatalog {

@@ -117,13 +117,16 @@ export const ALL_PUBLIC_API_METHOD_NAMES: readonly (keyof AutoCardUpdaterPublicA
   'exportAllPlotPresets',
   'initGameSession',
 
-  // Worldbook, Agent/Skill & AI group (16)
+  // Worldbook, Agent/Skill & AI group (19)
   'getAgentWorldbookControl',
   'setAgentWorldbookMode',
   'clearAgentWorldbookSkillMetas',
   'runAgentWorldbookSkillify',
   'saveAgentWorldbookSkillMeta',
   'deleteAgentWorldbookSkillMeta',
+  'skillifyWorldbookEntries',
+  'saveWorldbookEntrySkillMeta',
+  'deleteWorldbookEntrySkillMeta',
   'syncWorldbookEntries',
   'refreshDataAndWorldbook',
   'reoptimizeMessage',
@@ -180,7 +183,11 @@ export function createAutoCardUpdaterApi(
   // so a just-set selection applies even before the settings queue flushes.
   const sharedState: PublicApiSharedState = { manualSelection: null };
   const tableBundle = createTablePublicApi(services, sharedState);
-  const sqlApi = createSqlPublicApi(services, persisted => tableBundle.notifyTableUpdate(persisted));
+  const sqlApi = createSqlPublicApi(
+    services,
+    persisted => tableBundle.notifyTableUpdate(persisted),
+    { suppressNotifyRun: fn => tableBundle.runWithSuppressedTableUpdateNotify(fn) },
+  );
   const settingsPresetApi = createSettingsPresetApi(
     services,
     () => uiLauncher,

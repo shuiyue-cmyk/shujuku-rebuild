@@ -24,7 +24,13 @@ import {
   type Logger,
 } from '../../core/contracts';
 import { getSortedSheets, type TableCatalog, type TableCellValue } from '../../core/table-model';
-import type { ISettingsDomain, ITableDomain, RevertedLockItem } from '../../domain/contracts';
+import type {
+  ISettingsDomain,
+  ITableDomain,
+  RevertedLockItem,
+  TableSessionState,
+  TableUpdateEvent,
+} from '../../domain/contracts';
 import type {
   CollectedWorldbookEntry,
   IPlotDomain,
@@ -1025,6 +1031,14 @@ export class HostEventRouter implements IHostEventRouter {
   } | null = null;
   private readonly processedFloors = new Map<string, ProcessedFloorRecord>();
   private lastAiFloorSignature: string | null = null;
+  private activeEndedSignature: string | null = null;
+  private chatChangedInFlight: Promise<void> | null = null;
+  private pendingChatChanged: {
+    chatId: string | undefined;
+    mode: 'load' | 'sync-loaded';
+    promise: Promise<void>;
+    resolve: () => void;
+  } | null = null;
   private generationSeqCounter = 0;
   private foregroundGenerationSeq = 0;
   private ambiguousEndedQuarantineUntil = 0;
@@ -1224,13 +1238,22 @@ export class HostEventRouter implements IHostEventRouter {
     }
   }
 
-  /** MVU late-analysis rerun entry: re-runs the ended chain without consuming a generation pairing. */
-  async rerunProcessedFloor(): Promise<void> {
+  /**
+   * MVU late-analysis rerun entry: re-runs the ended chain without consuming a
+   * generation pairing. PR-17 (master `mvu-analysis-gate` W5): when the
+   * "ignore MVU update" setting is on, the rerun is fill-only — optimization
+   * already ran before MVU parsing and must never rewrite prose a second
+   * time. An explicit `fillOnly: true` from the gate is honoured the same
+   * way regardless of the current setting (defense in depth).
+   */
+  async rerunProcessedFloor(options?: { readonly fillOnly?: boolean }): Promise<void> {
     if (this.disposed) return;
     if (this.pendingEnded) {
       await this.pendingEnded.promise;
       return;
     }
+    const ignoreMvuUpdate = this.optimization.getOptimizationSettings().ignoreMvuUpdate === true;
+    const fillOnly = options?.fillOnly === true || ignoreMvuUpdate;
     await this.executeGenerationEnded({
       capturedEpoch: this.epochGuard.current(),
       capturedChatId: this.host.getChatId(),
@@ -1238,6 +1261,7 @@ export class HostEventRouter implements IHostEventRouter {
       paired: undefined,
       extractedType: null,
       isRerun: true,
+      fillOnly,
       generationSeq: this.foregroundGenerationSeq,
     });
   }
@@ -1524,6 +1548,63 @@ export class HostEventRouter implements IHostEventRouter {
   }
 
   async handleChatChanged(chatId?: string): Promise<void> {
+    return this.enqueueChatChanged(chatId, 'load');
+  }
+
+  /**
+   * Initial-sync entry used by bootstrap after `runtime.start()` already
+   * loaded the active chat session: performs every chat-change side effect
+   * (draft restore, optimization seeding, worldbook refresh, table-updated
+   * notification) but skips `loadChatSession()` when the table session is
+   * already ready for this chat — the startup double-load (PR-04). When the
+   * session is not ready (or is for another chat) it loads normally.
+   */
+  async syncInitialChatSession(chatId?: string): Promise<void> {
+    return this.enqueueChatChanged(chatId, 'sync-loaded');
+  }
+
+  /**
+   * Serializes chat-change handling (master init-chain parity): a
+   * CHAT_CHANGED arriving while one is in flight is coalesced to the latest
+   * request and rerun once after the current run settles, instead of
+   * racing `loadChatSession()` epoch assertions against bootstrap.
+   */
+  private async enqueueChatChanged(
+    chatId: string | undefined,
+    mode: 'load' | 'sync-loaded',
+  ): Promise<void> {
+    if (this.disposed) return;
+    if (this.chatChangedInFlight) {
+      if (!this.pendingChatChanged) {
+        let resolveFn: () => void = () => undefined;
+        const promise = new Promise<void>(resolve => {
+          resolveFn = resolve;
+        });
+        this.pendingChatChanged = { chatId, mode, promise, resolve: resolveFn };
+      } else {
+        // Latest request wins; earlier coalesced awaiters resolve with it.
+        this.pendingChatChanged.chatId = chatId;
+        this.pendingChatChanged.mode = mode;
+      }
+      return this.pendingChatChanged.promise;
+    }
+    const runPromise = this.runChatChanged(chatId, mode);
+    this.chatChangedInFlight = runPromise;
+    try {
+      await runPromise;
+    } finally {
+      this.chatChangedInFlight = null;
+      const pending = this.pendingChatChanged;
+      this.pendingChatChanged = null;
+      if (pending && !this.disposed) {
+        void this.enqueueChatChanged(pending.chatId, pending.mode).then(pending.resolve, pending.resolve);
+      } else if (pending) {
+        pending.resolve();
+      }
+    }
+  }
+
+  private async runChatChanged(chatId: string | undefined, mode: 'load' | 'sync-loaded'): Promise<void> {
     if (this.disposed) return;
     const resolvedChatId = chatId ?? this.host.getChatId();
     const span = this.tracer.startSpan('event.chat_changed', {
@@ -1569,6 +1650,7 @@ export class HostEventRouter implements IHostEventRouter {
       this.selfHostStopAt = 0;
       this.processedFloors.clear();
       this.lastAiFloorSignature = null;
+      this.activeEndedSignature = null;
       this.lastAgentApprovals = null;
       this.ambiguousEndedQuarantineUntil = 0;
 
@@ -1602,16 +1684,49 @@ export class HostEventRouter implements IHostEventRouter {
         { reason: 'chat_changed', chatId: resolvedChatId },
         span.runId,
       );
+      let sessionState: TableSessionState;
       try {
-        const sessionState = await this.table.loadChatSession();
-        loadSpan.end({ ok: true, ready: sessionState.ready, origin: sessionState.origin });
+        // PR-04 initial-sync dedupe: bootstrap already loaded this exact
+        // chat (`sync-loaded` mode) — reuse the ready session instead of
+        // loading it a second time. Any mismatch falls through to a load.
+        let reusableSession: TableSessionState | null = null;
+        if (mode === 'sync-loaded') {
+          try {
+            const existing = this.table.getSessionState();
+            const normalize = (value: string | null | undefined): string =>
+              typeof value === 'string' ? value.replace(/\.jsonl$/i, '').trim() : '';
+            if (
+              existing.ready
+              && (resolvedChatId === null
+                || resolvedChatId === undefined
+                || normalize(existing.chatId) === normalize(resolvedChatId))
+            ) {
+              reusableSession = existing;
+            }
+          } catch {
+            reusableSession = null;
+          }
+        }
+        if (reusableSession) {
+          sessionState = reusableSession;
+          loadSpan.end({ ok: true, ready: sessionState.ready, origin: sessionState.origin, skippedLoad: true });
+        } else {
+          sessionState = await this.table.loadChatSession();
+          loadSpan.end({ ok: true, ready: sessionState.ready, origin: sessionState.origin });
+        }
         extraMeta['ready'] = sessionState.ready;
         extraMeta['origin'] = sessionState.origin;
+        extraMeta['skippedLoad'] = reusableSession !== null;
       } catch (error: unknown) {
         loadSpan.end({ ok: false, error: errorMessage(error) });
         throw error;
       }
       this.seedChronicleShadow();
+      // PR-16/PR-38: notify table subscribers only AFTER the new chat's
+      // session is loaded, so open panels and external
+      // `registerTableUpdateCallback` consumers see the new catalog
+      // instead of the previous chat's stale/empty data.
+      this.notifyTableUpdatedAfterChatLoad(resolvedChatId, sessionState, nextEpoch);
 
       if (hasContinuationLoader(this.continuation)) {
         try {
@@ -1631,6 +1746,54 @@ export class HostEventRouter implements IHostEventRouter {
       this.logger.error(`[HostEventRouter] handleChatChanged failed: ${errorMessage(error)}`);
     } finally {
       span.end(extraMeta);
+    }
+  }
+
+  /**
+   * Emits a system `tableUpdated` event through the table domain after a
+   * chat session load. `ITableDomain` exposes only listener registration,
+   * so the domain's emitter is reached through its structural notifier
+   * surface (`notifyTableUpdated` / `emitTableUpdated` / `notifyTableUpdate`)
+   * when present; lightweight fakes without one are a no-op. Never throws
+   * into the chat-change chain.
+   */
+  private notifyTableUpdatedAfterChatLoad(
+    resolvedChatId: string | null,
+    sessionState: TableSessionState,
+    epoch: EpochToken,
+  ): void {
+    if (this.disposed) return;
+    try {
+      const catalog = sessionState.catalog ?? this.table.getCatalog();
+      const event: TableUpdateEvent = {
+        chatId: resolvedChatId ?? sessionState.chatId ?? this.host.getChatId(),
+        isolationKey: this.settings.getActiveIsolationCode(),
+        epoch,
+        persisted: false,
+        source: 'system',
+        changedSheetKeys: [],
+        catalog: catalog ?? {
+          mate: {
+            type: 'chatSheets',
+            version: 1,
+            updateConfigUiSentinel: -1,
+            globalInjectionConfig: {
+              readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+              wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+            },
+          },
+        },
+      };
+      const notifier = this.table as unknown as Record<string, unknown>;
+      for (const name of ['notifyTableUpdated', 'emitTableUpdated', 'notifyTableUpdate']) {
+        const candidate: unknown = notifier[name];
+        if (typeof candidate === 'function') {
+          (candidate as (evt: TableUpdateEvent) => void).call(this.table, event);
+          return;
+        }
+      }
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] tableUpdated notification after chat load failed: ${errorMessage(error)}`);
     }
   }
 
@@ -1656,7 +1819,11 @@ export class HostEventRouter implements IHostEventRouter {
     if (paramsRec && paramsRec['agentResume'] === true) return;
 
     const genType = extractGenerationType(type, params);
-    const isAutomaticTrigger = paramsRec !== null && paramsRec['automatic_trigger'] === true;
+    // PR-18 (master `state-manager`): an `automatic_trigger` generation
+    // (host/plugin-initiated, e.g. plot-driven auto-send) never runs the
+    // crossfire vector recall — in neither its param-flag nor type form.
+    const isAutomaticTrigger = genType === 'automatic_trigger'
+      || (paramsRec !== null && paramsRec['automatic_trigger'] === true);
 
     const retryOfStoppedSend = this.isRetryOfStoppedSend(genType);
     // Every non-dry-run/non-quiet/non-automatic foreground generation consumes a
@@ -1693,6 +1860,25 @@ export class HostEventRouter implements IHostEventRouter {
     const pendingTextInBox = this.host.getSendTextareaValue?.() ?? '';
     let textForHost = pendingTextInBox;
     this.planningInFlight = true;
+    // PR-20: hoisted out of the try block so the catch path can still apply
+    // an already-computed Strategy 2 writeback when Step 3 (Agent control)
+    // throws an unexpected non-abort error — the planning result must not
+    // be silently lost to the outer catch.
+    let pendingStrategy2Writeback: string | null = null;
+    const applyPendingStrategy2Writeback = (): void => {
+      if (pendingStrategy2Writeback === null) return;
+      if (!isScopeActive() || this.wasStoppedByUser) {
+        textForHost = pendingTextInBox;
+        return;
+      }
+      textForHost = pendingStrategy2Writeback;
+      if (!disguise) {
+        this.host.setSendTextareaValue?.(pendingStrategy2Writeback);
+      }
+      if (paramsRec) {
+        paramsRec['prompt'] = pendingStrategy2Writeback;
+      }
+    };
 
     // Scope-loss during pre-send must stop the host generation (never silently
     // return and let the host send stale input into the new chat).
@@ -1740,7 +1926,12 @@ export class HostEventRouter implements IHostEventRouter {
         && this.hasUserSendEvidence()
         && !freshUserSend;
       const planningAllowed = !isReuseType || retryOfStoppedSend;
-      const vectorAllowed = !staleRecordedSend && (genType !== 'continue' || retryOfStoppedSend);
+      // PR-18: automatic triggers reuse prior context and must skip the
+      // vector crossfire recall entirely (a vector failure must never stop
+      // an automatic generation either).
+      const vectorAllowed = !isAutomaticTrigger
+        && !staleRecordedSend
+        && (genType !== 'continue' || retryOfStoppedSend);
       const shouldRunVector = !flightActive
         && vectorAllowed
         && snapshot.globalMeta.summaryVectorIndexModeGlobal === true
@@ -1912,8 +2103,8 @@ export class HostEventRouter implements IHostEventRouter {
       }
 
       // ── Step 2: Planning slot (standalone recall OR plot progression) ──
+      // (`pendingStrategy2Writeback` is hoisted above the try — see PR-20.)
       let userInputForAgent = pendingTextInBox;
-      let pendingStrategy2Writeback: string | null = null;
       const chatForContext = this.host.getChat();
       const recentAiMessages = collectRecentAiMessages(chatForContext);
       const recentMessages = collectRecentMessages(chatForContext);
@@ -2313,22 +2504,25 @@ export class HostEventRouter implements IHostEventRouter {
       // host: zero awaits follow this point, so TauriTavern's Generate()
       // immediately reads & clears `#send_textarea` and sends the injected
       // message straight out (never leaving it sitting in the input box).
-      if (pendingStrategy2Writeback !== null) {
-        if (isScopeActive() && !this.wasStoppedByUser) {
-          textForHost = pendingStrategy2Writeback;
-          if (!disguise) {
-            this.host.setSendTextareaValue?.(pendingStrategy2Writeback);
-          }
-          if (paramsRec) {
-            paramsRec['prompt'] = pendingStrategy2Writeback;
-          }
-        } else {
-          textForHost = pendingTextInBox;
-        }
-      }
+      applyPendingStrategy2Writeback();
     } catch (error: unknown) {
       extraMeta['error'] = errorMessage(error);
       this.logger.error(`[HostEventRouter] handleGenerationAfterCommands failed: ${errorMessage(error)}`);
+      // PR-20: an unexpected non-abort error (typically Step 3 Agent
+      // control) must not silently drop an already-computed Strategy 2
+      // planning result. `applyPendingStrategy2Writeback` itself re-checks
+      // scope-active / not-stopped (an abort-trip makes the scope inactive),
+      // so aborted sends still never write the injected text back.
+      if (pendingStrategy2Writeback !== null && !preGenAbort.signal.aborted && isScopeActive()) {
+        try {
+          applyPendingStrategy2Writeback();
+          extraMeta['strategy2WritebackAfterError'] = true;
+        } catch (writebackError: unknown) {
+          this.logger.warn(
+            `[HostEventRouter] Strategy 2 writeback after error failed: ${errorMessage(writebackError)}`,
+          );
+        }
+      }
     } finally {
       this.planningInFlight = false;
       if (this.activePreGenAbort === preGenAbort) {
@@ -2673,6 +2867,11 @@ export class HostEventRouter implements IHostEventRouter {
       && (args.isRerun === true || this.foregroundGenerationSeq === args.generationSeq);
 
     this.completionCompat?.clearTurnInjections();
+    // PR-19: floor signature accepted by this run (set once the dedupe
+    // checks pass, cleared in the finally below) — master remembers the
+    // ended signature at gate-pass time, not only after fill/optimization
+    // completes, so a duplicate ENDED during processing is still caught.
+    let acceptedEndedSignature: string | null = null;
 
     try {
       if (args.cancelled === true) {
@@ -2784,6 +2983,15 @@ export class HostEventRouter implements IHostEventRouter {
       // matches the last processed floor is a zero-output duplicate - drop it.
       const floorKey = this.processedFloorKey(capturedChatId, capturedIsolation, floorIndex);
       const currentSignature = buildAiFloorSignature(floorIndex, message.mes);
+      // PR-19 in-flight guard: the exact same AI floor signature is already
+      // being processed by a concurrent ENDED — a duplicate (paired or
+      // unpaired) must not re-run fill/optimization on it.
+      if (args.isRerun !== true
+        && this.activeEndedSignature !== null
+        && currentSignature === this.activeEndedSignature) {
+        extraMeta['skipped'] = 'duplicate_ended_in_flight';
+        return;
+      }
       if (!paired && args.isRerun !== true && currentSignature === this.lastAiFloorSignature) {
         extraMeta['skipped'] = 'echo_duplicate_ended';
         return;
@@ -2795,6 +3003,15 @@ export class HostEventRouter implements IHostEventRouter {
         extraMeta['skipped'] = 'already_processed_floor';
         return;
       }
+      // Accepted: remember the signature NOW (synchronously, before any
+      // further await) so duplicates arriving while fill/optimization is
+      // still running — or after an early-return/error path that never
+      // reaches the end-of-run recording — are recognised as duplicates.
+      // The end-of-run recording below still upgrades it to the final
+      // (post-optimization) text signature.
+      acceptedEndedSignature = currentSignature;
+      this.lastAiFloorSignature = currentSignature;
+      this.activeEndedSignature = currentSignature;
 
       let optimizationDoneFlag = false;
       let gateQualitySkippedFlag = false;
@@ -2812,6 +3029,9 @@ export class HostEventRouter implements IHostEventRouter {
           ? Math.max(0, Math.floor(improvementCount))
           : (selectedContent !== originalContent ? 1 : 0);
         currentMsg.mes = selectedContent;
+        // PR-19: track the rewritten text immediately so a duplicate ENDED
+        // arriving during the save window compares against the new text.
+        this.lastAiFloorSignature = buildAiFloorSignature(floorIndex, selectedContent);
         // TB-08: persist the true original on the chat message itself so
         //「重新优化（从原文重算）」survives reload/chat-switch; never
         // overwrite an already-persisted original on re-optimization.
@@ -3188,6 +3408,22 @@ export class HostEventRouter implements IHostEventRouter {
           : message;
         const totalAiFloorCount = countAiFloors(chat);
         const recentEchoFingerprint = buildEchoFingerprint(floorIndex, effectiveMessage.mes);
+        // PR-17 rerun parity: an explicit rerun (MVU W5 / coalesced pending
+        // fill) means the processed-floor credential was already cleared by
+        // the caller — the planner's echo/watermark guards must not then
+        // silently swallow the rerun fill for the unchanged latest floor.
+        // Reset only the tracking that points at this latest floor.
+        if (args.isRerun === true) {
+          this.lastAutoFillEchoFingerprint = null;
+          if (this.lastFilledFloorIndex === floorIndex) {
+            this.lastFilledFloorIndex = -1;
+          }
+          for (const [sheetKey, tracked] of [...this.sheetLastTrackedAiFloor.entries()]) {
+            if (tracked >= totalAiFloorCount) {
+              this.sheetLastTrackedAiFloor.delete(sheetKey);
+            }
+          }
+        }
         const sheetMap: Record<string, number> = {};
         for (const [k, v] of this.sheetLastTrackedAiFloor.entries()) {
           sheetMap[k] = v;
@@ -3454,6 +3690,9 @@ export class HostEventRouter implements IHostEventRouter {
       extraMeta['error'] = errorMessage(error);
       this.logger.error(`[HostEventRouter] handleGenerationEnded failed: ${errorMessage(error)}`);
     } finally {
+      if (acceptedEndedSignature !== null && this.activeEndedSignature === acceptedEndedSignature) {
+        this.activeEndedSignature = null;
+      }
       span.end(extraMeta);
     }
   }

@@ -58,7 +58,13 @@ export interface MvuAnalysisGateOptions {
   readonly getLatestFloorKey?: () => string | null;
   readonly hasProcessedFloor?: (floorKey: string, includeOptimization: boolean) => boolean;
   readonly clearProcessedFloor?: (floorKey: string, includeOptimization: boolean) => void;
-  readonly onRerun?: () => void | Promise<void>;
+  /**
+   * Rerun hook. `fillOnly: true` (set when "ignore MVU update" is on) means
+   * the rerun must only re-run auto-fill — never content optimization
+   * (master W5 parity: with ignore-MVU on, replacement already ran before
+   * MVU parsing and is structurally excluded from the rerun).
+   */
+  readonly onRerun?: (options?: { readonly fillOnly?: boolean }) => void | Promise<void>;
   readonly observeWindowMs?: number;
   readonly pollIntervalMs?: number;
   readonly maxWaitMs?: number;
@@ -102,7 +108,7 @@ export class MvuAnalysisGate implements Disposable {
   private readonly getLatestFloorKey: (() => string | null) | undefined;
   private readonly hasProcessedFloor: ((floorKey: string, includeOptimization: boolean) => boolean) | undefined;
   private readonly clearProcessedFloor: ((floorKey: string, includeOptimization: boolean) => void) | undefined;
-  private readonly onRerun: (() => void | Promise<void>) | undefined;
+  private readonly onRerun: ((options?: { readonly fillOnly?: boolean }) => void | Promise<void>) | undefined;
   private readonly observeWindowMs: number;
   private readonly pollIntervalMs: number;
   private readonly maxWaitMs: number;
@@ -467,13 +473,17 @@ export class MvuAnalysisGate implements Disposable {
       this.rerunTimer = this.setTimeoutFn(() => {
         this.rerunTimer = null;
         this.rerunFloorKey = null;
-        const rerunIncludeOpt = !(this.getIgnoreMvuUpdate?.() === true);
+        // PR-17: with "ignore MVU update" on, only the fill record is
+        // cleared and the rerun is fill-only — the optimization record is
+        // preserved and `runOptimization` must not fire again.
+        const rerunFillOnly = this.getIgnoreMvuUpdate?.() === true;
+        const rerunIncludeOpt = !rerunFillOnly;
         try {
           this.clearProcessedFloor?.(floorKey, rerunIncludeOpt);
         } catch (error: unknown) {
           this.logger.warn('[MvuAnalysisGate] Failed to clear processed floor state:', error);
         }
-        void Promise.resolve(this.onRerun?.()).catch((error: unknown) => {
+        void Promise.resolve(this.onRerun?.({ fillOnly: rerunFillOnly })).catch((error: unknown) => {
           this.logger.warn('[MvuAnalysisGate] MVU rerun failed:', error);
         });
       }, this.rerunDebounceMs);

@@ -8,7 +8,7 @@
  * Zero global mutable singletons, zero side-effect imports, zero legacy imports.
  */
 
-import { EpochGuard, type TimerAdapter } from '../../core/concurrency';
+import { EpochGuard, StaleEpochError, type TimerAdapter } from '../../core/concurrency';
 import { AppContainer } from '../../core/container';
 import {
   NOOP_LOGGER,
@@ -120,6 +120,11 @@ export interface CreateUdbAppOptions {
   /** External vector file store override (defaults to the IndexedDB-backed store). */
   readonly vectorExternalStore?: IExternalVectorFileStore;
   readonly endedDebounceMs?: number;
+  /** PR-04: bounded poll for a late-arriving host chatId during startup. */
+  readonly startupChatIdPollAttempts?: number;
+  readonly startupChatIdPollDelayMs?: number;
+  /** PR-04: extra `loadChatSession` attempts when a startup-window CHAT_CHANGED supersedes the load. */
+  readonly startupLoadRetries?: number;
 }
 
 interface MountedGlobalApiRecord {
@@ -1087,8 +1092,16 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
           clearProcessedFloor: (floorKey, includeOptimization) => {
             eventRouterRef.current?.clearProcessedFloor(floorKey, includeOptimization);
           },
-          onRerun: async () => {
-            await eventRouterRef.current?.rerunProcessedFloor();
+          onRerun: async (rerunOptions?: { readonly fillOnly?: boolean }) => {
+            // PR-17: forward the gate's fillOnly decision (ignore-MVU on →
+            // fill-only rerun, never re-run content optimization). The
+            // router interface types `rerunProcessedFloor` as zero-arg, so
+            // widen structurally like the other late-bound router hooks.
+            interface RerunCapableRouter {
+              rerunProcessedFloor?(options?: { readonly fillOnly?: boolean }): Promise<void> | void;
+            }
+            const capable = eventRouterRef.current as unknown as RerunCapableRouter | null;
+            await capable?.rerunProcessedFloor?.(rerunOptions);
           },
         });
         const router = new HostEventRouter({
@@ -1232,9 +1245,85 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
     return cachedPublicApi;
   };
 
+  // PR-01/PR-02 (master `api-registry` parity): mount
+  // `window.AutoCardUpdaterAPI` synchronously at `start()` entry — before
+  // any awaited settings/SQLite/session work — so early third-party
+  // scripts see it immediately and it stays available (for the Debug
+  // panel / log export) even when startup later fails. Best-effort here:
+  // a factory failure is logged and retried at the late-mount point.
+  // `dispose()` remains the single place that restores the prior global.
+  const mountGlobalApiEarly = (): void => {
+    if (!shouldMountGlobal || !options.publicApiFactory || mountedGlobal) return;
+    try {
+      const win = getWindow();
+      if (!win) return;
+      mountedGlobal = mountGlobalProperty(win, globalApiName, ensurePublicApi());
+    } catch (error: unknown) {
+      logger.warn(
+        `[UdbApp] Early global API mount failed (will retry after startup): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  };
+
+  const startupSleep: (ms: number) => Promise<void> = options.sleep
+    ?? ((ms: number): Promise<void> => new Promise<void>(resolve => {
+      setTimeout(resolve, ms);
+    }));
+
+  const isStartupStaleLoadError = (error: unknown): boolean => {
+    if (error instanceof StaleEpochError) return true;
+    if (error instanceof Error) {
+      if (error.name === 'StaleEpochError') return true;
+      if (/superseded/i.test(error.message)) return true;
+    }
+    return false;
+  };
+
+  // PR-04: the host may not have published a chatId yet when it reports
+  // ready — poll briefly (bounded) so the initial session load targets
+  // the real chat instead of an empty one. Returns as soon as a non-empty
+  // id appears; exhausting the budget proceeds with whatever is current.
+  const resolveStartupChatId = async (): Promise<string | null> => {
+    const maxAttempts = Math.max(0, Math.floor(options.startupChatIdPollAttempts ?? 10));
+    const delayMs = Math.max(0, Math.floor(options.startupChatIdPollDelayMs ?? 100));
+    for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
+      const current = services.host.getChatId();
+      if (typeof current === 'string' && current.trim().length > 0) return current;
+      if (attempt >= maxAttempts) return current ?? null;
+      await startupSleep(delayMs);
+    }
+    return services.host.getChatId() ?? null;
+  };
+
+  // PR-04: a CHAT_CHANGED during the startup window advances the shared
+  // epoch and supersedes this load (`StaleEpochError`) — absorb and retry
+  // against the newest chat instead of aborting the whole startup.
+  const loadInitialChatSession = async () => {
+    const maxRetries = Math.max(0, Math.floor(options.startupLoadRetries ?? 2));
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      await resolveStartupChatId();
+      try {
+        return await services.table.loadChatSession();
+      } catch (error: unknown) {
+        if (!isStartupStaleLoadError(error) || attempt >= maxRetries) throw error;
+        logger.warn(
+          `[UdbApp] Initial chat load superseded by a startup-window chat switch; retrying (${attempt + 1}/${maxRetries})...`,
+        );
+      }
+    }
+    // Unreachable (the loop throws on its last attempt), kept for the
+    // type checker: surface the id-less state instead of fabricating one.
+    return services.table.loadChatSession();
+  };
+
   const runStart = async (): Promise<void> => {
     const bootSpan = services.tracer.startSpan('app.bootstrap');
     try {
+      // -1. Mount `window.AutoCardUpdaterAPI` FIRST (synchronously, before
+      // any await) — PR-01/PR-02: visible to early scripts immediately and
+      // retained after a failed startup so Debug/log export stays reachable.
+      mountGlobalApiEarly();
+
       // 0. Subscribe to host events FIRST so a chat switch during the slow
       // settings/SQLite hydration below is never missed. Start
       // `completionCompat` BEFORE `eventRouter` so `completionCompat`'s
@@ -1256,13 +1345,15 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       sqliteSpan.end({ isOpen: services.sqliteEngine.isOpen });
 
       // 3. Hydrate active chat session (`udb_v3` or read-only legacy Era 1/2/3 chat).
+      // PR-04: bounded chatId poll + stale-supersede retry absorbs a
+      // startup-window chat switch instead of aborting startup.
       const chatLength = services.host.getChatLength();
       const chatSpan = services.tracer.startSpan(
         'bootstrap.load_chat_session',
         { chatLength },
         bootSpan.runId,
       );
-      const sessionState = await services.table.loadChatSession();
+      const sessionState = await loadInitialChatSession();
       chatSpan.end({ ready: sessionState.ready, origin: sessionState.origin });
 
       // PW-35/PW-36 startup recovery (best-effort, never breaks startup):
@@ -1305,7 +1396,31 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
         });
       }
       try {
-        await services.eventRouter.handleChatChanged(services.host.getChatId() ?? undefined);
+        // PR-04: the initial load above already hydrated this chat — sync
+        // without reloading it again (the router skips `loadChatSession`
+        // when its session is already ready for this chat). Lightweight
+        // custom routers without `syncInitialChatSession` keep the legacy
+        // forwarding, gated on the same already-loaded check.
+        const initialChatId = services.host.getChatId() ?? undefined;
+        interface InitialSyncRouter {
+          syncInitialChatSession?(chatId?: string): Promise<void> | void;
+        }
+        const routerForInit = services.eventRouter as unknown as InitialSyncRouter;
+        if (typeof routerForInit.syncInitialChatSession === 'function') {
+          await routerForInit.syncInitialChatSession(initialChatId);
+        } else {
+          let alreadyLoaded = false;
+          try {
+            const existing = services.table.getSessionState();
+            alreadyLoaded = existing.ready
+              && (initialChatId === undefined || existing.chatId === initialChatId);
+          } catch {
+            alreadyLoaded = false;
+          }
+          if (!alreadyLoaded) {
+            await services.eventRouter.handleChatChanged(initialChatId);
+          }
+        }
       } catch (error: unknown) {
         logger.warn(`[UdbApp] Initial chat sync failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -1314,24 +1429,20 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       // the first optimization prompt is fully populated (best-effort).
       await refreshPlaceholderWorldbookText();
 
-      // 5. Optionally mount public API onto host window.
-      if (shouldMountGlobal && options.publicApiFactory) {
-        const win = getWindow();
-        if (win) {
-          const api = ensurePublicApi();
-          mountedGlobal = mountGlobalProperty(win, globalApiName, api);
-        }
-      }
+      // 5. Public API was already mounted early (step -1); this idempotent
+      // call covers the case where the early factory attempt failed.
+      mountGlobalApiEarly();
 
       status = 'running';
       bootSpan.end({ ok: true, origin: sessionState.origin, mountedGlobal: mountedGlobal !== null });
     } catch (error: unknown) {
       completionCompat.stop();
       services.eventRouter.stop();
-      if (mountedGlobal) {
-        restoreGlobalProperty(mountedGlobal);
-        mountedGlobal = null;
-      }
+      // PR-01/PR-02: deliberately KEEP the early-mounted global API after
+      // a failed startup (master parity) — the error toast tells the user
+      // to open the Debug panel and export logs, which requires the API/UI
+      // to remain reachable. `dispose()` is where the prior global value
+      // is restored.
       status = 'created';
       startPromise = null;
       bootSpan.end({ ok: false, error: error instanceof Error ? error.message : String(error) });

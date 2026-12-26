@@ -11,14 +11,14 @@ export interface TemplateRecoveryGuardResult_ACU {
 /**
  * Warnings that genuinely block template writes in the v3 runtime: replay
  * cannot determine the catalog, so committing a template snapshot on top of
- * an indeterminate history could silently discard data. The generic
- * "Ignored corrupt udb_v3 frame" warnings are NOT blocking: the journal
- * replay ignores those frames deterministically and the next template
- * commit writes a fresh full snapshot, which converges the slot. Blocking
- * on them (the previous behaviour) dead-ended users in Data Management,
- * whose diagnostics could never clear a warning they could not patch.
+ * an indeterminate history could silently discard data (UI-10, restoring
+ * the `d681465c` fail-closed guard). Every corrupt-frame / replay-failure /
+ * history-indeterminate / convergence warning blocks — not only the two
+ * historical codes. Successful-recovery notes ("Recovered udb_v3 replay …
+ * from checkpoint backup", "Promoted recovered … checkpoint") carry no
+ * failure markers and stay non-blocking.
  */
-const BLOCKING_WARNING_PATTERN = /replay_requires_checkpoint_convergence|history_indeterminate/i;
+const BLOCKING_WARNING_PATTERN = /corrupt|failed to (?:decode|apply|promote)|replay_requires_checkpoint_convergence|history_indeterminate|indeterminate|convergence|replay[^\n]{0,40}(?:failed|failure|error)|orphan[^\n]{0,80}without|no surviving/i;
 
 export function findBlockingTemplateRecoveryWarning_ACU(warnings: readonly string[]): string | undefined {
   return warnings.find(warning => BLOCKING_WARNING_PATTERN.test(warning));

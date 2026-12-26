@@ -67,12 +67,25 @@ export interface TablePublicApiBundle {
   readonly notifyTableUpdate: (persisted?: boolean) => void;
   readonly notifyTableFillStart: () => void;
   readonly subscribeToTableEvents: () => () => void;
+  /**
+   * Runs `fn` with domain `onTableUpdated` forwarding suppressed (PR-38):
+   * used by the SQL facade so `skipNotify: true` yields zero callbacks and
+   * a normal mutation yields exactly one (the domain event itself).
+   */
+  readonly runWithSuppressedTableUpdateNotify: <T>(fn: () => Promise<T>) => Promise<T>;
 }
 
+// PR-34: legacy callers place write options inside the row-data object;
+// every one of these keys must be stripped before column resolution.
 const ROW_DATA_OPTION_KEYS: ReadonlySet<string> = new Set([
   'isImportMode',
+  'skipChatSave',
+  'skipSave',
   'skipNotify',
   'silent',
+  'isSilent',
+  'suppressNotify',
+  'suppressNotification',
 ]);
 
 function stripRowOptionKeys(rowData: Record<string, unknown>): Record<string, unknown> {
@@ -196,8 +209,63 @@ export function createTablePublicApi(
   const isSkipNotifyOption = (source: unknown): boolean => {
     if (!isPlainRecord(source)) return false;
     return toBooleanOption(
-      source['skipNotify'] ?? source['silent'] ?? source['isSilent'] ?? source['suppressNotify'],
+      source['skipNotify'] ?? source['silent'] ?? source['isSilent']
+      ?? source['suppressNotify'] ?? source['suppressNotification'],
     );
+  };
+
+  // PR-34 (master `parseMutationOptions_ACU`): first-defined wins across
+  // the options object first, then the row-data object.
+  const isSkipChatSaveOption = (options: unknown, rowData?: unknown): boolean => {
+    const optRecord = isPlainRecord(options) ? options : null;
+    const rowRecord = isPlainRecord(rowData) ? rowData : null;
+    const candidate = optRecord?.['skipChatSave'] ?? optRecord?.['skipSave'] ?? optRecord?.['isImportMode']
+      ?? rowRecord?.['skipChatSave'] ?? rowRecord?.['skipSave'] ?? rowRecord?.['isImportMode'];
+    return toBooleanOption(candidate);
+  };
+
+  const allocateNextRowIdForSheet = (sheet: TableSheet): number => {
+    let maxId = 0;
+    for (let r = 1; r < sheet.content.length; r += 1) {
+      const raw = sheet.content[r]?.[0];
+      if (typeof raw === 'number' && Number.isInteger(raw) && raw > maxId) {
+        maxId = raw;
+      } else if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+        const parsed = Number.parseInt(raw.trim(), 10);
+        if (parsed > maxId) maxId = parsed;
+      }
+    }
+    return maxId + 1;
+  };
+
+  /**
+   * Runtime-only catalog apply for `skipChatSave` CRUD (PR-34): commits the
+   * slot into the in-memory chat and reloads the domain session WITHOUT
+   * calling `host.saveChat()`, mirroring the SQL facade's runtime-only path.
+   * `loadChatSession` emits no table-updated event, so callers notify once
+   * manually with `persisted: false`.
+   */
+  const applyRuntimeOnlyCatalog = async (
+    nextCatalog: TableCatalog,
+    previousCatalog: TableCatalog | null,
+  ): Promise<boolean> => {
+    const chat = services.host.getChat();
+    const targetIndex = chat.length > 0 ? chat.length - 1 : 0;
+    const isolationKey = getActiveIsolationCode(services);
+    services.persistence.commitSlot(chat, targetIndex, isolationKey, nextCatalog, {
+      source: 'import',
+      previousCatalog: previousCatalog ?? undefined,
+      forceSnapshot: true,
+      skipIfUnchanged: false,
+    });
+    try {
+      await services.table.loadChatSession(isolationKey);
+    } catch (error) {
+      logPublicApiError('applyRuntimeOnlyCatalog', error);
+      hydrateCatalogToSqlite(services.sqliteEngine, nextCatalog);
+      return false;
+    }
+    return true;
   };
 
   const withOptionalSuppressNotify = async <T>(suppress: boolean, fn: () => Promise<T>): Promise<T> => {
@@ -437,6 +505,11 @@ export function createTablePublicApi(
     try {
       const parsed: unknown = JSON.parse(jsonString);
       if (!isPlainCatalogObject(parsed)) {
+        // PR-33: never wipe live tables with an empty/malformed catalog.
+        logPublicApiError(
+          'importTableAsJson',
+          '导入数据缺少关键结构：必须包含至少一个有效的 "sheet_..." 表格条目（已拒绝空目录覆盖）。',
+        );
         return false;
       }
       const catalog = createMinimalCatalogFromRaw(parsed as Record<string, unknown>);
@@ -841,6 +914,19 @@ export function createTablePublicApi(
         updatedRow[colEntry.headerIndex] = toTableCellValue(nextVal);
 
         const skipNotify = isSkipNotifyOption(opts);
+        const skipChatSave = isSkipChatSaveOption(opts);
+        if (skipChatSave) {
+          if (!catalog) return false;
+          const previousCatalog = deepCloneTableCatalog(catalog);
+          const nextCatalog = catalog;
+          const nextSheet = nextCatalog[sheetKey] as TableSheet | undefined;
+          if (!nextSheet) return false;
+          nextSheet.content[normRowIndex] = updatedRow;
+          const applied = await applyRuntimeOnlyCatalog(nextCatalog, previousCatalog);
+          if (!applied) return false;
+          if (!skipNotify) notifyTableUpdate(false);
+          return true;
+        }
         await withOptionalSuppressNotify(skipNotify, () => services.table.updateRow(sheetKey, rowId, updatedRow));
         return true;
       } catch (error) {
@@ -919,6 +1005,18 @@ export function createTablePublicApi(
         if (lockViolation) return false;
 
         const skipNotify = isSkipNotifyOption(opts) || isSkipNotifyOption(rawData);
+        const skipChatSave = isSkipChatSaveOption(opts, rawData);
+        if (skipChatSave) {
+          if (!catalog) return false;
+          const previousCatalog = deepCloneTableCatalog(catalog);
+          const nextSheet = catalog[sheetKey] as TableSheet | undefined;
+          if (!nextSheet) return false;
+          nextSheet.content[normRowIndex] = updatedRow;
+          const applied = await applyRuntimeOnlyCatalog(catalog, previousCatalog);
+          if (!applied) return false;
+          if (!skipNotify) notifyTableUpdate(false);
+          return true;
+        }
         await withOptionalSuppressNotify(skipNotify, () => services.table.updateRow(sheetKey, rowId, updatedRow));
         return true;
       } catch (error) {
@@ -927,7 +1025,7 @@ export function createTablePublicApi(
       }
     },
 
-    async insertRow(tableNameOrOptions: unknown, data?: unknown): Promise<boolean> {
+    async insertRow(tableNameOrOptions: unknown, data?: unknown): Promise<number | false> {
       try {
         const opts = isPlainRecord(tableNameOrOptions) ? tableNameOrOptions : null;
         const tableName = String(
@@ -969,8 +1067,29 @@ export function createTablePublicApi(
         }
 
         const skipNotify = isSkipNotifyOption(opts) || isSkipNotifyOption(rawData);
+        const skipChatSave = isSkipChatSaveOption(opts, rawData);
+        // PR-34 (master): success returns the new 1-based data row index
+        // (`content.length - 1` after append; old length before append).
+        const newDataRowIndex = sheet.content.length;
+        if (skipChatSave) {
+          if (!catalog) return false;
+          const previousCatalog = deepCloneTableCatalog(catalog);
+          const nextSheet = catalog[sheetKey] as TableSheet | undefined;
+          if (!nextSheet) return false;
+          if (normalizeRowIdText(newRow[0]) === null) {
+            newRow[0] = allocateNextRowIdForSheet(nextSheet);
+          }
+          while (newRow.length < headers.length) {
+            newRow.push(null);
+          }
+          nextSheet.content.push(newRow.slice());
+          const applied = await applyRuntimeOnlyCatalog(catalog, previousCatalog);
+          if (!applied) return false;
+          if (!skipNotify) notifyTableUpdate(false);
+          return newDataRowIndex;
+        }
         await withOptionalSuppressNotify(skipNotify, () => services.table.insertRow(sheetKey, newRow));
-        return true;
+        return newDataRowIndex;
       } catch (error) {
         logPublicApiError('insertRow', error);
         return false;
@@ -1006,6 +1125,18 @@ export function createTablePublicApi(
         if (!rowId) return false;
 
         const skipNotify = isSkipNotifyOption(opts);
+        const skipChatSave = isSkipChatSaveOption(opts);
+        if (skipChatSave) {
+          if (!catalog) return false;
+          const previousCatalog = deepCloneTableCatalog(catalog);
+          const nextSheet = catalog[sheetKey] as TableSheet | undefined;
+          if (!nextSheet) return false;
+          nextSheet.content.splice(normRowIndex, 1);
+          const applied = await applyRuntimeOnlyCatalog(catalog, previousCatalog);
+          if (!applied) return false;
+          if (!skipNotify) notifyTableUpdate(false);
+          return true;
+        }
         await withOptionalSuppressNotify(skipNotify, () => services.table.deleteRow(sheetKey, rowId));
         return true;
       } catch (error) {
@@ -1237,5 +1368,7 @@ export function createTablePublicApi(
     notifyTableUpdate,
     notifyTableFillStart,
     subscribeToTableEvents,
+    runWithSuppressedTableUpdateNotify: <T>(fn: () => Promise<T>): Promise<T> =>
+      withOptionalSuppressNotify(true, fn),
   };
 }

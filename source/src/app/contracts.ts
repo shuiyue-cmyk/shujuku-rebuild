@@ -303,6 +303,12 @@ export interface AutoCardUpdaterPublicApi {
   runAgentWorldbookSkillify: PublicApiMethod;
   saveAgentWorldbookSkillMeta: PublicApiMethod;
   deleteAgentWorldbookSkillMeta: PublicApiMethod;
+  // Legacy aliases (master `agent-worldbook-api.ts`, PR-35). Optional in
+  // the type so lightweight test doubles typed as this interface remain
+  // valid; the real facade always installs them.
+  skillifyWorldbookEntries?: PublicApiMethod;
+  saveWorldbookEntrySkillMeta?: PublicApiMethod;
+  deleteWorldbookEntrySkillMeta?: PublicApiMethod;
   syncWorldbookEntries: PublicApiMethod;
   refreshDataAndWorldbook: PublicApiMethod;
   reoptimizeMessage: PublicApiMethod;

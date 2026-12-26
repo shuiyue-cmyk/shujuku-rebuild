@@ -22,6 +22,7 @@ import {
   type UdbV3SlotFrame,
 } from '../../infra/persistence';
 import { getUiBridge, getUiLogger, notifyTableFillRunEnded } from '../../ui-bridge/runtime-context';
+import { formFillCopy } from '../copy/form-fill-copy';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 import {
@@ -163,7 +164,7 @@ function readV3SlotFrameForKey(message: unknown, isolationKey: string): UdbV3Slo
  * catch-up watermark must consult history or it re-fills already-filled
  * floors from floor 0 (TB-10).
  */
-function deriveTrackedAiFloorBySheet(
+export function deriveTrackedAiFloorBySheet(
   chat: readonly unknown[],
   isolationKey: string,
   targetSheetKeys: readonly string[],
@@ -238,9 +239,39 @@ function readInjectionTargetSetting(sections: Readonly<Record<string, unknown>>)
   return target || 'character';
 }
 
-function injectionTargetLabel(sections: Readonly<Record<string, unknown>>): string {
+/** Upper bound for resolving the character-bound primary book before a destructive confirm (UI-09). */
+const INJECTION_TARGET_RESOLVE_TIMEOUT_MS = 1500;
+const INJECTION_TARGET_RESOLVE_TIMEOUT: unique symbol = Symbol('injection-target-resolve-timeout');
+
+/**
+ * Confirmation-facing injection target description (master
+ * `describeInjectionTargetForConfirm`): a manual refill can generate
+ * hundreds of TavernDB entries at once, so the user must see the actual
+ * target book before confirming. Resolution failure/timeout degrades to
+ * a short hint instead of blocking the confirm.
+ */
+async function describeInjectionTargetForConfirm(
+  sections: Readonly<Record<string, unknown>>,
+): Promise<string> {
   const target = readInjectionTargetSetting(sections);
-  return target === 'character' ? '角色卡绑定世界书' : target;
+  if (target !== 'character') return target;
+  const bridge = getUiBridge();
+  if (!bridge) return '角色卡绑定世界书（未解析到主世界书）';
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const primary = await Promise.race<string | null | typeof INJECTION_TARGET_RESOLVE_TIMEOUT>([
+      bridge.runtime.services.host.getCharacterWorldbookBinding().then(binding => binding.primary || null),
+      new Promise<typeof INJECTION_TARGET_RESOLVE_TIMEOUT>(resolve => {
+        timeoutHandle = setTimeout(() => resolve(INJECTION_TARGET_RESOLVE_TIMEOUT), INJECTION_TARGET_RESOLVE_TIMEOUT_MS);
+      }),
+    ]);
+    if (primary === INJECTION_TARGET_RESOLVE_TIMEOUT) return '角色卡绑定世界书（主世界书解析超时）';
+    return primary ? `角色卡绑定世界书 · ${primary}` : '角色卡绑定世界书（未解析到主世界书）';
+  } catch {
+    return '角色卡绑定世界书（未解析到主世界书）';
+  } finally {
+    if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+  }
 }
 
 type MessageKind = 'info' | 'success' | 'warning' | 'error';
@@ -545,6 +576,10 @@ export function useManualUpdate(): ManualUpdateState {
   const refillSession = ref<ManualRefillSessionRecord | null>(null);
   let abortController: AbortController | null = null;
   let progressToastId: string | null = null;
+  // UI-09: worldbook sync left pending by a finished fill/catch-up. The
+  // retry re-runs only the worldbook sync (no AI fill) via this closure.
+  let syncRetryAction: (() => Promise<{ ok: boolean; warning: string }>) | null = null;
+  let syncRetryInFlight = false;
 
   function finishToast(kind: MessageKind, text: string): void {
     if (progressToastId) {
@@ -555,6 +590,75 @@ export function useManualUpdate(): ManualUpdateState {
       progressToastId = null;
     }
     toast[kind](text, { muteable: false });
+  }
+
+  function progressToastOptions(): {
+    durationMs: number;
+    muteable: boolean;
+    dismissible: boolean;
+    action: { label: string; variant: 'danger'; dismissOnClick: boolean; onClick: () => void };
+  } {
+    return {
+      durationMs: 0,
+      muteable: false,
+      dismissible: false,
+      action: {
+        label: '终止',
+        variant: 'danger',
+        dismissOnClick: false,
+        onClick: () => abortController?.abort(),
+      },
+    };
+  }
+
+  /** UI-08: live-update the persistent progress toast across batch/wave steps. */
+  function notifyProgress(text: string): void {
+    if (abortController?.signal.aborted) return;
+    if (progressToastId && toast.update(progressToastId, 'info', text, progressToastOptions())) return;
+    progressToastId = toast.info(text, progressToastOptions());
+  }
+
+  function showSyncPendingWarning(text: string): void {
+    const options = {
+      durationMs: 0,
+      muteable: false,
+      dismissible: true,
+      action: {
+        label: formFillCopy.panels.manual.syncRetryLabel,
+        dismissOnClick: false,
+        onClick: retrySyncOnly,
+      },
+    };
+    if (progressToastId && toast.update(progressToastId, 'warning', text, options)) return;
+    progressToastId = toast.warning(text, options);
+  }
+
+  /** UI-09: retry only the pending worldbook sync; never re-runs AI fill. */
+  async function retrySyncOnly(): Promise<void> {
+    if (syncRetryInFlight) return;
+    const retry = syncRetryAction;
+    if (!retry) return;
+    syncRetryInFlight = true;
+    try {
+      if (progressToastId) {
+        toast.update(progressToastId, 'info', '正在仅重试世界书同步，不会再次调用 AI...', {
+          durationMs: 0,
+          muteable: false,
+          dismissible: false,
+        });
+      }
+      const result = await retry();
+      if (result.ok) {
+        syncRetryAction = null;
+        finishToast('success', '世界书同步已完成；没有再次调用 AI。');
+      } else {
+        showSyncPendingWarning(result.warning);
+      }
+    } catch (error) {
+      showSyncPendingWarning(`世界书同步失败：${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      syncRetryInFlight = false;
+    }
   }
 
   const sheetKeys = computed(() => {
@@ -954,21 +1058,10 @@ export function useManualUpdate(): ManualUpdateState {
 
     abortController = new AbortController();
     const signal = abortController.signal;
-    progressToastId = toast.info(
+    notifyProgress(
       mode === 'catch_up'
         ? `开始追平（共 ${chunks.length} 波）…`
-        : '手动填表开始。',
-      {
-        durationMs: 0,
-        muteable: false,
-        dismissible: false,
-        action: {
-          label: '终止',
-          variant: 'danger',
-          dismissOnClick: false,
-          onClick: () => abortController?.abort(),
-        },
-      },
+        : `手动填表开始（共 ${chunks.length} 批）…`,
     );
 
     let totalStatements = 0;
@@ -1088,6 +1181,7 @@ export function useManualUpdate(): ManualUpdateState {
         }
         const rangeDeletable = asRangeDeletableTableDomain(tableDomain);
         if (rangeDeletable) {
+          notifyProgress('准备上下文：清理本次重填范围内选中表的旧数据…');
           let clearError = '';
           try {
             const clearResult = await rangeDeletable.deleteDataInFloorRange(
@@ -1137,6 +1231,7 @@ export function useManualUpdate(): ManualUpdateState {
           batchSize: Math.max(1, Math.floor(manualBatchSize.value) || 1),
           contextDepth: Math.max(1, chunk.aiMessageIndices.length),
         };
+        const batchPrefix = `批次 ${chunkIdx + 1}/${chunks.length} · `;
 
         let chunkOk = false;
         let chunkError: string | undefined;
@@ -1146,6 +1241,7 @@ export function useManualUpdate(): ManualUpdateState {
           // buildMessages): persona, $6 plot history, $9 non-DB worldbook,
           // physical table names, legacy extract/exclude tags, flight-mode
           // hidden rows and native tools all behave exactly like auto-fill.
+          notifyProgress(`${batchPrefix}准备上下文并调用 AI…`);
           const fillResult = await tableDomain.runFillBatch({
             mode: mode === 'catch_up' ? 'catch_up' : 'manual',
             groups: [group],
@@ -1165,18 +1261,21 @@ export function useManualUpdate(): ManualUpdateState {
           chunkError = fillResult.results.find(r => !r.ok)?.error
             ?? (chunkOk ? undefined : `手动填表第 ${chunkIdx + 1} 批失败。`);
         } else if (fillMessagesCapable) {
+          notifyProgress(`${batchPrefix}准备上下文…`);
           const messages = await fillMessagesCapable.buildFillMessages(group, catalog, {
             extraHint: extra || undefined,
             contextDepth: Math.max(1, chunk.aiMessageIndices.length),
             maxContextMessageIndex: chunkEndMessageIndex,
             minContextMessageIndex: chunk.aiMessageIndices[0],
           });
+          notifyProgress(`${batchPrefix}调用 AI…`);
           const completion = await bridge.runtime.services.ai.complete({
             namespace: 'table-fill',
             role: 'table',
             signal,
             messages: messages.slice(),
           });
+          notifyProgress(`${batchPrefix}解析填表结果…`);
           const applyResult = await tableDomain.applyAiFillResponse(completion.content, {
             targetSheetKeys: chunk.sheetKeys,
             messageIndex: chunkEndMessageIndex,
@@ -1188,12 +1287,16 @@ export function useManualUpdate(): ManualUpdateState {
           aborted = signal.aborted;
           chunkError = applyResult.error;
         } else {
+          notifyProgress(`${batchPrefix}准备上下文…`);
+          const legacyMessages = buildLegacyMessages(group, catalog, chunkEndMessageIndex);
+          notifyProgress(`${batchPrefix}调用 AI…`);
           const completion = await bridge.runtime.services.ai.complete({
             namespace: 'table-fill',
             role: 'table',
             signal,
-            messages: buildLegacyMessages(group, catalog, chunkEndMessageIndex),
+            messages: legacyMessages,
           });
+          notifyProgress(`${batchPrefix}解析填表结果…`);
           const applyResult = await tableDomain.applyAiFillResponse(completion.content, {
             targetSheetKeys: chunk.sheetKeys,
             messageIndex: chunkEndMessageIndex,
@@ -1229,6 +1332,7 @@ export function useManualUpdate(): ManualUpdateState {
           return;
         }
 
+        notifyProgress(`${batchPrefix}解析完成，表格数据已保存（累计执行 ${totalStatements} 条 SQL）…`);
         const progressUpdates: Record<string, number> = {};
         for (const sheetKey of chunk.sheetKeys) {
           progressUpdates[sheetKey] = chunk.filledThroughAiFloorCount;
@@ -1250,42 +1354,70 @@ export function useManualUpdate(): ManualUpdateState {
       // Sync updated catalog to the target worldbook and the vector index,
       // reporting sync failures separately instead of claiming full success.
       const syncWarnings: string[] = [];
+      let worldbookSyncFailed = false;
       const updatedCatalog = tableDomain.getCatalog();
+      // UI-09: the worldbook sync is factored into a retryable action so a
+      // post-fill sync failure can be retried from the warning toast's
+      // 「仅同步重试」 button without re-running AI fill. It re-reads the
+      // latest catalog/book binding at click time and stays scoped to the
+      // chat the fill ran in.
+      const syncWorldbookOnly = async (): Promise<{ ok: boolean; warning: string }> => {
+        if (!isChatActionScopeCurrent_ACU(scope)) {
+          return { ok: false, warning: CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU };
+        }
+        const latestCatalog = tableDomain.getCatalog() ?? updatedCatalog;
+        if (!latestCatalog) {
+          return { ok: false, warning: '世界书同步未执行：当前表格目录不可用' };
+        }
+        if (!host.isWorldbookAvailable()) {
+          return { ok: false, warning: '世界书同步跳过：宿主世界书当前不可用' };
+        }
+        try {
+          const freshSections = bridge.runtime.services.settings.getActiveProfile().sections;
+          const rawTarget = readInjectionTargetSetting(freshSections);
+          const resolvedBook = rawTarget === 'character'
+            ? (await host.getCharacterWorldbookBinding()).primary
+            : rawTarget;
+          if (!resolvedBook) {
+            return { ok: false, warning: '世界书同步未执行：未解析到目标世界书（角色卡可能未绑定世界书）' };
+          }
+          const syncOptions: { isolationKey: string } & { hiddenChronicleRowIds: readonly string[] } = {
+            isolationKey: scope.isolationKey,
+            hiddenChronicleRowIds: readHiddenChronicleRowIds(tableDomain),
+          };
+          const syncResult = await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
+            latestCatalog,
+            resolvedBook,
+            syncOptions,
+          );
+          if (!syncResult.ok) {
+            return {
+              ok: false,
+              warning: `世界书同步失败${syncResult.skippedReason ? `（${syncResult.skippedReason}）` : ''}，表格条目可能仍是旧版本`,
+            };
+          }
+          return { ok: true, warning: '' };
+        } catch (syncErr) {
+          logger.warn('[UDB-V3] worldbook sync after manual fill failed', syncErr);
+          return {
+            ok: false,
+            warning: `世界书同步失败：${syncErr instanceof Error ? syncErr.message : '未知错误'}`,
+          };
+        }
+      };
+      syncRetryAction = null;
       if (updatedCatalog && isChatActionScopeCurrent_ACU(scope)) {
         const isolationKey = scope.isolationKey;
-        if (host.isWorldbookAvailable()) {
-          try {
-            const rawTarget = readInjectionTargetSetting(sections);
-            const resolvedBook = rawTarget === 'character'
-              ? (await host.getCharacterWorldbookBinding()).primary
-              : rawTarget;
-            if (!resolvedBook) {
-              syncWarnings.push('世界书同步未执行：未解析到目标世界书（角色卡可能未绑定世界书）');
-            } else {
-              const syncOptions: { isolationKey: string } & { hiddenChronicleRowIds: readonly string[] } = {
-                isolationKey,
-                hiddenChronicleRowIds: readHiddenChronicleRowIds(tableDomain),
-              };
-              const syncResult = await bridge.runtime.services.worldbook.syncCatalogToWorldbook(
-                updatedCatalog,
-                resolvedBook,
-                syncOptions,
-              );
-              if (!syncResult.ok) {
-                syncWarnings.push(
-                  `世界书同步失败${syncResult.skippedReason ? `（${syncResult.skippedReason}）` : ''}，表格条目可能仍是旧版本`,
-                );
-              }
-            }
-          } catch (syncErr) {
-            logger.warn('[UDB-V3] worldbook sync after manual fill failed', syncErr);
-            syncWarnings.push(`世界书同步失败：${syncErr instanceof Error ? syncErr.message : '未知错误'}`);
-          }
-        } else {
-          syncWarnings.push('世界书同步跳过：宿主世界书当前不可用');
+        notifyProgress('正在同步世界书…');
+        const worldbookResult = await syncWorldbookOnly();
+        if (!worldbookResult.ok) {
+          worldbookSyncFailed = true;
+          syncWarnings.push(worldbookResult.warning);
+          syncRetryAction = syncWorldbookOnly;
         }
         const chatId = host.getChatId() ?? '';
         if (chatId) {
+          notifyProgress('正在同步向量索引…');
           try {
             const vecResult = await bridge.runtime.services.vector.syncChronicleIndex({
               chatId,
@@ -1306,8 +1438,14 @@ export function useManualUpdate(): ManualUpdateState {
         ? `追平完成（${chunks.length} 波），共执行 ${totalStatements} 条 SQL（${totalChanges} 行受影响）。`
         : `手动填表完成，共执行 ${totalStatements} 条 SQL（${totalChanges} 行受影响）。`;
       if (syncWarnings.length > 0) {
-        finishToast('warning', `${successText}但${syncWarnings.join('；')}。`);
+        const warningText = `${successText}但${syncWarnings.join('；')}。`;
+        if (worldbookSyncFailed) {
+          showSyncPendingWarning(warningText);
+        } else {
+          finishToast('warning', warningText);
+        }
       } else {
+        syncRetryAction = null;
         finishToast('success', successText);
       }
     } catch (error) {
@@ -1354,10 +1492,15 @@ export function useManualUpdate(): ManualUpdateState {
     const scope = captureChatActionScope_ACU();
     manualUpdateBusy.value = true;
     try {
+      const injectionTarget = await describeInjectionTargetForConfirm(sections);
+      if (!isChatActionScopeCurrent_ACU(scope)) {
+        toast.warning(CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU);
+        return;
+      }
       const confirmed = await dialogStore.confirm({
         title: '执行手动填表',
-        message: `即将执行手动填表。\n\n本次范围：${manualRefillRangeLabel.value}\n选中表：${selectedSheetSummary.value}\n注入目标：${injectionTargetLabel(sections)}`,
-        dangerMessage: '系统会先删除本次重填范围内选中表的旧数据，再以清理后的状态作为填表基底重新填写；范围外数据与未选中的表不会被删除。失败且尚未写入任何新数据时会自动恢复执行前备份；已部分写入时会保留备份，可在当前聊天内手动恢复或继续重填。存档进度以 AI 回复楼层为准。',
+        message: `即将执行手动填表。\n\n完整存档位置：${checkpointFloorsLabel.value}\n本次重填范围：${manualRefillRangeLabel.value}\n选中表：${selectedSheetSummary.value}\n世界书注入目标：${injectionTarget}（填表结果会写入该世界书的 TavernDB 条目）`,
+        dangerMessage: `系统会先删除本次重填范围内选中表的 checkpoint 与增量数据，再以清理后的状态作为填表基底重新填写，最后写入新的存档。范围外的 checkpoint、范围外聊天记录的表格数据和未选中的表不会被删除；如果被删除的存档是这些表唯一的数据基线，此前楼层的表格数据将无法恢复。失败且尚未写入任何新数据时会自动恢复执行前备份；已部分写入时会保留备份，可在当前聊天内手动恢复或继续重填。${checkpointRiskMessage.value ? ` ${checkpointRiskMessage.value}` : ''}`,
         confirmLabel: '确认并继续',
         cancelLabel: '取消',
         confirmVariant: 'danger',
@@ -1489,9 +1632,11 @@ export function useManualUpdate(): ManualUpdateState {
     const scope = captureChatActionScope_ACU();
     let previewText = '';
     let skipFloors = 0;
+    let confirmSections: Readonly<Record<string, unknown>> = {};
     if (bridge) {
       const catalog = bridge.runtime.services.table.getCatalog();
       const profile = bridge.runtime.services.settings.getActiveProfile();
+      confirmSections = profile.sections;
       const chat = bridge.runtime.services.host.getChat();
       const aiIndices: number[] = [];
       for (let i = 0; i < chat.length; i += 1) {
@@ -1507,14 +1652,28 @@ export function useManualUpdate(): ManualUpdateState {
         const destination = previewChunks.length
           ? previewChunks[previewChunks.length - 1]!.filledThroughAiFloorCount
           : aiIndices.length;
-        previewText = `\n预计波次：${previewChunks.length} 波；目标 AI 楼层：第 ${destination} 条 AI 回复${skipFloors > 0 ? `（已跳过最新 ${skipFloors} 条不稳定回复）` : ''}`;
+        const waveSummary = previewChunks
+          .map((chunk, index) => {
+            const startOrdinal = chunk.aiMessageIndices.length > 0
+              ? aiIndices.indexOf(chunk.aiMessageIndices[0]!) + 1
+              : chunk.filledThroughAiFloorCount;
+            const names = chunk.sheetKeys.map(key => sheetNames.value[key] || key).join('、');
+            return `第 ${index + 1} 波：${formatAiFloorRange(startOrdinal, chunk.filledThroughAiFloorCount)}；${names}`;
+          })
+          .join('\n');
+        previewText = `\n预计波次：${previewChunks.length} 波；目标 AI 楼层：第 ${destination} 条 AI 回复${skipFloors > 0 ? `（已跳过最新 ${skipFloors} 条不稳定回复）` : ''}\n完整存档位置：${checkpointFloorsLabel.value}${waveSummary ? `\n各波次目标：\n${waveSummary}` : ''}`;
       }
     }
     catchUpBusy.value = true;
     try {
+      const injectionTarget = await describeInjectionTargetForConfirm(confirmSections);
+      if (!isChatActionScopeCurrent_ACU(scope)) {
+        toast.warning(CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU);
+        return;
+      }
       const confirmed = await dialogStore.confirm({
         title: '一键追平还没填的内容',
-        message: `将补齐所选表格（${selectedSheetSummary.value}）自上次填完之后的新内容。${previewText}`,
+        message: `将补齐所选表格自上次填完之后的新内容。\n\n选中表：${selectedSheetSummary.value}\n世界书注入目标：${injectionTarget}（填表结果会写入该世界书的 TavernDB 条目）${previewText}`,
         dangerMessage: '追平按每张表各自的上次完成进度补填；某张表从未填过时会从最早的 AI 回复开始补。已完成波次不会因后续波次失败而回滚。',
         confirmLabel: '开始追平',
         cancelLabel: '取消',

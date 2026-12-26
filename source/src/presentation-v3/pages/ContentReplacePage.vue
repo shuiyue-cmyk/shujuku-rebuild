@@ -454,9 +454,9 @@ function closePromptSheet(): void {
   editingPresetName.value = '';
 }
 
-function onSavePromptGroup(): void {
-  if (editingPresetName.value) store.savePromptGroupToPreset(editingPresetName.value);
-  else store.savePromptGroup();
+async function onSavePromptGroup(): Promise<void> {
+  if (editingPresetName.value) await store.savePromptGroupToPreset(editingPresetName.value);
+  else await store.savePromptGroup();
 }
 
 async function onResetPromptGroup(): Promise<void> {

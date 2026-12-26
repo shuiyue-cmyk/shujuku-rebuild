@@ -39,9 +39,9 @@ const SENSITIVE_HEADER_NAME_RE =
   /^(?:(?:proxy-)?authorization|(?:x-(?:goog-)?)?api[-_]?key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie)$|(?:api[-_]?key|apikey|token|authorization|password|passwd|secret|bearer|cookie)/i;
 
 const SENSITIVE_KEY_EXACT =
-  /^(?:api[_-]?key|api-key|apikey|key|token|authorization|auth|password|passwd|proxy[_-]?password|proxyPassword|secret|bearer|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|cookie|set-cookie|x-api-key|x-goog-api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token)$/i;
+  /^(?:api[_-]?key|apikey|token|authorization|auth|password|passwd|proxy[_-]?password|proxyPassword|secret|bearer|access[_-]?token|accessToken|refresh[_-]?token|refreshToken|private[_-]?key|cookie|set-cookie|x-api-key|x-goog-api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token)$/i;
 
-const SENSITIVE_KEY_SUFFIX = /(?:api[_-]?key|apikey|token|authorization|password|passwd|secret|bearer|cookie)$/i;
+const SENSITIVE_KEY_SUFFIX = /(?:api[_-]?key|apikey|token|authorization|password|passwd|secret|bearer|cookie|private[_-]?key)$/i;
 
 const SPECIAL_HEADER_TEXT_KEYS = new Set([
   'custom_include_headers',
@@ -56,10 +56,10 @@ const SENSITIVE_HEADER_INLINE_RE =
   /(^|[\r\n,;{\s"'(\[]|\\[nr])((?:proxy-authorization|authorization|x-api-key|x-goog-api-key|api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token|cookie|set-cookie|[\w-]*(?:api[-_]?key|apikey|token|secret|password|passwd|authorization|cookie))[^\S\r\n]*:[^\S\r\n]*)((?:bearer|basic)[^\S\r\n]+[^\s"',;}\r\n\\]+|[^\s"',;}\r\n\\]+)/gi;
 
 const SENSITIVE_JSON_STRING_KV_RE =
-  /("(?:[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie|set-cookie)|key|auth|x-api-key|x-goog-api-key|x-csrf-token|csrf-token|x-opencode-session|x-auth-token|x-access-token)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi;
+  /("(?:[A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|access[_-]?token|refresh[_-]?token|private[_-]?key|cookie|set-cookie)|x-opencode-session)"[^\S\r\n]*:[^\S\r\n]*")((?:\\[^\r\n]|[^"\\\r\n])*)("?)/gi;
 
 const SENSITIVE_PLAIN_KV_RE =
-  /\b([A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|bearer|access[_-]?token|refresh[_-]?token|cookie)|key|auth|x-opencode-session)\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n\\]+)/gi;
+  /\b([A-Za-z0-9_-]*(?:api[_-]?key|apikey|authorization|token|password|passwd|secret|auth|bearer|access[_-]?token|refresh[_-]?token|private[_-]?key|proxy[_-]?password|cookie|set-cookie)|x-opencode-session)\b([^\S\r\n]*[:=][^\S\r\n]*)("(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?!bearer\b|basic\b)[^\s"',;}\r\n\\]+)/gi;
 
 const SENSITIVE_QUERY_PARAM_RE =
   /([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|authorization|auth|token|secret|password|passwd|proxy[_-]?password|cookie|key)[^\S\r\n]*=[^\S\r\n]*)([^&#\s"',;}<>\\]+)/gi;
@@ -93,6 +93,24 @@ function maskSchemeOrValue(value: string): string {
   return '***';
 }
 
+const BARE_SCHEME_BENIGN_WORDS = new Set([
+  'setting', 'settings', 'authentication', 'auth', 'authorization', 'information', 'info',
+  'mode', 'token', 'tokens', 'usage', 'configuration', 'config', 'setup', 'support',
+  'option', 'options', 'header', 'headers', 'protocol', 'functionality', 'feature', 'features',
+]);
+
+function shouldMaskBareSchemeToken(scheme: string, token: string): boolean {
+  const word = token.replace(/[^A-Za-z0-9_-]+$/g, '').toLowerCase();
+  if (word && BARE_SCHEME_BENIGN_WORDS.has(word)) return false;
+  if (/^[A-Za-z0-9._~+/:=-]{16,}$/.test(token)) return true;
+  if (scheme !== scheme.toLowerCase()) return true;
+  if (token.length >= 12 && /[a-z]/.test(token) && /[A-Z]/.test(token)) return true;
+  if (/\d/.test(token) && token.length >= 6) return true;
+  if (/[+/=]/.test(token)) return true;
+  if (/[-_]/.test(token) && token.length >= 8) return true;
+  return false;
+}
+
 function redactStringSecrets(text: string): string {
   return text
     // 1. URL embedded credentials (user:pass@host and bare user@host)
@@ -116,9 +134,11 @@ function redactStringSecrets(text: string): string {
     .replace(SENSITIVE_HEADER_INLINE_RE, (_match, lead: string, prefix: string, val: string) => {
       return `${lead}${prefix}${maskSchemeOrValue(val)}`;
     })
-    // 5. Bare Bearer / Basic tokens (any non-empty token length)
-    .replace(/\b(bearer)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi, '$1 ***')
-    .replace(/\b(basic)[^\S\r\n]+([^\s"',;}\r\n\\]+)/gi, '$1 ***')
+    // 5. Bare Bearer / Basic tokens: credential-shaped tokens only, so benign
+    //    prose like "basic settings" survives (master used a 16-char threshold).
+    .replace(/\b(bearer|basic)([^\S\r\n]+)([^\s"',;}\r\n\\]+)/gi, (match: string, scheme: string, _sep: string, token: string) => {
+      return shouldMaskBareSchemeToken(scheme, token) ? `${scheme} ***` : match;
+    })
     // 6. JSON quoted key-value pairs
     .replace(SENSITIVE_JSON_STRING_KV_RE, (_match, prefix: string, val: string, quote: string) => {
       if (!val.trim()) return `${prefix}${val}${quote}`;

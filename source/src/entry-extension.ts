@@ -6,8 +6,9 @@
  * - Zero side-effect-only imports.
  * - Zero polling of TavernHelper (only awaits SillyTavern / TauriTavern host readiness).
  * - Explicit ordered startup: mutex → error capture → host wait → runtime & ui-bridge
- *   → theme/badge/v2 shell → `runtime.start()` (settings migration → SQLite → chat session
- *   → HostEventRouter & CompletionCompatController → `window.AutoCardUpdaterAPI`).
+ *   → theme/badge/v2 shell + Tauri version gate → `runtime.start()` (public API mounted
+ *   synchronously at entry; settings migration → SQLite → chat session →
+ *   HostEventRouter & CompletionCompatController).
  */
 
 import {
@@ -262,24 +263,31 @@ async function extensionMain(): Promise<void> {
       // Watermark failure must never block startup.
     }
 
-    // 5. Start runtime FIRST: legacy settings migration → sql.js init → active
-    //    chat session (still mounts AutoCardUpdaterAPI even when chat length
-    //    is 0 and tracks CHAT_CHANGED) → HostEventRouter &
-    //    CompletionCompatController → window.AutoCardUpdaterAPI. The v2 shell
-    //    (menu button + surface hooks) is only registered after a successful
-    //    start so a failed boot never leaves a clickable button bound to a
-    //    half-initialized runtime.
+    // 5. Register the v2 UI shell (menu button + surface hooks) BEFORE the
+    //    async runtime start — PR-01 (master `init.ts` parity): the shell
+    //    must exist during the whole startup window and after a failed
+    //    boot so the user can actually open the Debug panel and export
+    //    logs, exactly as the startup-failure toast instructs. The shell
+    //    mounts lazily and tolerates a still-starting runtime.
+    bootstrapAcuV2();
+
+    // PR-05: run the non-blocking TauriTavern version gate as soon as the
+    // host is ready — never blocked behind the (possibly failing) full
+    // `runtime.start()`.
+    void notifyTauriVersionIfOutdated(hostWin, { surfaceRegistry, logger: uiLogger, doc: hostDoc });
+
+    // 6. Start runtime FIRST among the remaining work: legacy settings
+    //    migration → sql.js init → active chat session → HostEventRouter &
+    //    CompletionCompatController. `window.AutoCardUpdaterAPI` is mounted
+    //    synchronously at `start()` entry (bootstrap-container step -1),
+    //    before any of these awaits complete — PR-02.
     await runtime.start();
 
-    // 6. Register v2 UI shell & hooks, emit startup loaded toast (respects
-    //    "静默提示框" like legacy d681465c), then run the non-blocking
-    //    TauriTavern version gate check AFTER theme/v2 shell mount.
-    bootstrapAcuV2();
+    // 7. Emit startup loaded toast (respects "静默提示框" like legacy d681465c).
     surfaceRegistry.showToast(
       { kind: 'success', text: '数据库已加载！', title: '数据库', muteable: true },
       hostDoc,
     );
-    void notifyTauriVersionIfOutdated(hostWin, { surfaceRegistry, logger: uiLogger, doc: hostDoc });
   } catch (error: unknown) {
     const detail = formatThrownError(error);
     logBuffer.error(`[插件启动] 初始化失败: ${detail}`);

@@ -879,6 +879,23 @@ export function usePlotWorldbookAgentControl() {
     busy.value = 'skillify';
     const skillifyAbort = new AbortController();
     activeSkillifyAbort = skillifyAbort;
+    // UI-06: persistent, updatable progress toast for the whole batch run.
+    // The engine exposes no per-entry progress callback, so live updates
+    // are emitted at each book boundary (scanning / processing / saving,
+    // with cumulative updated/skipped/failed counts); the toast is
+    // dismissed in `finally` so it never outlives the run.
+    let progressToastId: string | null = null;
+    const progressToastOptions = { durationMs: 0, muteable: false, dismissible: false } as const;
+    const notifySkillifyProgress = (text: string): void => {
+      if (progressToastId && toast.update(progressToastId, 'info', text, progressToastOptions)) return;
+      progressToastId = toast.info(text, progressToastOptions);
+    };
+    const dismissSkillifyProgressToast = (): void => {
+      if (!progressToastId) return;
+      toast.dismiss(progressToastId);
+      progressToastId = null;
+    };
+    notifySkillifyProgress('正在扫描当前世界书范围内可 Skill 化的条目…');
     try {
       // The public `IWorldbookDomain` surface narrows `skillifyEntries`;
       // the concrete domain also accepts batching/rate-limit options and
@@ -897,6 +914,12 @@ export function usePlotWorldbookAgentControl() {
       let totalSkipped = 0;
       let totalRemaining = 0;
       let firstTruncatedCursor: AgentSkillifyCursor_ACU | undefined;
+      let scannedBooks = 0;
+
+      const formatSkillifyProgress = (bookName: string, bookTotal: number): string => {
+        const processed = totalUpdated + totalFailed + totalSkipped;
+        return `正在 Skill 化「${bookName}」（已扫描 ${scannedBooks}/${bookTotal} 本书）：已处理 ${processed} 条，更新 ${totalUpdated} 条（已保存），跳过 ${totalSkipped} 条，失败 ${totalFailed} 条（失败条目后续批次重试），剩余 ${totalRemaining} 条…`;
+      };
 
       if (optionsPatch.selectedEntries && optionsPatch.selectedEntries.length > 0) {
         const uidsByBook = new Map<string, (number | string)[]>();
@@ -907,6 +930,7 @@ export function usePlotWorldbookAgentControl() {
         }
         for (const [bookName, uids] of uidsByBook) {
           totalMatched += uids.length;
+          notifySkillifyProgress(`正在扫描「${bookName}」中已勾选的 ${uids.length} 条条目…`);
           const res: SkillifyEntriesResult = await worldbookDomain.skillifyEntries(
             bookName,
             uids,
@@ -918,23 +942,33 @@ export function usePlotWorldbookAgentControl() {
           totalFailed += res.failed;
           totalSkipped += res.skipped;
           totalRemaining += res.remaining;
+          scannedBooks += 1;
+          notifySkillifyProgress(formatSkillifyProgress(bookName, uidsByBook.size));
         }
-        clearSkillifyBatchState();
+        // Explicit selections are one-shot targets: never read or mutate
+        // the whole-library resume cursor here (UI-07).
       } else {
-        const targets = bookNames && bookNames.length > 0
+        const hasExplicitBooks = Array.isArray(bookNames) && bookNames.length > 0;
+        const targets = hasExplicitBooks
           ? bookNames
           : await resolveTargetBookNames(worldbookScope.value);
-        // Resume after the persisted cursor when the run hits the same book;
-        // already-skilled entries are additionally skipped by the engine.
-        const cursor = skillifyCursor.value;
+        // UI-07: explicit `skillifyBooks(...)` runs (favorite / selected
+        // books) must NEVER read the whole-library resume cursor — a
+        // previously truncated library run would otherwise skip every
+        // entry before the cursor in that book. Only scope-wide runs
+        // resume after the persisted cursor; already-skilled entries are
+        // additionally skipped by the engine itself.
+        const cursor = hasExplicitBooks ? undefined : skillifyCursor.value;
         let cursorArmed = cursor !== undefined;
-        for (const bookName of targets) {
+        for (let targetIndex = 0; targetIndex < targets.length; targetIndex += 1) {
+          const bookName = targets[targetIndex]!;
           let cursorUid: number | string | undefined;
           if (cursorArmed && cursor) {
             if (bookName !== cursor.bookName) continue;
             cursorUid = cursor.uid;
             cursorArmed = false;
           }
+          notifySkillifyProgress(`正在扫描「${bookName}」可 Skill 化的条目…`);
           const res: SkillifyEntriesResult = await worldbookDomain.skillifyEntries(
             bookName,
             undefined,
@@ -953,6 +987,8 @@ export function usePlotWorldbookAgentControl() {
           totalMatched += res.totalMatched;
           totalSkipped += res.skipped;
           totalRemaining += res.remaining;
+          scannedBooks += 1;
+          notifySkillifyProgress(formatSkillifyProgress(bookName, targets.length));
           if (res.truncated) {
             if (res.nextCursor && !firstTruncatedCursor) {
               firstTruncatedCursor = { bookName, uid: String(res.nextCursor.uid) };
@@ -972,7 +1008,14 @@ export function usePlotWorldbookAgentControl() {
         truncated,
         skipped: totalSkipped,
       };
-      skillifyCursor.value = truncated ? firstTruncatedCursor : undefined;
+      // UI-07: explicit selections (`skillifyBooks` / `skillifySelected`)
+      // neither consume nor overwrite the whole-library cursor, so a later
+      // scope-wide run still resumes exactly where it truncated.
+      const hasExplicitSelection = (Array.isArray(bookNames) && bookNames.length > 0)
+        || (Array.isArray(optionsPatch.selectedEntries) && optionsPatch.selectedEntries.length > 0);
+      if (!hasExplicitSelection) {
+        skillifyCursor.value = truncated ? firstTruncatedCursor : undefined;
+      }
 
       if (totalUpdated === 0 && totalFailed === 0 && totalSkipped === 0) {
         toast.warning(plotCopy.agentControl.skillify.noCandidates, { muteable: false });
@@ -990,6 +1033,7 @@ export function usePlotWorldbookAgentControl() {
       else toast.success(text, { muteable: false });
 
       if (totalUpdated > 0) {
+        notifySkillifyProgress('Skill 元数据已保存，正在同步 Agent 世界书接管范围…');
         await syncAgentWorldbookTakeoverAfterSkillChange();
       }
       return totalUpdated > 0;
@@ -998,6 +1042,7 @@ export function usePlotWorldbookAgentControl() {
       toast.error(`${plotCopy.agentControl.skillify.error}${msg ? `：${msg}` : ''}`, { muteable: false });
       return false;
     } finally {
+      dismissSkillifyProgressToast();
       if (activeSkillifyAbort === skillifyAbort) activeSkillifyAbort = null;
       busy.value = null;
     }

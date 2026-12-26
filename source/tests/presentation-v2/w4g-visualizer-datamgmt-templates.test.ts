@@ -582,20 +582,24 @@ describe('W4-G visualizer / datamgmt / templates', () => {
     expect(dm.retainRecentLayers.value).toBe(7);
   });
 
-  it('recovery guard ignores corrupt-frame warnings but blocks on convergence warnings; diagnostics are real', async () => {
+  it('recovery guard blocks on corrupt-frame and convergence warnings (W13-D UI-10); diagnostics are real', async () => {
     harness = await setupRuntime();
     const { runtime } = harness;
     const dialog = useDialogStore();
     vi.spyOn(dialog, 'confirm').mockResolvedValue(true);
     const tableSpy = vi.spyOn(runtime.services.table, 'getSessionState');
+    // W13-D UI-10 supersedes the Wave-4 relaxation: corrupt-frame warnings
+    // now block template writes like every other recovery warning.
     tableSpy.mockReturnValue({
       warnings: ['Ignored corrupt udb_v3 frame at floor 1 for slot "".'],
     } as never);
-    expect((await ensureTemplateRecoveryReady_ACU('switch-template')).success).toBe(true);
+    expect((await ensureTemplateRecoveryReady_ACU('switch-template')).success).toBe(false);
 
     const dm = useDataManagement();
     await dm.scanV2IsolationDiagnostics();
-    expect(dm.v2IsolationDiagnostics.value[0]?.status).toBe('corrupt_frames');
+    // Corrupt-frame warnings are now blocking recovery warnings (UI-10), so
+    // the diagnostic correctly escalates to needs_recovery.
+    expect(dm.v2IsolationDiagnostics.value[0]?.status).toBe('needs_recovery');
     await dm.prepareV2Recovery();
     expect(dm.v2RecoverySummary.value?.status).toBe('v3_corrupt_frames');
 

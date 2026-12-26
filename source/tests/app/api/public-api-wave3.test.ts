@@ -637,7 +637,7 @@ describe('W3-B public API fixes', () => {
     });
     (harness.services.table as unknown as Record<string, unknown>)['runFillBatch'] = runFillBatchSpy;
 
-    expect(api.setManualSelectedTables(['sheet_chars', 'sheet_missing'])).toBe(true);
+    expect(await api.setManualSelectedTables(['sheet_chars', 'sheet_missing'])).toBe(true);
     expect(api.getManualSelectedTables()).toEqual({ selectedTables: ['sheet_chars'], hasManualSelection: true });
     await harness.flushWrites();
     const sections = settings.getActiveProfile().sections;
@@ -658,7 +658,7 @@ describe('W3-B public API fixes', () => {
     releaseBatch = null;
     expect(await first).toBe(true);
 
-    expect(api.clearManualSelectedTables()).toBe(true);
+    expect(await api.clearManualSelectedTables()).toBe(true);
     await harness.flushWrites();
     runFillBatchSpy.mockClear();
     expect(await api.triggerUpdate()).toBe(true);
@@ -741,11 +741,19 @@ describe('W3-B public API fixes', () => {
     expect((sections['plotSettings'] as Record<string, unknown> | undefined)?.['plotPresetBindingsByChat']).toBeUndefined();
     expect(api.getCurrentPlotPreset()).toBe('剧情A');
 
+    // PR-36: switchPlotPreset defaults to chat scope (global untouched);
+    // an explicit global scope then clears the chat binding.
     expect(await api.switchPlotPreset('剧情B')).toBe(true);
     expect(api.getCurrentPlotPreset()).toBe('剧情B');
     sections = settings.getActiveProfile().sections;
     const bindingsAfter = sections['plotPresetBindingsByChat'] as Record<string, unknown> | undefined;
-    expect(bindingsAfter?.['chat_wave3_1']).toBeUndefined();
+    expect(bindingsAfter?.['chat_wave3_1']).toBe('剧情B');
+
+    expect(await api.switchPlotPreset('剧情B', { scope: 'global' })).toBe(true);
+    expect(api.getCurrentPlotPreset()).toBe('剧情B');
+    sections = settings.getActiveProfile().sections;
+    const bindingsGlobal = sections['plotPresetBindingsByChat'] as Record<string, unknown> | undefined;
+    expect(bindingsGlobal?.['chat_wave3_1']).toBeUndefined();
 
     const imported = (await api.importPlotPresetFromData({ name: '剧情C', tasks: [] }, { switchTo: true })) as { success: boolean };
     expect(imported.success).toBe(true);

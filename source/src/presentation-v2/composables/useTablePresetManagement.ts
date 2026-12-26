@@ -4,6 +4,9 @@
  */
 import { computed, getCurrentScope, onScopeDispose, ref } from 'vue';
 import type { TableCatalog } from '../../core/table-model';
+import type { SettingsSnapshot } from '../../domain/contracts';
+import { DEFAULT_TABLE_TEMPLATE_OBJECT } from '../../domain/settings/default-table-template';
+import { resolveActiveTemplateJson } from '../../domain/settings/template-preset-manager';
 import type { ApplyTemplateCatalogOptions, ApplyTemplateCatalogResult } from '../../domain/table/table-domain';
 import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
@@ -12,7 +15,10 @@ import { openVisualizerSurface_ACU } from '../surfaces/visualizer/open-visualize
 import { canLeaveCurrentPage } from './useUiCloseGuard';
 import { ensureTemplateRecoveryReady_ACU } from './useTemplateRecoveryGuard';
 import { promptFollowGlobalAfterSetDefault_ACU } from './templateFollowGlobalFlow';
-import { applyTemplateWithDestructiveConfirm_ACU } from './template-destructive-confirm';
+import {
+  applyTemplateWithDestructiveConfirm_ACU,
+  computeDestructiveTemplateBlockers_ACU,
+} from './template-destructive-confirm';
 import { downloadJsonToHost_ACU } from '../bootstrap/host-download';
 
 interface TemplateApplicableTableDomain {
@@ -107,12 +113,56 @@ function readChatOverridesMap(): Record<string, string> {
 }
 
 function isChatOverridden(): boolean {
+  return readCurrentChatOverride().overridden;
+}
+
+function readCurrentChatOverride(): { overridden: boolean; presetName: string } {
   const bridge = getUiBridge();
-  if (!bridge) return false;
+  if (!bridge) return { overridden: false, presetName: '' };
   const chatId = bridge.runtime.services.host.getChatId() ?? '';
-  if (!chatId) return false;
+  if (!chatId) return { overridden: false, presetName: '' };
   const map = readChatOverridesMap();
-  return Object.prototype.hasOwnProperty.call(map, chatId);
+  if (!Object.prototype.hasOwnProperty.call(map, chatId)) {
+    return { overridden: false, presetName: '' };
+  }
+  return { overridden: true, presetName: normalizePresetName(map[chatId]) };
+}
+
+/**
+ * Resolves the template JSON a preset selection will actually apply. For the
+ * default preset (`''`) this must NOT fall back to `getActiveTemplateJson()`
+ * while the previous preset is still active — that returns the stale
+ * previous preset JSON and would bypass the destructive confirmation.
+ * Instead resolve as if the active preset were already cleared (custom
+ * template for this isolation code, otherwise the built-in default).
+ */
+function resolvePresetTemplateJson(
+  settings: { getSnapshot(): SettingsSnapshot },
+  normalizedPresetName: string,
+): string {
+  const snapshot = settings.getSnapshot();
+  if (normalizedPresetName) {
+    return snapshot.templatePresets[normalizedPresetName]?.templateJson ?? '';
+  }
+  return resolveActiveTemplateJson({
+    ...snapshot,
+    profile: { ...snapshot.profile, activeTemplatePresetName: '' },
+  });
+}
+
+interface PresetApplyOutcome {
+  saved: boolean;
+  error?: string;
+  blockers?: string[];
+  destructiveConfirmation?: string;
+}
+
+function isCancelledDestructiveOutcome(result: PresetApplyOutcome | null | undefined): boolean {
+  return !!result
+    && result.saved === false
+    && !result.error
+    && Array.isArray(result.blockers)
+    && result.blockers.length > 0;
 }
 
 export function useTablePresetManagement() {
@@ -178,25 +228,66 @@ export function useTablePresetManagement() {
   async function applyPresetSelection(
     presetName: string,
     options: { updateGlobal: boolean; persistChatScope: boolean },
-  ): Promise<{ saved: boolean; error?: string }> {
+    destructiveChangeConfirmed = false,
+  ): Promise<PresetApplyOutcome> {
     const bridge = getUiBridge();
     if (!bridge) return { saved: false, error: '运行时未绑定。' };
     const settings = bridge.runtime.services.settings;
     const activeCode = settings.getActiveIsolationCode();
     const chatId = bridge.runtime.services.host.getChatId() ?? '';
+    const normalized = normalizePresetName(presetName);
 
+    // Setting the global default while this chat has its own override must
+    // NOT silently rewrite the overridden chat's tables: the new global
+    // only takes effect here after the user agrees to follow it (the
+    // follow-global prompt runs separately, with its own confirmation).
+    const override = readCurrentChatOverride();
+    const shouldApplyToChat = options.persistChatScope || !override.overridden;
+
+    const tableDomain = bridge.runtime.services.table;
+    const canApplyLive = shouldApplyToChat
+      && tableDomain.isSqlReadReady()
+      && bridge.runtime.services.host.getChatLength() > 0
+      && hasApplyTemplateCatalog(tableDomain);
+    const targetCatalog = canApplyLive
+      ? parseTemplateCatalogJson(resolvePresetTemplateJson(settings, normalized))
+      : null;
+
+    // Fail-closed destructive check BEFORE any settings write: when the
+    // target would drop sheets/columns from the current catalog, surface
+    // the blockers so `applyTemplateWithDestructiveConfirm_ACU` asks first.
+    if (!destructiveChangeConfirmed && canApplyLive) {
+      if (!targetCatalog) {
+        return { saved: false, error: '切换模板预设失败：目标模板无法解析。' };
+      }
+      const blockers = computeDestructiveTemplateBlockers_ACU(
+        tableDomain.getCatalog(),
+        targetCatalog,
+      );
+      if (blockers.length > 0) {
+        return {
+          saved: false,
+          blockers,
+          destructiveConfirmation: `preset:${normalized}:${blockers.length}`,
+        };
+      }
+    }
+
+    const previousGlobalName = normalizePresetName(
+      settings.getActiveProfile().activeTemplatePresetName,
+    );
     const writeResult = await settings.withWrite(draft => {
       const profile = draft.profiles[activeCode];
       if (!profile) return;
       if (options.updateGlobal) {
-        profile.activeTemplatePresetName = presetName;
+        profile.activeTemplatePresetName = normalized;
       }
       if (options.persistChatScope && chatId) {
         const current = profile.sections.chatTemplateOverrides;
         const map = current && typeof current === 'object' && !Array.isArray(current)
           ? { ...(current as Record<string, unknown>) }
           : {};
-        map[chatId] = presetName;
+        map[chatId] = normalized;
         profile.sections.chatTemplateOverrides = map;
       }
     });
@@ -205,19 +296,36 @@ export function useTablePresetManagement() {
       return { saved: false, error: writeResult.error || '切换模板预设失败。' };
     }
 
-    const tableDomain = bridge.runtime.services.table;
-    if (
-      tableDomain.isSqlReadReady()
-      && bridge.runtime.services.host.getChatLength() > 0
-      && hasApplyTemplateCatalog(tableDomain)
-    ) {
-      const snapshot = settings.getSnapshot();
-      const rawJson = presetName
-        ? snapshot.templatePresets[presetName]?.templateJson ?? ''
-        : settings.getActiveTemplateJson();
-      const parsedCatalog = parseTemplateCatalogJson(rawJson);
-      if (parsedCatalog) {
-        await tableDomain.applyTemplateCatalog(parsedCatalog, { preserveExistingRows: true });
+    if (canApplyLive && targetCatalog) {
+      try {
+        const applied = await tableDomain.applyTemplateCatalog(targetCatalog, { preserveExistingRows: true });
+        if (applied && !applied.ok) {
+          throw new Error('应用模板到当前聊天失败。');
+        }
+      } catch (error: unknown) {
+        // Settings already point at the new preset but the catalog did not
+        // switch: roll the pointers back and fail loudly instead of
+        // reporting success over a mismatched chat.
+        await settings.withWrite(draft => {
+          const profile = draft.profiles[activeCode];
+          if (!profile) return;
+          if (options.updateGlobal) {
+            profile.activeTemplatePresetName = previousGlobalName;
+          }
+          if (options.persistChatScope && chatId) {
+            const current = profile.sections.chatTemplateOverrides;
+            const map = current && typeof current === 'object' && !Array.isArray(current)
+              ? { ...(current as Record<string, unknown>) }
+              : {};
+            if (override.overridden) map[chatId] = override.presetName;
+            else delete map[chatId];
+            profile.sections.chatTemplateOverrides = map;
+          }
+        }).catch((): void => undefined);
+        return {
+          saved: false,
+          error: error instanceof Error ? error.message : '应用模板到当前聊天失败。',
+        };
       }
     }
 
@@ -227,9 +335,9 @@ export function useTablePresetManagement() {
   async function applyPresetWithConfirm(
     presetName: string,
     options: { updateGlobal: boolean; persistChatScope: boolean },
-  ) {
+  ): Promise<PresetApplyOutcome> {
     return applyTemplateWithDestructiveConfirm_ACU(
-      () => applyPresetSelection(presetName, options),
+      destructiveChangeConfirmed => applyPresetSelection(presetName, options, destructiveChangeConfirmed === true),
       {
         signal: templateOperationController.signal,
         confirm: destructiveBlockers => dialogStore.confirm({
@@ -241,7 +349,7 @@ export function useTablePresetManagement() {
           confirmVariant: 'danger',
         }),
       },
-    );
+    ) as Promise<PresetApplyOutcome>;
   }
 
   async function openVisualizer(): Promise<void> {
@@ -274,6 +382,10 @@ export function useTablePresetManagement() {
         updateGlobal: false,
         persistChatScope: true,
       });
+      if (isCancelledDestructiveOutcome(result)) {
+        toast.info('已取消切换到目标预设。');
+        return;
+      }
       if (!result || result.saved === false) {
         throw new Error(result?.error || '切换到目标预设失败。');
       }
@@ -294,6 +406,10 @@ export function useTablePresetManagement() {
         updateGlobal: true,
         persistChatScope: false,
       });
+      if (isCancelledDestructiveOutcome(result)) {
+        toast.info('已取消设为全局默认。');
+        return;
+      }
       if (!result || result.saved === false) {
         throw new Error(result?.error || '设为全局默认失败。');
       }
@@ -318,6 +434,11 @@ export function useTablePresetManagement() {
       toast.warning('默认预设不能删除。');
       return;
     }
+    const normalized = normalizePresetName(name);
+    if (!normalized) {
+      toast.warning('默认预设不能删除。');
+      return;
+    }
     const confirmed = await dialogStore.confirm({
       title: '删除全局模板预设',
       message: `确定要删除全局模板预设「${name}」吗？此操作不可撤销。`,
@@ -328,9 +449,67 @@ export function useTablePresetManagement() {
     await run(async () => {
       const bridge = getUiBridge();
       if (!bridge) throw new Error('运行时未绑定。');
-      const normalized = normalizePresetName(name);
-      const result = await bridge.runtime.services.settings.deleteTemplatePreset(normalized);
+      const settings = bridge.runtime.services.settings;
+      const wasGlobalDefault = normalizePresetName(
+        settings.getActiveProfile().activeTemplatePresetName,
+      ) === normalized;
+      const override = readCurrentChatOverride();
+      const wasChatOverride = override.overridden && override.presetName === normalized;
+
+      // Fail-closed fallback (d681465c parity): when the preset to delete
+      // is the global default or this chat's override, first fall back to
+      // the built-in default template behind the destructive confirmation.
+      // Cancelling/failing the fallback aborts the deletion entirely.
+      if (wasGlobalDefault) {
+        const globalResult = await applyPresetWithConfirm('', {
+          updateGlobal: true,
+          persistChatScope: false,
+        });
+        if (isCancelledDestructiveOutcome(globalResult)) {
+          toast.info('已取消删除预设：全局默认回退未确认。');
+          return;
+        }
+        if (!globalResult || globalResult.saved === false) {
+          throw new Error(globalResult?.error || '全局默认回退失败，未删除预设。');
+        }
+      }
+      if (wasChatOverride) {
+        const chatResult = await applyPresetWithConfirm('', {
+          updateGlobal: false,
+          persistChatScope: true,
+        });
+        if (isCancelledDestructiveOutcome(chatResult)) {
+          toast.info('已取消删除预设：当前聊天回退未确认。');
+          return;
+        }
+        if (!chatResult || chatResult.saved === false) {
+          throw new Error(chatResult?.error || '当前聊天回退失败，未删除预设。');
+        }
+      }
+
+      const result = await settings.deleteTemplatePreset(normalized);
       if (!result.ok) throw new Error(result.error || '删除失败或预设不存在。');
+
+      // Clean up any remaining stale `chatTemplateOverrides` entries (in
+      // every profile) that still point at the deleted preset, so no chat
+      // is left overridden to a preset that no longer exists.
+      await settings.withWrite(draft => {
+        for (const profile of Object.values(draft.profiles)) {
+          const raw = profile.sections.chatTemplateOverrides;
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+          const map = raw as Record<string, unknown>;
+          let changed = false;
+          for (const [chatKey, value] of Object.entries(map)) {
+            if (value === normalized) {
+              delete map[chatKey];
+              changed = true;
+            }
+          }
+          if (changed) {
+            profile.sections.chatTemplateOverrides = { ...map };
+          }
+        }
+      });
       toast.success(`已删除全局模板预设「${name}」。`);
     });
   }
@@ -397,8 +576,10 @@ export function useTablePresetManagement() {
         });
         if (!confirmed) return;
       }
-      const templateJson = bridge.runtime.services.settings.getActiveTemplateJson()
-        || JSON.stringify({ mate: { type: 'chatSheets', version: 1 } });
+      // UI-02 (d681465c parity): "从默认新建" copies the built-in default
+      // template — never the currently active (possibly chat-overridden or
+      // custom global) template.
+      const templateJson = JSON.stringify(DEFAULT_TABLE_TEMPLATE_OBJECT);
       const result = await bridge.runtime.services.settings.upsertTemplatePreset({
         name: finalName,
         templateJson,

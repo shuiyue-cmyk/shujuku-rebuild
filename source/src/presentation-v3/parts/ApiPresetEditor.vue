@@ -391,6 +391,31 @@ const store = useApiPresetStore();
 const dialogStore = useDialogStore();
 const toast = useToastStore();
 
+// The template binds `@set-default="store.setDefaultPreset($event)"` directly
+// (template is frozen), so wrap that action in script setup to await it and
+// surface `lastWriteError` instead of treating the returned Promise as success.
+let suppressWriteErrorToast = false;
+const originalSetDefaultPreset = store.setDefaultPreset.bind(store);
+async function handleSetDefaultPreset(name: string): Promise<boolean> {
+  suppressWriteErrorToast = true;
+  try {
+    const ok = await originalSetDefaultPreset(name);
+    if (!ok) toast.error(store.lastWriteError || '设为默认预设失败。');
+    return ok;
+  } finally {
+    suppressWriteErrorToast = false;
+  }
+}
+const wrappedSetDefaultPreset = (name: string): Promise<boolean> => handleSetDefaultPreset(name);
+let setDefaultPresetWrapped = false;
+try {
+  const mutableStore = store as unknown as { setDefaultPreset: (name: string) => Promise<boolean> };
+  mutableStore.setDefaultPreset = wrappedSetDefaultPreset;
+  setDefaultPresetWrapped = mutableStore.setDefaultPreset === wrappedSetDefaultPreset;
+} catch {
+  setDefaultPresetWrapped = false;
+}
+
 const formMode = ref<'empty' | 'edit' | 'create'>('empty');
 const draft = reactive<ApiPresetDraft>(createEmptyApiPresetDraft());
 const draftOriginalName = ref('');
@@ -524,7 +549,16 @@ async function selectPreset(name: string): Promise<void> {
     });
     if (!confirmed) return;
   }
-  store.setActivePresetForCurrentChat(name);
+  suppressWriteErrorToast = true;
+  try {
+    const ok = await store.setActivePresetForCurrentChat(name);
+    if (!ok) {
+      toast.error(store.lastWriteError || '切换预设失败。');
+      return;
+    }
+  } finally {
+    suppressWriteErrorToast = false;
+  }
   // 选的若正是当前预设（如点「+」新建后又选回它），activePresetName 不变、watch 不触发，这里显式载入表单
   syncActiveDraft();
 }
@@ -536,7 +570,14 @@ async function deletePreset(name: string): Promise<void> {
     confirmLabel: '删除预设',
     confirmVariant: 'danger',
   });
-  if (confirmed) store.deletePreset(name);
+  if (!confirmed) return;
+  suppressWriteErrorToast = true;
+  try {
+    const ok = await store.deletePreset(name);
+    if (!ok) toast.error(store.lastWriteError || '删除预设失败。');
+  } finally {
+    suppressWriteErrorToast = false;
+  }
 }
 
 function validateDraft(): boolean {
@@ -578,25 +619,30 @@ function validateDraft(): boolean {
   return true;
 }
 
-function saveActiveDraft(): void {
+async function saveActiveDraft(): Promise<void> {
   if (!validateDraft()) return;
   savingDraft = true;
+  suppressWriteErrorToast = true;
   try {
-    saveValidatedDraft();
+    await saveValidatedDraft();
   } finally {
     savingDraft = false;
+    suppressWriteErrorToast = false;
   }
 }
 
-function saveValidatedDraft(): void {
+async function saveValidatedDraft(): Promise<void> {
   const wasCreate = formMode.value === 'create';
   const preset = apiPresetFromDraft(draft);
-  if (!store.savePreset(preset, draftOriginalName.value)) {
-    draftError.value = '预设保存失败。';
+  const saved = await store.savePreset(preset, draftOriginalName.value);
+  if (!saved) {
+    draftError.value = store.lastWriteError || '预设保存失败。';
+    toast.error(draftError.value);
     return;
   }
-  if (wasCreate && !store.setActivePresetForCurrentChat(preset.name)) {
-    draftError.value = '预设已保存，但切换为当前聊天预设失败。';
+  if (wasCreate && !(await store.setActivePresetForCurrentChat(preset.name))) {
+    draftError.value = store.lastWriteError || '预设已保存，但切换为当前聊天预设失败。';
+    toast.error(draftError.value);
     return;
   }
   store.refreshFromSettings();
@@ -636,13 +682,15 @@ async function testConnectionForActive(): Promise<void> {
 }
 
 async function loadModelsForActive(): Promise<void> {
-  // 探活必须带接口协议：非 OpenAI 兼容端点的模型列表不同源
+  // 探活必须带接口协议：非 OpenAI 兼容端点的模型列表不同源。
+  // Explicit「拉取/加载模型」always bypasses the 5-minute cache (force),
+  // so it sends a fresh request and logs an API call entry.
   await store.loadModelsForConfig({
     url: draft.url,
     apiKey: draft.apiKey,
     customApiFormat: draft.customApiFormat,
     sendChannel: draft.sendChannel,
-  });
+  }, { force: true });
 }
 
 onMounted(() => {
@@ -661,6 +709,23 @@ useUiCloseGuard(async () => {
 });
 
 onBeforeUnmount(clearConnectionResult);
+onBeforeUnmount(() => {
+  if (!setDefaultPresetWrapped) return;
+  try {
+    const mutableStore = store as unknown as { setDefaultPreset: (name: string) => Promise<boolean> };
+    if (mutableStore.setDefaultPreset === wrappedSetDefaultPreset) {
+      mutableStore.setDefaultPreset = originalSetDefaultPreset;
+    }
+  } catch {
+    // Restoring the unwrapped action is best-effort.
+  }
+});
+// Fallback error surface for any store write not already reported by an
+// awaited handler above (e.g. the template-bound set-default when the
+// wrapper assignment above did not take effect on this Pinia instance).
+watch(() => store.lastWriteError, (error: string) => {
+  if (error && !suppressWriteErrorToast) toast.error(error);
+}, { flush: 'sync' });
 watch(() => store.activePresetName, () => syncActiveDraft(), { flush: 'sync' });
 </script>
 
