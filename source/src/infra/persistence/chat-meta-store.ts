@@ -366,6 +366,54 @@ export class UdbChatMetaStore {
   }
 
   /**
+   * PR-15: returns a copy of `meta` with every tombstoned slot's scoped
+   * config, sheet guide, and isolation tag removed. Used by loaders so a
+   * hard purge cannot resurrect stale legacy template/guide/flight-mode
+   * blobs when they are merged back into v3 meta. The tombstone list itself
+   * is preserved (union of the meta's own list and `suppressed`).
+   */
+  stripSuppressedSlotsFromMeta(
+    meta: UdbV3ChatMeta,
+    suppressed: readonly string[],
+  ): UdbV3ChatMeta {
+    const suppressedSet = new Set(normalizeSlotList(suppressed));
+    if (suppressedSet.size === 0) {
+      return meta;
+    }
+    const scopedConfigs: Record<string, Record<string, unknown>> = {};
+    for (const [slot, config] of Object.entries(meta.scopedConfigs)) {
+      if (!suppressedSet.has(slot)) {
+        scopedConfigs[slot] = config;
+      }
+    }
+    const sheetGuides: Record<string, UdbV3ChatSheetGuide> = {};
+    for (const [slot, guide] of Object.entries(meta.sheetGuides)) {
+      if (!suppressedSet.has(slot)) {
+        sheetGuides[slot] = guide;
+      }
+    }
+    const mergedSuppressed = new Set<string>([
+      ...normalizeSlotList(meta.legacySuppressedSlots),
+      ...suppressedSet,
+    ]);
+    return {
+      ...meta,
+      isolationTags: meta.isolationTags.filter(tag => !suppressedSet.has(tag)),
+      scopedConfigs,
+      sheetGuides,
+      legacySuppressedSlots: Array.from(mergedSuppressed).sort(),
+    };
+  }
+
+  /** Strips every actively tombstoned slot from `meta` (see {@link stripSuppressedSlotsFromMeta}). */
+  filterChatMetaForTombstones(
+    chat: readonly ChatMessageRecord[],
+    meta: UdbV3ChatMeta,
+  ): UdbV3ChatMeta {
+    return this.stripSuppressedSlotsFromMeta(meta, this.readLegacyTombstones(chat));
+  }
+
+  /**
    * Records a cleared-slot tombstone in both `udb_v3_meta` and the dedicated
    * `chat[0]` field (survives meta deletion). Loaders must not fall back to
    * legacy data for suppressed slots until a new v3 frame is written.
@@ -381,9 +429,27 @@ export class UdbChatMetaStore {
       ...this.readSeparateTombstoneList(chat),
       key,
     ]);
+    // PR-15: purging a slot also drops its v3 scoped config / sheet guide so
+    // the cleared template/guide state cannot resurrect through the meta
+    // merge on the next load; the tombstone blocks legacy re-extraction.
+    const scopedConfigs: Record<string, Record<string, unknown>> = {};
+    for (const [slot, config] of Object.entries(current.scopedConfigs)) {
+      if (slot !== key) {
+        scopedConfigs[slot] = config;
+      }
+    }
+    const sheetGuides: Record<string, UdbV3ChatSheetGuide> = {};
+    for (const [slot, guide] of Object.entries(current.sheetGuides)) {
+      if (slot !== key) {
+        sheetGuides[slot] = guide;
+      }
+    }
     const next: UdbV3ChatMeta = {
       ...current,
       updatedAt: this.clock.now(),
+      isolationTags: current.isolationTags.filter(tag => tag !== key),
+      scopedConfigs,
+      sheetGuides,
       legacySuppressedSlots: Array.from(merged).sort(),
     };
     const wroteMeta = this.writeChatMeta(chat, next);

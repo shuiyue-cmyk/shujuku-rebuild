@@ -57,7 +57,7 @@ export interface FlightModeState {
 export interface FlightModeEnableCheck {
   readonly canEnable: boolean;
   readonly visibleChronicleRowCount: number;
-  readonly reason?: 'chronicle_not_found' | 'too_many_visible_chronicle_rows';
+  readonly reason?: 'chronicle_not_found' | 'too_many_visible_chronicle_rows' | 'big_summary_sheet_key_conflict';
 }
 
 export type FlightModeTransitionReason =
@@ -65,6 +65,7 @@ export type FlightModeTransitionReason =
   | 'already_disabled'
   | 'chronicle_not_found'
   | 'too_many_visible_chronicle_rows'
+  | 'big_summary_sheet_key_conflict'
   | 'catalog_unavailable'
   | 'restore_archive_missing'
   | 'template_scope_changed'
@@ -419,6 +420,75 @@ export function countVisibleChronicleRows(
 }
 
 /**
+ * True when `sheet` is the flight-generated `大总结` sheet itself (flight
+ * uid + flight DDL / `总结` header), as opposed to a user custom sheet that
+ * merely shares the display name.
+ */
+export function isFlightModeBigSummarySheet(sheet: TableSheet | null | undefined): boolean {
+  if (!sheet || sheet.name !== FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME) return false;
+  if (sheet.uid !== FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY) return false;
+  const headers = Array.isArray(sheet.content) && Array.isArray(sheet.content[0]) ? sheet.content[0] : [];
+  const ddl = typeof sheet.sourceData?.ddl === 'string' ? sheet.sourceData.ddl : '';
+  return headers[1] === '总结' || headers[1] === '大总结' || ddl.includes('flight_big_summary');
+}
+
+/**
+ * Finds a NON-flight custom sheet named `大总结` in `catalog`, if any.
+ * Master refuses to enable flight mode in this case
+ * (`big_summary_sheet_key_conflict`) instead of overwriting the custom
+ * sheet's definition with the flight `flight_big_summary` schema.
+ */
+export function findNonFlightBigSummarySheet(
+  catalog: TableCatalog | null | undefined,
+): { readonly sheetKey: string; readonly sheet: TableSheet } | null {
+  if (!catalog || typeof catalog !== 'object') return null;
+  for (const { sheetKey, sheet } of getSortedSheets(catalog)) {
+    if (sheet.name !== FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME) continue;
+    if (isFlightModeBigSummarySheet(sheet)) continue;
+    // A sheet squatting on the flight sheet key is also a conflict.
+    return { sheetKey, sheet };
+  }
+  return null;
+}
+
+/** Key-collision check: an unrelated sheet already occupies the flight key. */
+export function hasFlightBigSummaryKeyCollision(
+  catalog: TableCatalog | null | undefined,
+): boolean {
+  if (!catalog || typeof catalog !== 'object') return false;
+  const occupant = getSheet(catalog, FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY);
+  if (!occupant) return false;
+  return !isFlightModeBigSummarySheet(occupant);
+}
+
+/**
+ * Builds the lightweight template-only archive stored in chat meta when
+ * flight mode is enabled (P0-23): sheet definitions (headers, DDL/sourceData,
+ * update/export configs, order) WITHOUT any live row data. The previous
+ * implementation cloned the entire live catalog — rows included — into
+ * meta, bloating the chat archive. Disable-time restore only needs the
+ * definitions (current rows are overlaid by header alignment), so a
+ * header-only shell is lossless for its purpose.
+ */
+export function buildLightweightFlightTemplateArchive(
+  catalog: TableCatalog,
+): TableCatalog {
+  const shell = cloneCatalogPreservingExtras(catalog);
+  for (const { sheetKey, sheet } of getSortedSheets(shell)) {
+    const header = Array.isArray(sheet.content) && Array.isArray(sheet.content[0]) && sheet.content[0]!.length > 0
+      ? sheet.content[0]!.slice()
+      : ['row_id'];
+    sheet.content = [header];
+    delete sheet.seedRows;
+    shell[sheetKey] = sheet;
+  }
+  return shell;
+}
+
+/** Alias for {@link buildLightweightFlightTemplateArchive}. */
+export const createFlightTemplateShellArchive = buildLightweightFlightTemplateArchive;
+
+/**
  * Validates whether flight mode can be enabled on `catalog` given current state.
  */
 export function canEnableFlightMode(
@@ -439,6 +509,15 @@ export function canEnableFlightMode(
       canEnable: false,
       visibleChronicleRowCount: visibleCount,
       reason: 'too_many_visible_chronicle_rows',
+    };
+  }
+  // Master parity: a pre-existing custom 「大总结」sheet blocks enabling —
+  // its definition must never be overwritten by the flight big-summary sheet.
+  if (findNonFlightBigSummarySheet(catalog) || hasFlightBigSummaryKeyCollision(catalog)) {
+    return {
+      canEnable: false,
+      visibleChronicleRowCount: visibleCount,
+      reason: 'big_summary_sheet_key_conflict',
     };
   }
   return {

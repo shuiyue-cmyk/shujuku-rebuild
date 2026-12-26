@@ -12,8 +12,8 @@
 
 import { isAiFloor } from '../../core/ai-floor';
 import type { ChatMessageRecord, ISqliteEngine, Logger } from '../../core/contracts';
-import { resolvePhysicalTableName } from '../../core/sheet-identity';
-import { generateFallbackDDL } from '../../core/sql-ddl';
+import { mapSqlColumnIdentifiers, resolvePhysicalTableName } from '../../core/sheet-identity';
+import { generateFallbackDDL, parseDDLColumnNames } from '../../core/sql-ddl';
 import {
   NameMapper,
   TemplateEvalContext,
@@ -22,9 +22,12 @@ import {
   evaluateNumericTags,
 } from '../../core/template-vars';
 import { getSortedSheets, isSheetKey, type TableCatalog, type TableCellValue, type TableSheet } from '../../core/table-model';
-import type { AiChatMessage, AiMessageRole, FillGroupPlan } from '../contracts';
+import type { AiChatMessage, AiMessageRole, FillGroupPlan, TableLockBucket } from '../contracts';
+import { createDefaultCharCardPromptSegments } from '../settings/defaults';
 import { filterFlightModeHiddenRows } from './flight-mode';
 import { readNumericConfigExtra } from './sheet-extras';
+import { getSummaryIndexColumnIndex } from './summary-timeline';
+import { resolveLockStateForSheet } from './table-lock-manager';
 
 export interface BoundaryRulePair {
   readonly start: string;
@@ -61,6 +64,23 @@ export interface BuildTableFillMessagesOptions {
   readonly characterDescription?: string;
   /** Optional hidden chronicle row IDs from flight mode (filtered out of prompt projection). */
   readonly hiddenChronicleRowIds?: readonly string[];
+  /**
+   * Per-sheet identity lock buckets (`rowIds` / `colNames` / `cells`) for the
+   * current scope. Locked targets are emitted as `-- [锁定]` soft-constraint
+   * comments in the serialized table text (baseline SQLite-mode parity).
+   */
+  readonly lockBucketsBySheetKey?: Readonly<Record<string, TableLockBucket>>;
+  /**
+   * Per-sheet special-index (summary code column) lock flags. Sheets flagged
+   * `true` get a `特殊索引锁定` soft-constraint line in the lock note.
+   */
+  readonly specialIndexLocksBySheetKey?: Readonly<Record<string, boolean>>;
+  /**
+   * Flight mode active: visible chronicle rows are sent in full (baseline
+   * `resolvePromptRowWindow_ACU` exception). Defaults to deriving from a
+   * non-empty `hiddenChronicleRowIds` when omitted.
+   */
+  readonly flightModeEnabled?: boolean;
   /** Optional inclusive upper bound on `chat` message indices (used for catch-up waves). */
   readonly maxContextMessageIndex?: number;
   /**
@@ -91,20 +111,6 @@ export interface BuildTableFillMessagesOptions {
   readonly logger?: Logger;
 }
 
-const DEFAULT_SYSTEM_PROMPT = [
-  'You are the UnbirthDB SQL table-fill assistant.',
-  'Read the background setting, recent conversation context, and current table data, then output ONLY valid SQLite data mutations wrapped inside <tableEdit>...</tableEdit>.',
-  '',
-  'Rules:',
-  '1. Only mutate the listed target tables using their exact physical table names and column names from the DDL.',
-  '2. Strictly obey each table\'s DDL constraints and sourceData note / initNode / insertNode / updateNode / deleteNode instructions. Note rules take highest priority.',
-  '3. For INSERT: explicitly list business columns and NEVER include `row_id` (the system assigns stable `row_id` values automatically).',
-  '4. For UPDATE and DELETE: ALWAYS include a `WHERE` clause (preferring unique/business-key columns specified by the Note or `WHERE row_id = N` using the exact `row_id` shown in the table data).',
-  '5. Output only INSERT, UPDATE, or DELETE statements separated by semicolons inside `<tableEdit>...</tableEdit>`.',
-  '6. NEVER output transaction statements (BEGIN/COMMIT/ROLLBACK) or DDL statements (CREATE/ALTER/DROP).',
-  '7. If no table needs changes, output `<tableEdit></tableEdit>`.',
-].join('\n');
-
 const TABLE_SQL_TOOL_SECTION = `分析完成后，有修改时必须调用 table_sql 工具提交，可以分批提交：
 - sql 参数填写本批新增的完整语句，只允许 INSERT / UPDATE / DELETE，例如：
 INSERT INTO table_name (col1, col2) VALUES ('值1', '值2');
@@ -114,21 +120,6 @@ DELETE FROM table_name WHERE row_id = 2;
 - 各表按自身规则填写。无需更新的表省略，允许留空且没有填写依据的表或字段保留原样。
 - 确认没有待提交的修改时，单独调用 table_fill_done（confirmed 填 true）。整批无需修改时，首轮直接调用 table_fill_done。
 - 表格修改只能通过 table_sql 工具提交，正文中不要再写任何 SQL。`;
-
-const DEFAULT_SYSTEM_PROMPT_TOOLS = [
-  'You are the UnbirthDB SQL table-fill assistant.',
-  'Read the background setting, recent conversation context, and current table data, then submit changes only through native tools.',
-  '',
-  'Rules:',
-  '1. Only mutate the listed target tables using their exact physical table names and column names from the DDL.',
-  '2. Strictly obey each table\'s DDL constraints and sourceData note / initNode / insertNode / updateNode / deleteNode instructions. Note rules take highest priority.',
-  '3. For INSERT: explicitly list business columns and NEVER include `row_id` (the system assigns stable `row_id` values automatically).',
-  '4. For UPDATE and DELETE: ALWAYS include a `WHERE` clause (preferring unique/business-key columns specified by the Note or `WHERE row_id = N` using the exact `row_id` shown in the table data).',
-  '5. NEVER output transaction statements (BEGIN/COMMIT/ROLLBACK) or DDL statements (CREATE/ALTER/DROP) in tool arguments.',
-  '6. If no table needs changes, call table_fill_done without submitting SQL.',
-  '',
-  TABLE_SQL_TOOL_SECTION,
-].join('\n');
 
 /**
  * Rewrites a trusted prompt segment's output section into the native-tools
@@ -445,6 +436,30 @@ export function selectContextMessages(
   return sliced.slice(startIdx).filter(msg => !msg.is_system);
 }
 
+/**
+ * Builds the worldbook keyword-match scan text for table fill.
+ *
+ * Baseline parity (`prompt-prepare.ts`): the scan text is the same message
+ * window fed into the fill prompt (`messagesText`), i.e. the full
+ * `selectContextMessages` window for this fill — NOT a narrower slice such
+ * as the last `max(2, depth * 2)` raw messages, which misses keyword hits
+ * in earlier floors of the context window (and in non-AI floors between
+ * them). Callers (e.g. `TableDomainService.buildFillMessages`) should use
+ * this helper instead of hand-slicing the chat for worldbook matching.
+ */
+export function buildWorldbookMatchText(
+  chat: readonly ChatMessageRecord[],
+  options: {
+    readonly contextDepth?: number;
+    readonly maxContextMessageIndex?: number;
+    readonly minContextMessageIndex?: number;
+  } = {},
+): string {
+  return selectContextMessages(chat, options)
+    .map(msg => (typeof msg.mes === 'string' ? msg.mes : String(msg.mes ?? '')))
+    .join('\n');
+}
+
 function formatConversationContext(
   messages: readonly ChatMessageRecord[],
   extractRules?: readonly BoundaryRulePair[],
@@ -470,14 +485,195 @@ function formatConversationContext(
   return formatted.join('\n\n');
 }
 
-function formatCellList(values: readonly TableCellValue[]): string {
-  return JSON.stringify(values.map(v => (v === undefined ? null : v)));
+/** Lock/flight context for SQLite-mode sheet serialization (baseline parity). */
+export interface SerializeSheetsLockContext {
+  readonly lockBucketsBySheetKey?: Readonly<Record<string, TableLockBucket>>;
+  readonly specialIndexLocksBySheetKey?: Readonly<Record<string, boolean>>;
+  readonly flightModeEnabled?: boolean;
 }
 
 /**
- * Serializes all target sheets in `group` including display name, `sheetKey`,
- * physical SQLite table name, DDL, headers, ALL existing rows with `row_id`s,
- * and `sourceData` guidance nodes (`note`, `initNode`, `insertNode`, `updateNode`, `deleteNode`).
+ * SQL-mode lock soft-constraint comment (baseline
+ * `buildSqlLockPromptNote_ACU`): `-- [锁定]` lines listing locked
+ * rows/columns/cells (plus special-index locks) in AI-visible identity
+ * terms. Returns `''` when nothing is locked for the sheet.
+ */
+export function buildSqlLockPromptNote(
+  sheetKey: string,
+  sheet: TableSheet,
+  lockContext?: SerializeSheetsLockContext,
+): string {
+  try {
+    const parts: string[] = [];
+    const bucket = lockContext?.lockBucketsBySheetKey?.[sheetKey];
+    if (bucket) {
+      const state = resolveLockStateForSheet(bucket, sheet);
+      if (state.rowIds.size > 0) {
+        parts.push(`锁定行（禁止 UPDATE/DELETE）：row_id ∈ [${[...state.rowIds].join(', ')}]`);
+      }
+      if (state.colNames.size > 0) {
+        parts.push(`锁定列（禁止修改该列任何值）：${[...state.colNames].map(name => `「${name}」`).join('、')}`);
+      }
+      if (state.cells.length > 0) {
+        parts.push(
+          `锁定单元格（禁止修改）：${state.cells.map(([rowId, colName]) => `(row_id=${rowId}, 列「${colName}」)`).join('、')}`,
+        );
+      }
+    }
+    if (lockContext?.specialIndexLocksBySheetKey?.[sheetKey] === true) {
+      const indexCol = getSummaryIndexColumnIndex(sheet);
+      const header = indexCol >= 1 ? String(sheet.content[0]?.[indexCol] ?? '') : '';
+      parts.push(header ? `特殊索引锁定（禁止修改编码列「${header}」）` : '特殊索引锁定（禁止修改编码列）');
+    }
+    if (parts.length === 0) return '';
+    return `-- [锁定] 用户已锁定以下目标，请勿在 SQL 中修改它们（违规修改会被系统自动回滚）：\n${parts.map(part => `--   ${part}`).join('\n')}`;
+  } catch {
+    // Soft-constraint injection failure must not break prompt building.
+    return '';
+  }
+}
+
+function formatPromptCellValue(value: TableCellValue | undefined): string {
+  if (value === null || value === undefined) return '';
+  return String(value).replace(/[\r\n]+/g, ' ');
+}
+
+/**
+ * Resolves the SQL column names shown in the commented data header: DDL
+ * sqlNames are authoritative when they align with the sheet headers
+ * (baseline `columnMappings.map(mapping => mapping.sqlName)` semantics).
+ */
+function resolvePromptSqlColumnNames(
+  ddl: string,
+  headers: readonly TableCellValue[],
+): string[] {
+  try {
+    const parsed = parseDDLColumnNames(ddl);
+    if (parsed.length === headers.length && parsed.length > 0) return parsed;
+  } catch {
+    // fall through to header mapping
+  }
+  try {
+    const mapped = mapSqlColumnIdentifiers(headers).mappings.map(mapping => mapping.sqlName);
+    if (mapped.length === headers.length && mapped.length > 0) return mapped;
+  } catch {
+    // fall through to raw headers
+  }
+  return headers.map(header => String(header ?? ''));
+}
+
+interface FillRowWindow {
+  readonly rows: readonly (readonly TableCellValue[])[];
+  readonly limitNote?: string;
+}
+
+/**
+ * Baseline `resolvePromptRowWindow_ACU` semantics: fixed summary tables
+ * （纪要表/总结表） default to the latest 10 rows when `sendLatestRows` is
+ * unset/0 (flight-mode chronicles excepted: all visible rows); other
+ * tables honor a positive `sendLatestRows` window.
+ */
+function resolveFillRowWindow(
+  sheet: TableSheet,
+  dataRows: readonly (readonly TableCellValue[])[],
+  flightModeEnabled: boolean,
+): FillRowWindow {
+  const tableName = String(sheet.name ?? '').trim();
+  const isChronicleTable = tableName === '纪要表';
+  const isFixedSummaryTable = isChronicleTable || tableName === '总结表';
+
+  if (isFixedSummaryTable) {
+    if (flightModeEnabled && isChronicleTable) return { rows: dataRows };
+    const sendLatestRows = resolveSendLatestRows(sheet);
+    const limit = sendLatestRows > 0 ? sendLatestRows : 10;
+    if (dataRows.length > limit) {
+      const rows = dataRows.slice(-limit);
+      return {
+        rows,
+        limitNote: sendLatestRows > 0
+          ? `Showing last ${rows.length} of ${dataRows.length} entries (sendLatestRows=${sendLatestRows}).`
+          : `Showing last ${rows.length} of ${dataRows.length} entries (summary table fixed limit).`,
+      };
+    }
+    return { rows: dataRows };
+  }
+
+  const sendLatestRows = resolveSendLatestRows(sheet);
+  if (sendLatestRows > 0 && dataRows.length > sendLatestRows) {
+    const rows = dataRows.slice(-sendLatestRows);
+    return {
+      rows,
+      limitNote: `Showing last ${rows.length} of ${dataRows.length} entries (sendLatestRows=${sendLatestRows}).`,
+    };
+  }
+  return { rows: dataRows };
+}
+
+function asSqlComment(prefix: string, text: string): string {
+  return `-- ${prefix}: ${text.replace(/\n/g, '\n-- ')}`;
+}
+
+/**
+ * Serializes one sheet in baseline SQLite-mode prompt format
+ * (`formatTableForSqliteMode`): DDL, authority/table-name comments,
+ * Note/INSERT/UPDATE/DELETE `--` guidance comments, commented tabular
+ * current-data rows, and the `-- [锁定]` soft-constraint note when locks
+ * are supplied via `lockContext`.
+ */
+function formatSheetForSqlitePrompt(
+  sheet: TableSheet,
+  sheetKey: string,
+  physicalName: string,
+  templateEval?: SerializeSheetsTemplateEval,
+  lockContext?: SerializeSheetsLockContext,
+): string {
+  const headers: readonly TableCellValue[] =
+    sheet.content[0] && sheet.content[0].length > 0 ? sheet.content[0] : ['row_id'];
+  const ddl =
+    sheet.sourceData.ddl && sheet.sourceData.ddl.trim().length > 0
+      ? sheet.sourceData.ddl.trim()
+      : generateFallbackDDL(physicalName, headers, sheet.name);
+
+  const lines: string[] = [
+    ddl,
+    '-- SQL 写入时，以上 CREATE TABLE 中的列名是本轮唯一权威；Note/Trigger 中与其不一致的示例不得照抄，必须按上述列名改写。',
+    `-- SQL 写入必须严格使用本表上方 CREATE TABLE 中的表名 ${physicalName}；不得使用其他名称。`,
+  ];
+
+  if (sheet.sourceData.note?.trim()) lines.push(asSqlComment('Note', sheet.sourceData.note.trim()));
+  if (sheet.sourceData.insertNode?.trim()) lines.push(asSqlComment('INSERT', sheet.sourceData.insertNode.trim()));
+  if (sheet.sourceData.updateNode?.trim()) lines.push(asSqlComment('UPDATE', sheet.sourceData.updateNode.trim()));
+  if (sheet.sourceData.deleteNode?.trim()) lines.push(asSqlComment('DELETE', sheet.sourceData.deleteNode.trim()));
+
+  const dataRows = sheet.content.slice(1);
+  const renderedTemplateRows = renderSendRowsSqlTemplate(sheet, templateEval);
+  if (dataRows.length === 0 && renderedTemplateRows === null) {
+    if (sheet.sourceData.initNode?.trim()) lines.push(asSqlComment('INIT', sheet.sourceData.initNode.trim()));
+    lines.push('-- (该表格为空，请进行初始化。)');
+  } else if (renderedTemplateRows !== null) {
+    lines.push('-- 当前数据');
+    lines.push(renderedTemplateRows);
+  } else {
+    const window = resolveFillRowWindow(sheet, dataRows, lockContext?.flightModeEnabled === true);
+    if (window.limitNote) lines.push(asSqlComment('Note', window.limitNote));
+    const sqlHeaders = resolvePromptSqlColumnNames(ddl, headers);
+    lines.push(`-- 当前数据 (${window.rows.length} rows)`);
+    lines.push(`-- | ${sqlHeaders.join(' | ')} |`);
+    for (const row of window.rows) {
+      lines.push(`-- | ${sqlHeaders.map((_, idx) => formatPromptCellValue(row[idx])).join(' | ')} |`);
+    }
+  }
+
+  const lockNote = buildSqlLockPromptNote(sheetKey, sheet, lockContext);
+  if (lockNote) lines.push(lockNote);
+
+  return lines.join('\n');
+}
+
+/**
+ * Serializes all target sheets in `group` in baseline SQLite-mode format:
+ * DDL + commented guidance/data rows (+ lock soft-constraint notes when
+ * `lockContext` carries buckets), with summary/sendLatestRows row windows.
  */
 export interface SerializeSheetsTemplateEval {
   readonly engine?: ISqliteEngine;
@@ -523,6 +719,7 @@ export function serializeTargetSheetsForFill(
   catalog: TableCatalog,
   physicalTableNames?: ReadonlyMap<string, string>,
   templateEval?: SerializeSheetsTemplateEval,
+  lockContext?: SerializeSheetsLockContext,
 ): string {
   const sections: string[] = [];
 
@@ -531,63 +728,7 @@ export function serializeTargetSheetsForFill(
     if (!sheet) continue;
 
     const physicalName = safeResolvePhysicalName(sheet, sheetKey, physicalTableNames);
-    const headers: readonly TableCellValue[] =
-      sheet.content[0] && sheet.content[0].length > 0 ? sheet.content[0] : ['row_id'];
-    const ddl =
-      sheet.sourceData.ddl && sheet.sourceData.ddl.trim().length > 0
-        ? sheet.sourceData.ddl.trim()
-        : generateFallbackDDL(physicalName, headers, sheet.name);
-
-    const lines: string[] = [
-      `### Table: ${sheet.name} (${sheetKey})`,
-      `Physical table name: ${physicalName}`,
-      `DDL:\n\`\`\`sql\n${ddl}\n\`\`\``,
-      `Columns: ${formatCellList(headers)}`,
-    ];
-
-    const dataRows = sheet.content.slice(1);
-    const renderedTemplateRows = renderSendRowsSqlTemplate(sheet, templateEval);
-    if (renderedTemplateRows !== null) {
-      lines.push(`Rows (${dataRows.length}) [sendRowsSqlTemplate]:`);
-      lines.push(renderedTemplateRows);
-    } else if (dataRows.length === 0) {
-      lines.push('Rows (0): (empty)');
-    } else {
-      // `sendLatestRows` (legacy per-sheet extra): fixed summary tables
-      // always show all visible rows; other tables may be windowed.
-      const isFixedSummaryTable = sheet.name === '纪要表' || sheet.name === '总结表';
-      const sendLatestRows = isFixedSummaryTable ? 0 : resolveSendLatestRows(sheet);
-      const visibleRows = sendLatestRows > 0 && dataRows.length > sendLatestRows
-        ? dataRows.slice(-sendLatestRows)
-        : dataRows;
-      lines.push(`Rows (${dataRows.length}):`);
-      if (visibleRows.length < dataRows.length) {
-        lines.push(`  (showing latest ${visibleRows.length} of ${dataRows.length} entries; sendLatestRows=${sendLatestRows})`);
-      }
-      for (const row of visibleRows) {
-        lines.push(`  ${formatCellList(row)}`);
-      }
-    }
-
-    const metaEntries: Array<[string, string]> = [
-      ['note', sheet.sourceData.note],
-      ['initNode', sheet.sourceData.initNode],
-      ['insertNode', sheet.sourceData.insertNode],
-      ['updateNode', sheet.sourceData.updateNode],
-      ['deleteNode', sheet.sourceData.deleteNode],
-    ];
-    const nonEmptyMeta = metaEntries
-      .map(([label, val]): [string, string] => [label, typeof val === 'string' ? val.trim() : ''])
-      .filter(([, val]) => val.length > 0);
-
-    if (nonEmptyMeta.length > 0) {
-      lines.push('Guidance:');
-      for (const [label, val] of nonEmptyMeta) {
-        lines.push(`- ${label}: ${val}`);
-      }
-    }
-
-    sections.push(lines.join('\n'));
+    sections.push(formatSheetForSqlitePrompt(sheet, sheetKey, physicalName, templateEval, lockContext));
   }
 
   return sections.join('\n\n');
@@ -597,33 +738,10 @@ function serializeSingleSheetForPlaceholder(
   sheetKey: string,
   sheet: TableSheet,
   physicalTableNames?: ReadonlyMap<string, string>,
+  lockContext?: SerializeSheetsLockContext,
 ): string {
   const physicalName = safeResolvePhysicalName(sheet, sheetKey, physicalTableNames);
-  const headers: readonly TableCellValue[] =
-    sheet.content[0] && sheet.content[0].length > 0 ? sheet.content[0] : ['row_id'];
-  const lines: string[] = [
-    `### Table: ${sheet.name} (${sheetKey})`,
-    `Physical table name: ${physicalName}`,
-    `Columns: ${formatCellList(headers)}`,
-  ];
-  const dataRows = sheet.content.slice(1);
-  if (dataRows.length === 0) {
-    lines.push('Rows (0): (empty)');
-  } else {
-    const isFixedSummaryTable = sheet.name === '纪要表' || sheet.name === '总结表';
-    const sendLatestRows = isFixedSummaryTable ? 0 : resolveSendLatestRows(sheet);
-    const visibleRows = sendLatestRows > 0 && dataRows.length > sendLatestRows
-      ? dataRows.slice(-sendLatestRows)
-      : dataRows;
-    lines.push(`Rows (${dataRows.length}):`);
-    if (visibleRows.length < dataRows.length) {
-      lines.push(`  (showing latest ${visibleRows.length} of ${dataRows.length} entries; sendLatestRows=${sendLatestRows})`);
-    }
-    for (const row of visibleRows) {
-      lines.push(`  ${formatCellList(row)}`);
-    }
-  }
-  return lines.join('\n');
+  return formatSheetForSqlitePrompt(sheet, sheetKey, physicalName, undefined, lockContext);
 }
 
 interface PlaceholderValues {
@@ -932,13 +1050,20 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
       ? applyContextBoundaryRules(text, undefined, options.tableContextExcludeRules)
       : text;
 
+  const lockContext: SerializeSheetsLockContext = {
+    lockBucketsBySheetKey: options.lockBucketsBySheetKey,
+    specialIndexLocksBySheetKey: options.specialIndexLocksBySheetKey,
+    flightModeEnabled: options.flightModeEnabled
+      ?? (options.hiddenChronicleRowIds !== undefined && options.hiddenChronicleRowIds.length > 0),
+  };
+
   const tableTextsByName = new Map<string, string>();
   for (const { sheetKey, sheet } of getSortedSheets(effectiveCatalog)) {
     if (sheet.name && !tableTextsByName.has(sheet.name)) {
       tableTextsByName.set(
         sheet.name,
         applyExcludeOnly(
-          serializeSingleSheetForPlaceholder(sheetKey, sheet, options.physicalTableNames),
+          serializeSingleSheetForPlaceholder(sheetKey, sheet, options.physicalTableNames, lockContext),
         ),
       );
     }
@@ -950,6 +1075,7 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
       effectiveCatalog,
       options.physicalTableNames,
       { engine: options.sqliteEngine, nameMapper, ctx: templateCtx, logger: options.logger, rng: options.rng },
+      lockContext,
     )),
     contextText: formatConversationContext(
       contextMessages,
@@ -969,12 +1095,11 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
   const maybeToolTransform = (content: string): string =>
     nativeToolsEnabled ? buildTableSqlToolPrompt(content) : content;
 
-  // 1. User-configured segment array prompt (`charCardPrompt`)
-  if (Array.isArray(options.charCardPrompt) && options.charCardPrompt.length > 0) {
+  const renderSegmentArray = (segments: readonly CharCardPromptSegment[]): AiChatMessage[] => {
     const messages: AiChatMessage[] = [];
     let flags = NO_PLACEHOLDER_FLAGS;
 
-    for (const seg of options.charCardPrompt) {
+    for (const seg of segments) {
       const rawContent = typeof seg.content === 'string' ? seg.content : '';
       if (!rawContent) continue;
       const rendered = renderProtectedSegment(maybeToolTransform(rawContent), values, templateConfig);
@@ -991,6 +1116,12 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
     if (missing.length > 0) {
       messages.push({ role: 'user', content: missing.join('\n\n') });
     }
+    return messages;
+  };
+
+  // 1. User-configured segment array prompt (`charCardPrompt`)
+  if (Array.isArray(options.charCardPrompt) && options.charCardPrompt.length > 0) {
+    const messages = renderSegmentArray(options.charCardPrompt);
     if (messages.length > 0) {
       return messages;
     }
@@ -1013,16 +1144,9 @@ export function buildTableFillMessages(options: BuildTableFillMessagesOptions): 
     return messages;
   }
 
-  // 3. Default production SQL table-fill prompt
-  const userBlocks = buildFallbackSupplementalBlocks(NO_PLACEHOLDER_FLAGS, values);
-  userBlocks.push(
-    nativeToolsEnabled
-      ? 'Please submit changes only via the table_sql native tool, then finish by calling table_fill_done.'
-      : 'Please output only valid SQLite INSERT/UPDATE/DELETE statements inside <tableEdit>...</tableEdit>.',
-  );
-
-  return [
-    { role: 'system', content: nativeToolsEnabled ? DEFAULT_SYSTEM_PROMPT_TOOLS : DEFAULT_SYSTEM_PROMPT },
-    { role: 'user', content: userBlocks.join('\n\n') },
-  ];
+  // 3. Default production SQL table-fill prompt (baseline Chinese segments):
+  // an empty/missing `charCardPrompt` falls back to the full
+  // `DEFAULT_CHAR_CARD_PROMPT_SQL_ACU` segments fresh profiles are seeded
+  // with — never a stripped English stub.
+  return renderSegmentArray(createDefaultCharCardPromptSegments());
 }

@@ -577,7 +577,7 @@ deleteRow(0, 1)
     expect(service.getCatalog()!.sheet_chars).toBeUndefined();
   });
 
-  it('treats undefined specialIndexLocks as locked and false as unlocked', async () => {
+  it('treats undefined specialIndexLocks as lock-enabled (renumber) and false as disabled (preserve)', async () => {
     const chat = makeFreshV3Chat();
     const mockHost = createMockHost('special_lock_chat', chat);
     const persistence = new UnifiedChatPersistence();
@@ -599,13 +599,15 @@ deleteRow(0, 1)
       ]),
     );
 
+    // P0-09 master semantics: lock enabled by default -> the WHOLE index
+    // column is renumbered sequentially by position on row mutation.
     await service.insertRow('sheet_summary', [2, 'BAD_CODE', '第二事件']);
     const afterDefaultLock = service.getCatalog()!.sheet_summary as TableSheet;
-    // Locked by default (undefined !== false): existing non-empty code preserved verbatim
-    expect(afterDefaultLock.content.find(r => r[0] === 1)?.[1]).toBe('AM0005');
-    expect(afterDefaultLock.content.find(r => r[0] === 2)?.[1]).toBe('BAD_CODE');
+    expect(afterDefaultLock.content.find(r => r[0] === 1)?.[1]).toBe('AM0001');
+    expect(afterDefaultLock.content.find(r => r[0] === 2)?.[1]).toBe('AM0002');
 
-    // Explicit false unlocks special index sequencing -> invalid code reassigned sequentially
+    // Explicit false disables sequencing -> existing codes (even garbled
+    // or out-of-sequence ones) are left completely intact.
     const unlockedEngine = track(new SqliteEngine());
     const unlockedService = track(
       new TableDomainService({
@@ -616,10 +618,18 @@ deleteRow(0, 1)
       }),
     );
     await unlockedService.loadChatSession('');
+    await unlockedService.upsertSheet(
+      'sheet_summary',
+      makeSheet('sheet_summary', '纪要表', ['row_id', '编码索引', '事件'], [
+        [1, 'CUSTOM-X', '开局'],
+        [2, 'AM9999', '第二事件'],
+      ]),
+    );
     await unlockedService.insertRow('sheet_summary', [3, null, '第三事件']);
     const afterUnlock = unlockedService.getCatalog()!.sheet_summary as TableSheet;
-    expect(afterUnlock.content.find(r => r[0] === 2)?.[1]).toBe('AM0006');
-    expect(afterUnlock.content.find(r => r[0] === 3)?.[1]).toBe('AM0007');
+    expect(afterUnlock.content.find(r => r[0] === 1)?.[1]).toBe('CUSTOM-X');
+    expect(afterUnlock.content.find(r => r[0] === 2)?.[1]).toBe('AM9999');
+    expect(afterUnlock.content.find(r => r[0] === 3)?.[1]).toBeNull();
   });
 
   it('loads migrated chat meta via loadChatSession() and exposes it via getChatMeta()', async () => {
@@ -730,7 +740,7 @@ deleteRow(0, 1)
     const fullPrompt = capturedRequests[0]?.messages.map(m => m.content).join('\n') ?? '';
     expect(fullPrompt).toContain('Found a spirit sword.');
     expect(fullPrompt).not.toContain('<think>secret</think>');
-    expect(fullPrompt).toContain('[1,"林风"]');
+    expect(fullPrompt.includes('[1,"林风"]') || fullPrompt.includes('| 1 | 林风 |')).toBe(true);
 
     // onFillRunEnded must still fire in finally when AI throws across retries
     failAi = true;
@@ -787,6 +797,7 @@ deleteRow(0, 1)
     const res = await service2.runFillBatch({
       mode: 'manual',
       maxRetries: 3,
+      retryDelayMs: 0,
       minResponseLength: 10,
       discardUnauthorizedTableEdits: true,
     });
@@ -958,7 +969,10 @@ deleteRow(0, 1)
     const purgeRes = await service.purgeChatData();
     expect(purgeRes.ok).toBe(true);
     expect(purgeRes.clearedFrames).toBe(1);
-    expect(service.getCatalog()).toBeNull();
+    // P0-02: purge resets to a fresh header-only template catalog (valid
+    // catalog, no sheets for the empty mock template) instead of null.
+    expect(service.getCatalog()).not.toBeNull();
+    expect(Object.keys(service.getCatalog()!).filter(k => k.startsWith('sheet_'))).toEqual([]);
     expect(service.getSessionState().origin).toBe('empty');
     expect(chat[chat.length - 1]?.[UDB_V3_MESSAGE_FIELD]).toBeUndefined();
     // iso_b frame must stay untouched

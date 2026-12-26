@@ -32,12 +32,16 @@ import type {
   TokenSavingsSettings,
 } from '../domain/m5-contracts';
 import {
+  CHRONICLE_LOCKED_BLOCKED_REASON,
   findChronicleCompressionColumnIndex,
   getWorldbookCompressionBlock as getWorldbookCompressionBlockFromDomain,
   isChronicleCompressionSheet,
   normalizeTokenSavingsSettings,
+  pickSummarySheetKeyByPriority,
   previewTokenSavingsItem as previewTokenSavingsItemFromDomain,
+  resolveChronicleCompressionLocks,
 } from '../domain/optimization/token-savings';
+import { getLockScopeKey, normalizeLockBucket } from '../domain/table/table-lock-manager';
 import {
   recallCharacterKeyCandidates,
   DEFAULT_DECISION_RECALL_DIRECTIVE as DOMAIN_DEFAULT_DECISION_RECALL_DIRECTIVE,
@@ -1406,11 +1410,68 @@ export async function replaceWorldbookContentsIfUnchanged(
   }
 }
 
+interface ChronicleFacadeLockState {
+  readonly columnLocked: boolean;
+  readonly lockedRowIds: ReadonlySet<string>;
+}
+
+/**
+ * Reads the persisted table locks for one sheet from the active settings
+ * profile (scope `chatId::isolationKey`, the same key table-domain uses),
+ * normalizing v2 identity buckets and legacy positional buckets against the
+ * live sheet content. Also honours a `sections.tableUpdateLocks` mirror.
+ */
+function readChronicleFacadeLockState(
+  sheetKey: string,
+  sheet: TableSheet,
+  column: string,
+): ChronicleFacadeLockState {
+  const lockedRowIds = new Set<string>();
+  let columnLocked = false;
+  const bridge = getUiBridge();
+  if (!bridge) return { columnLocked, lockedRowIds };
+  try {
+    const settings = bridge.runtime.services.settings;
+    const profile = settings.getActiveProfile();
+    const chatKey = String(bridge.runtime.services.host.getChatId() ?? '');
+    const isolationKey = settings.getActiveIsolationCode();
+    const scopeKey = getLockScopeKey(chatKey || null, isolationKey);
+    const rawBuckets: unknown[] = [];
+    const scoped = profile.tableUpdateLocks?.[scopeKey]?.[sheetKey];
+    if (scoped !== undefined) rawBuckets.push(scoped);
+    const sectionLocks = profile.sections?.['tableUpdateLocks'];
+    if (sectionLocks && typeof sectionLocks === 'object' && !Array.isArray(sectionLocks)) {
+      const sectionScoped = (sectionLocks as Record<string, unknown>)[scopeKey];
+      if (sectionScoped && typeof sectionScoped === 'object' && !Array.isArray(sectionScoped)) {
+        const sectionBucket = (sectionScoped as Record<string, unknown>)[sheetKey];
+        if (sectionBucket !== undefined) rawBuckets.push(sectionBucket);
+      }
+    }
+    for (const rawBucket of rawBuckets) {
+      const normalized = normalizeLockBucket(rawBucket, sheet);
+      const state = resolveChronicleCompressionLocks(normalized, column, sheet);
+      if (state.columnLocked) columnLocked = true;
+      for (const rowId of state.lockedRowIds) lockedRowIds.add(rowId);
+      // normalizeLockBucket without content keeps a preserved legacy bucket;
+      // resolve it against the sheet too so positional locks still bite.
+      const legacyState = resolveChronicleCompressionLocks(rawBucket, column, sheet);
+      if (legacyState.columnLocked) columnLocked = true;
+      for (const rowId of legacyState.lockedRowIds) lockedRowIds.add(rowId);
+    }
+  } catch (error) {
+    getUiLogger().warn('[ui-bridge] 读取纪要表锁失败:', error);
+  }
+  return { columnLocked, lockedRowIds };
+}
+
 /**
  * Lists compressible chronicle rows from the active chat's table catalog.
- * Sheet/column selection delegates to the domain helpers so the manual
- * listing and automatic compression agree exactly: the `总体大纲` sheet is
- * always excluded and only a unique strict-alias chronicle column matches.
+ * Sheet selection follows master priority `纪要表 > 总结表 > 总体大纲`
+ * (TB-03; a lone `总体大纲` yields no listing), column selection delegates
+ * to the domain strict-alias helper, and rows covered by sheet row locks,
+ * the chronicle column lock, or `[rowId, column]` cell locks are marked
+ * `blocked: '纪要已锁定'` (P0-12) so the UI disables them and both manual
+ * and automatic compression refuse them.
  */
 export function listChronicleCompressionItems(): {
   scope: ChronicleCompressionScope;
@@ -1424,15 +1485,27 @@ export function listChronicleCompressionItems(): {
   const catalog = bridge.runtime.services.table.getCatalog();
   if (!catalog) return null;
 
+  const sheetKeys = Object.keys(catalog).filter(key => isSheetKey(key));
+  const priorityKey = pickSummarySheetKeyByPriority(sheetKeys, key => {
+    const entry = catalog[key];
+    return entry && typeof entry === 'object' && 'name' in entry ? (entry as TableSheet).name : '';
+  });
   let summaryKey = '';
   let summarySheet: TableSheet | null = null;
-  for (const [key, entry] of Object.entries(catalog)) {
-    if (!isSheetKey(key)) continue;
-    const sheet = entry as TableSheet;
-    if (isChronicleCompressionSheet(sheet.name, key)) {
-      summaryKey = key;
-      summarySheet = sheet;
-      break;
+  if (priorityKey) {
+    const sheet = catalog[priorityKey] as TableSheet;
+    // Master returns null when the priority winner is the outline sheet.
+    if (String(sheet?.name ?? '').trim() === '总体大纲') return null;
+    summaryKey = priorityKey;
+    summarySheet = sheet;
+  } else {
+    for (const key of sheetKeys) {
+      const sheet = catalog[key] as TableSheet;
+      if (sheet && isChronicleCompressionSheet(String(sheet.name ?? ''), key)) {
+        summaryKey = key;
+        summarySheet = sheet;
+        break;
+      }
     }
   }
   if (!summarySheet) return null;
@@ -1446,6 +1519,7 @@ export function listChronicleCompressionItems(): {
 
   const column = String(headers[columnIndex] ?? '');
   const codeIndex = normalized.findIndex((header: string) => header === '编码索引' || header === 'code_index');
+  const lockState = readChronicleFacadeLockState(summaryKey, summarySheet, column);
   const items: TokenSavingsItem[] = [];
   for (let i = 1; i < summarySheet.content.length; i += 1) {
     const row = summarySheet.content[i];
@@ -1454,7 +1528,10 @@ export function listChronicleCompressionItems(): {
     const original = row[columnIndex];
     if (!id.trim() || typeof original !== 'string' || !original.trim()) continue;
     const label = String(row[codeIndex] ?? '').trim() || `第 ${i} 条纪要`;
-    items.push({ id, label, original });
+    const locked = lockState.columnLocked || lockState.lockedRowIds.has(id.trim());
+    items.push(locked
+      ? { id, label, original, blocked: CHRONICLE_LOCKED_BLOCKED_REASON }
+      : { id, label, original });
   }
 
   return {
@@ -1496,6 +1573,14 @@ export async function replaceChronicleContentsIfUnchanged(
   const columnIndex = headers.findIndex((header: TableCellValue) => String(header ?? '') === scope.column);
   if (columnIndex <= 0) {
     throw new Error('纪要列已变更，已取消替换。');
+  }
+
+  // P0-12 write-back recheck (master re-lists locked items inside the
+  // replace transaction): a row locked after preview must never be written.
+  const writeLockState = readChronicleFacadeLockState(scope.sheetKey, sheet, scope.column);
+  if (writeLockState.columnLocked
+    || replacements.some(change => writeLockState.lockedRowIds.has(change.id.trim()))) {
+    throw new Error('纪要已锁定，已取消替换。');
   }
 
   const rowMap = new Map<string, TableCellValue[]>();
@@ -1619,12 +1704,18 @@ async function previewSingleTokenSavingsItem(
   // counting on top of the already-verified candidate text.
   let domainResult: Awaited<ReturnType<typeof previewTokenSavingsItemFromDomain>>;
   try {
+    const hostForTokens = bridge.runtime.services.host;
     domainResult = await previewTokenSavingsItemFromDomain({
       item: { id: item.id, label: item.label, original: item.original, blocked: item.blocked },
       source,
       aiGateway: bridge.runtime.services.ai,
       logger: getUiLogger(),
       signal,
+      // Always use the real host tokenizer when available (manual preview
+      // path) — the domain then compares REAL token counts, not chars.
+      ...(hostForTokens && typeof hostForTokens.getTokenCountAsync === 'function'
+        ? { host: hostForTokens }
+        : {}),
       ...(presets.compression.preset ? { compressionPresetOverride: presets.compression.preset } : {}),
       ...(presets.audit.preset ? { auditPresetOverride: presets.audit.preset } : {}),
     });
@@ -1640,11 +1731,19 @@ async function previewSingleTokenSavingsItem(
   }
 
   const candidateText = domainResult.candidate.text;
+  // Universal protection recheck (all sources, including chronicle).
+  if (getWorldbookCompressionBlockFromDomain('', candidateText) !== undefined) {
+    return { item, skipped: '没有通过复核的压缩结果' };
+  }
   const [beforeRes, afterRes] = await Promise.all([
     resolveTokenCount(item.original),
     resolveTokenCount(candidateText),
   ]);
-  if (afterRes.count >= beforeRes.count && candidateText.length >= item.original.length) {
+  // Master (`measureTextTokens_ACU`): reject unless the candidate uses
+  // STRICTLY fewer tokens. The old `after >= before && charLonger` check
+  // was dead code (the domain pipeline already guarantees char-shorter
+  // when no counter was injected), letting token-heavier candidates pass.
+  if (afterRes.count >= beforeRes.count || afterRes.count <= 0) {
     return { item, skipped: '未节省 Token' };
   }
   return {
@@ -2018,22 +2117,47 @@ export function getVectorPackRefsLive(chatId?: string, isolationKey?: string) {
 
 // ─── Checkpoint (full backup / restore) Facades ─────────────────────────────
 
+export interface TableCheckpointIntegrity {
+  readonly algorithm: 'fnv1a';
+  readonly payloadHash: string;
+}
+
 export interface TableCheckpointTemplateSnapshot {
   /** Active global template preset name at export time. */
   readonly presetName: string;
   /** Per-chat override preset name (`chatTemplateOverrides[chatId]`), if any. */
   readonly chatOverridePresetName: string | null;
-  /** Resolved active template JSON at export time (chat override aware). */
+  /**
+   * Resolved active template JSON at export time: the current chat's actual
+   * live catalog template structure (header-only sheets), falling back to
+   * the chat-scoped override preset, then the global active template.
+   */
   readonly templateJson: string;
+  /** Parsed template catalog (legacy files and parsed v3 templateJson). */
+  readonly data?: TableCatalog;
 }
 
 export interface TableCheckpointGuideSnapshot {
   /**
    * Per-isolation sheet guide stored in chat meta, when present. Legacy
-   * catalog-shaped guides (`guideSnapshot.data` / `internalSheetGuide`) are
-   * converted into this v3 meta guide at parse time.
+   * catalog-shaped guides (`guideSnapshot.data`) are converted into this
+   * v3 meta guide at parse time and also retained verbatim as `data`.
    */
   readonly guide: UdbV3ChatSheetGuide | null;
+  /** Raw legacy catalog-shaped guide, when the source file carried one. */
+  readonly data?: TableCatalog;
+}
+
+/** Legacy (`d681465c` `acu-table-checkpoint`) file shape accepted on import. */
+export interface LegacyTableCheckpointFile {
+  readonly format: typeof LEGACY_TABLE_CHECKPOINT_FORMAT;
+  readonly version: 1;
+  readonly createdAt: number;
+  readonly source: { readonly storageMode: 'native' | 'sqlite' };
+  readonly tableSnapshot: TableCatalog;
+  readonly templateSnapshot: { readonly data: TableCatalog; readonly presetName: string };
+  readonly guideSnapshot: { readonly data: TableCatalog };
+  readonly integrity: TableCheckpointIntegrity;
 }
 
 /**
@@ -2051,6 +2175,13 @@ export interface TableCheckpointFile {
   readonly catalog: TableCatalog;
   readonly templateSnapshot: TableCheckpointTemplateSnapshot;
   readonly guideSnapshot: TableCheckpointGuideSnapshot;
+  /**
+   * FNV-1a integrity over the canonical payload (master `payloadHash_ACU`).
+   * Optional in the type so internally reconstructed checkpoints (which are
+   * re-validated structurally at restore time) remain representable; files
+   * parsed from disk always carry a verified hash.
+   */
+  readonly integrity?: TableCheckpointIntegrity;
 }
 
 export interface TableCheckpointRestoreResult {
@@ -2088,6 +2219,286 @@ function cloneCatalog(catalog: TableCatalog): TableCatalog {
 
 function cloneCheckpointJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+// ─── Checkpoint integrity (master `payloadHash_ACU` / `hashUserInput_ACU`) ───
+
+function canonicalizeCheckpointValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeCheckpointValue);
+  if (!isRecordValue(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    out[key] = canonicalizeCheckpointValue(value[key]);
+  }
+  return out;
+}
+
+/**
+ * Verbatim port of master's production `hashUserInput_ACU`
+ * (`d681465c` shared/utils.ts): trim + CRLF normalization, then the
+ * shift-add FNV-1a multiply, rendered base-36.
+ */
+export function hashCheckpointUserInput(text: string): string {
+  if (!text) return '';
+  const normalized = String(text).trim().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+  }
+  return hash.toString(36);
+}
+
+/** Standard unsigned FNV-1a (imul) hex rendering used by some signers. */
+function fnv1aImulHex(text: string): string {
+  const normalized = String(text).trim().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash = Math.imul(hash ^ normalized.charCodeAt(i), 16777619);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+function checkpointPayloadHashVariants(payload: unknown): ReadonlySet<string> {
+  const canonical = JSON.stringify(canonicalizeCheckpointValue(payload));
+  return new Set([hashCheckpointUserInput(canonical), fnv1aImulHex(canonical)]);
+}
+
+/** Computes the master-style integrity hash for a checkpoint payload. */
+export function computeCheckpointPayloadHash(payload: unknown): string {
+  return hashCheckpointUserInput(JSON.stringify(canonicalizeCheckpointValue(payload)));
+}
+
+/** Alias for {@link computeCheckpointPayloadHash}. */
+export const computeTableCheckpointIntegrityHash = computeCheckpointPayloadHash;
+/** Alias for {@link computeCheckpointPayloadHash}. */
+export const hashTableCheckpointPayload = computeCheckpointPayloadHash;
+
+function toV3CheckpointPayload(checkpoint: Omit<TableCheckpointFile, 'integrity'>): Record<string, unknown> {
+  return {
+    format: checkpoint.format,
+    version: checkpoint.version,
+    exportedAt: checkpoint.exportedAt,
+    isolationKey: checkpoint.isolationKey,
+    chatId: checkpoint.chatId,
+    source: { storageMode: checkpoint.source.storageMode },
+    catalog: sheetsOnlyCatalog(checkpoint.catalog),
+    templateSnapshot: {
+      presetName: checkpoint.templateSnapshot.presetName,
+      chatOverridePresetName: checkpoint.templateSnapshot.chatOverridePresetName,
+      templateJson: checkpoint.templateSnapshot.templateJson,
+      ...(checkpoint.templateSnapshot.data !== undefined
+        ? { data: checkpoint.templateSnapshot.data }
+        : {}),
+    },
+    guideSnapshot: {
+      guide: checkpoint.guideSnapshot.guide,
+      ...(checkpoint.guideSnapshot.data !== undefined ? { data: checkpoint.guideSnapshot.data } : {}),
+    },
+  };
+}
+
+/** Signs a v3 checkpoint payload with the master FNV-1a integrity hash. */
+export function signTableCheckpointFile(
+  checkpoint: Omit<TableCheckpointFile, 'integrity'>,
+): TableCheckpointFile {
+  const payload = toV3CheckpointPayload(checkpoint);
+  return {
+    ...checkpoint,
+    integrity: { algorithm: 'fnv1a', payloadHash: computeCheckpointPayloadHash(payload) },
+  };
+}
+
+/** Alias for {@link signTableCheckpointFile}. */
+export const computeTableCheckpointIntegrity = signTableCheckpointFile;
+
+function readCheckpointIntegrity(raw: Record<string, unknown>): TableCheckpointIntegrity {
+  const integrity = raw['integrity'];
+  if (!isRecordValue(integrity)) {
+    throw new Error('Checkpoint 缺少完整性信息。');
+  }
+  if (integrity['algorithm'] !== 'fnv1a') {
+    throw new Error('不支持的完整性算法。');
+  }
+  const payloadHash = typeof integrity['payloadHash'] === 'string' ? integrity['payloadHash'] : '';
+  if (!payloadHash) {
+    throw new Error('Checkpoint 缺少完整性哈希。');
+  }
+  return { algorithm: 'fnv1a', payloadHash };
+}
+
+function verifyCheckpointIntegrity(
+  payloadHash: string,
+  payloadCandidates: readonly unknown[],
+): boolean {
+  for (const payload of payloadCandidates) {
+    if (checkpointPayloadHashVariants(payload).has(payloadHash)) return true;
+  }
+  return false;
+}
+
+function rawPayloadWithoutIntegrity(raw: Record<string, unknown>): Record<string, unknown> {
+  const { integrity: _integrity, ...payload } = raw;
+  return payload;
+}
+
+/**
+ * Canonical row validation mirroring master's
+ * `validateCanonicalCheckpointData_ACU`: header must start with `row_id`,
+ * every data row must match header width and carry a non-empty unique row_id.
+ */
+function assertCanonicalCheckpointCatalog(catalog: unknown, label: string): void {
+  if (!isRecordValue(catalog)) {
+    throw new Error(`${label} 必须是对象。`);
+  }
+  const entries = Object.entries(catalog).filter(([key]) => key.startsWith('sheet_'));
+  if (entries.length === 0) {
+    throw new Error(`${label} 至少需要一张 sheet_ 表。`);
+  }
+  for (const [sheetKey, sheet] of entries) {
+    if (!isRecordValue(sheet) || typeof sheet['name'] !== 'string' || !Array.isArray(sheet['content'])) {
+      throw new Error(`${label}.${sheetKey} 不是有效表格。`);
+    }
+    const content = sheet['content'] as unknown[];
+    const header = content[0];
+    if (!Array.isArray(header) || header.length === 0 || header[0] !== 'row_id') {
+      throw new Error(`${label}.${sheetKey} 表头不合法：首列必须是 row_id。`);
+    }
+    const rowIds = new Set<string>();
+    for (let rowIndex = 1; rowIndex < content.length; rowIndex += 1) {
+      const row = content[rowIndex];
+      if (!Array.isArray(row)) {
+        throw new Error(`${label}.${sheetKey} 第 ${rowIndex} 行不是有效行。`);
+      }
+      const rawRowId = row[0];
+      const rowId = rawRowId === null || rawRowId === undefined ? '' : String(rawRowId).trim();
+      if (!rowId) {
+        throw new Error(`${label}.${sheetKey} 第 ${rowIndex} 行 row_id 为空。`);
+      }
+      if (row.length !== header.length) {
+        throw new Error(`${label}.${sheetKey} 第 ${rowIndex} 行宽度与表头不一致（row_width_mismatch）。`);
+      }
+      if (rowIds.has(rowId)) {
+        throw new Error(`${label}.${sheetKey} 第 ${rowIndex} 行 row_id 重复：${rowId}。`);
+      }
+      rowIds.add(rowId);
+    }
+  }
+}
+
+function checkpointSheetKeys(catalog: Record<string, unknown>): string[] {
+  return Object.keys(catalog).filter(key => key.startsWith('sheet_')).sort();
+}
+
+function assertMatchingCheckpointSheetSchema(
+  left: unknown,
+  right: unknown,
+  sheetKey: string,
+  leftLabel: string,
+  rightLabel: string,
+): void {
+  const leftRecord = isRecordValue(left) ? left : {};
+  const rightRecord = isRecordValue(right) ? right : {};
+  const leftUid = String(leftRecord['uid'] || sheetKey);
+  const rightUid = String(rightRecord['uid'] || sheetKey);
+  if (leftUid !== rightUid) {
+    throw new Error(`${leftLabel}.${sheetKey} 与 ${rightLabel}.${sheetKey} 的 uid 不一致。`);
+  }
+  if (leftRecord['name'] !== rightRecord['name']) {
+    throw new Error(`${leftLabel}.${sheetKey} 与 ${rightLabel}.${sheetKey} 的名称不一致。`);
+  }
+  const leftHeader = Array.isArray(leftRecord['content']) ? (leftRecord['content'] as unknown[])[0] : undefined;
+  const rightHeader = Array.isArray(rightRecord['content']) ? (rightRecord['content'] as unknown[])[0] : undefined;
+  if (!Array.isArray(leftHeader) || !Array.isArray(rightHeader) || leftHeader.length !== rightHeader.length) {
+    throw new Error(`${leftLabel}.${sheetKey} 与 ${rightLabel}.${sheetKey} 的表头宽度不一致。`);
+  }
+  for (let i = 0; i < leftHeader.length; i += 1) {
+    if (leftHeader[i] !== rightHeader[i]) {
+      throw new Error(`${leftLabel}.${sheetKey} 与 ${rightLabel}.${sheetKey} 的第 ${i} 列表头不一致。`);
+    }
+  }
+}
+
+/**
+ * Schema consistency between catalog snapshots, mirroring master's
+ * `assertCheckpointSchemaConsistency_ACU`: template and guide must cover the
+ * same sheet set, every table sheet must exist in the template, and shared
+ * sheets must agree on uid/name/headers.
+ */
+function assertCheckpointSchemaConsistency(
+  tableCatalog: Record<string, unknown>,
+  templateCatalog: Record<string, unknown>,
+  guideCatalog: Record<string, unknown> | null,
+  labels: { readonly table: string; readonly template: string; readonly guide: string },
+): void {
+  if (guideCatalog) {
+    const templateKeys = checkpointSheetKeys(templateCatalog);
+    const guideKeys = checkpointSheetKeys(guideCatalog);
+    if (templateKeys.length !== guideKeys.length || templateKeys.some((key, i) => key !== guideKeys[i])) {
+      throw new Error(`${labels.template} 与 ${labels.guide} 的 sheet_ 集合不一致。`);
+    }
+    for (const key of templateKeys) {
+      assertMatchingCheckpointSheetSchema(templateCatalog[key], guideCatalog[key], key, labels.template, labels.guide);
+    }
+  }
+  const templateKeys = new Set(checkpointSheetKeys(templateCatalog));
+  for (const key of checkpointSheetKeys(tableCatalog)) {
+    if (!templateKeys.has(key)) {
+      throw new Error(`${labels.table}.${key} 在 ${labels.template} 中不存在。`);
+    }
+    assertMatchingCheckpointSheetSchema(tableCatalog[key], templateCatalog[key], key, labels.table, labels.template);
+  }
+}
+
+/**
+ * Repairs the historic `auto_merged` over-wide tail rows (master
+ * `repairLegacyAutoMergedRowTails_ACU`) in place on cloned catalogs. Returns
+ * true when any row was truncated. Callers verify integrity BEFORE this.
+ */
+function repairCheckpointAutoMergedTails(catalogs: readonly Record<string, unknown>[]): boolean {
+  let repaired = false;
+  for (const catalog of catalogs) {
+    for (const key of checkpointSheetKeys(catalog)) {
+      const sheet = catalog[key];
+      if (!isRecordValue(sheet) || !Array.isArray(sheet['content']) || !Array.isArray((sheet['content'] as unknown[])[0])) continue;
+      const content = sheet['content'] as unknown[][];
+      const width = (content[0] as unknown[]).length;
+      for (let i = 1; i < content.length; i += 1) {
+        const row = content[i];
+        if (Array.isArray(row) && row.length > width && row[row.length - 1] === 'auto_merged') {
+          content[i] = row.slice(0, width);
+          repaired = true;
+        }
+      }
+    }
+  }
+  return repaired;
+}
+
+function normalizeCheckpointCatalogClone(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecordValue(value)) {
+    throw new Error(`${label} 必须是对象。`);
+  }
+  const cloned = cloneCheckpointJson(value) as Record<string, unknown>;
+  const sheetKeys = checkpointSheetKeys(cloned);
+  if (sheetKeys.length === 0) {
+    throw new Error(`${label} 至少需要一张 sheet_ 表。`);
+  }
+  for (const key of sheetKeys) {
+    const sheet = cloned[key];
+    if (!isRecordValue(sheet) || typeof sheet['name'] !== 'string' || !Array.isArray(sheet['content']) || !Array.isArray((sheet['content'] as unknown[])[0])) {
+      throw new Error(`${label}.${key} 不是有效表格。`);
+    }
+  }
+  return cloned;
+}
+
+function sheetsOnlyCatalog(catalog: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of checkpointSheetKeys(catalog)) {
+    out[key] = catalog[key];
+  }
+  return out;
 }
 
 /**
@@ -2187,11 +2598,32 @@ function readChatOverridePresetName(chatId: string): string | null {
   return typeof override === 'string' && override.trim() ? override : null;
 }
 
+/** Header-only live template catalog derived from the current chat catalog. */
+function buildLiveTemplateCatalog(catalog: TableCatalog): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const mate = (catalog as unknown as Record<string, unknown>)['mate'];
+  if (isRecordValue(mate)) {
+    out['mate'] = cloneCheckpointJson(mate);
+  }
+  for (const { sheetKey, sheet } of getSortedSheets(catalog)) {
+    if (!isSheetKey(sheetKey)) continue;
+    const cloned = cloneCheckpointJson(sheet) as unknown as Record<string, unknown>;
+    const content = Array.isArray(sheet.content) ? sheet.content : [];
+    cloned['content'] = content.length > 0 && Array.isArray(content[0]) ? [[...content[0]]] : [['row_id']];
+    out[sheetKey] = cloned;
+  }
+  return out;
+}
+
 /**
  * Builds a FULL checkpoint of the current chat / isolation scope: catalog,
- * template snapshot (global preset + chat override + resolved template
- * JSON), and the per-isolation sheet guide from chat metadata. Returns
- * `null` when unbound or no catalog is loaded.
+ * template snapshot, and the per-isolation sheet guide from chat metadata.
+ * The template snapshot is the current chat's ACTUAL active template —
+ * live catalog header-only structure (which already reflects a chat-scoped
+ * override applied to this chat), falling back to the chat override preset
+ * JSON, then the global active template — never only the global preset
+ * (PR-22). The file carries a master-style FNV-1a `integrity` hash over the
+ * canonical payload. Returns `null` when unbound or no catalog is loaded.
  */
 export function buildTableCheckpoint(): TableCheckpointFile | null {
   const bridge = getUiBridge();
@@ -2204,130 +2636,352 @@ export function buildTableCheckpoint(): TableCheckpointFile | null {
   const isolationKey = settings.getActiveIsolationCode();
   const chatId = String(host.getChatId() ?? '');
   const chatOverridePresetName = readChatOverridePresetName(chatId);
+  const exportedAtMs = Date.now();
+  const exportedAt = new Date(exportedAtMs).toISOString();
   let guide: UdbV3ChatSheetGuide | null = null;
   try {
     guide = new UdbChatMetaStore().getSheetGuide(host.getChat(), isolationKey);
   } catch (error) {
     getUiLogger().warn('[ui-bridge] 读取指导表快照失败:', error);
   }
-  return {
+  const clonedCatalog = cloneCatalog(catalog);
+  if (!guide) {
+    try {
+      const liveSheets = getSortedSheets(clonedCatalog).filter(({ sheetKey }) => isSheetKey(sheetKey));
+      if (liveSheets.length > 0) {
+        guide = buildMetaGuideFromLegacyGuideCatalog(clonedCatalog, exportedAtMs);
+      }
+    } catch (error) {
+      getUiLogger().warn('[ui-bridge] 构建指导表快照失败:', error);
+    }
+  }
+  const liveTemplate = buildLiveTemplateCatalog(clonedCatalog);
+  const liveSheetCount = Object.keys(liveTemplate).filter(key => key.startsWith('sheet_')).length;
+  let templateJson = '';
+  if (liveSheetCount > 0) {
+    templateJson = JSON.stringify(liveTemplate);
+  } else if (chatOverridePresetName) {
+    const overridePreset = settings.listTemplatePresets().find(preset => preset.name === chatOverridePresetName);
+    if (overridePreset?.templateJson) templateJson = overridePreset.templateJson;
+  }
+  if (!templateJson) {
+    templateJson = settings.getActiveTemplateJson();
+  }
+  return signTableCheckpointFile({
     format: TABLE_CHECKPOINT_FORMAT,
     version: 1,
-    exportedAt: new Date().toISOString(),
+    exportedAt,
     isolationKey,
     chatId,
     source: { storageMode: 'sqlite' },
-    catalog: cloneCatalog(catalog),
+    catalog: clonedCatalog,
     templateSnapshot: {
       presetName: settings.getActiveProfile().activeTemplatePresetName ?? '',
       chatOverridePresetName,
-      templateJson: settings.getActiveTemplateJson(),
+      templateJson,
     },
     guideSnapshot: { guide },
+  });
+}
+
+function parseLegacyTableCheckpointFile(raw: Record<string, unknown>): TableCheckpointFile {
+  if (raw['version'] !== 1) {
+    throw new Error(`不支持的 Checkpoint 版本：${String(raw['version'])}。`);
+  }
+  const createdAt = raw['createdAt'];
+  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt <= 0) {
+    throw new Error('Checkpoint createdAt 无效。');
+  }
+  const source = raw['source'];
+  if (!isRecordValue(source) || (source['storageMode'] !== 'native' && source['storageMode'] !== 'sqlite')) {
+    throw new Error('Checkpoint 来源存储模式无效。');
+  }
+  const templateSnapshot = raw['templateSnapshot'];
+  const guideSnapshot = raw['guideSnapshot'];
+  if (!isRecordValue(templateSnapshot) || !isRecordValue(guideSnapshot)) {
+    throw new Error('Checkpoint 缺少模板、指导表或完整性信息。');
+  }
+  const integrity = readCheckpointIntegrity(raw);
+
+  const tableSnapshot = normalizeCheckpointCatalogClone(raw['tableSnapshot'], 'tableSnapshot');
+  const templateData = normalizeCheckpointCatalogClone(templateSnapshot['data'], 'templateSnapshot.data');
+  const guideDataRaw = guideSnapshot['data'];
+  if (!isRecordValue(guideDataRaw) || !Object.keys(guideDataRaw).some(key => key.startsWith('sheet_'))) {
+    throw new Error('guideSnapshot.data 不包含有效指导表。');
+  }
+  const guideData = normalizeCheckpointCatalogClone(guideDataRaw, 'guideSnapshot.data');
+
+  const presetName = typeof templateSnapshot['presetName'] === 'string' ? templateSnapshot['presetName'] : '';
+  const reconstructedPayload = {
+    format: LEGACY_TABLE_CHECKPOINT_FORMAT,
+    version: 1,
+    createdAt,
+    source: { storageMode: source['storageMode'] },
+    tableSnapshot,
+    templateSnapshot: { data: templateData, presetName },
+    guideSnapshot: { data: guideData },
   };
+  // Verify the file's own hash BEFORE repairing historic auto_merged tails,
+  // exactly like master; a tampered file must never be "repaired" into trust.
+  if (!verifyCheckpointIntegrity(integrity.payloadHash, [reconstructedPayload, rawPayloadWithoutIntegrity(raw)])) {
+    throw new Error('Checkpoint 完整性校验失败，文件可能已损坏或被篡改。');
+  }
+
+  repairCheckpointAutoMergedTails([tableSnapshot, templateData, guideData]);
+  assertCanonicalCheckpointCatalog(tableSnapshot, 'tableSnapshot');
+  assertCanonicalCheckpointCatalog(templateData, 'templateSnapshot.data');
+  assertCanonicalCheckpointCatalog(guideData, 'guideSnapshot.data');
+  assertCheckpointSchemaConsistency(tableSnapshot, templateData, guideData, {
+    table: 'tableSnapshot',
+    template: 'templateSnapshot.data',
+    guide: 'guideSnapshot.data',
+  });
+
+  const guide = buildMetaGuideFromLegacyGuideCatalog(guideData as TableCatalog, createdAt);
+  return signTableCheckpointFile({
+    format: TABLE_CHECKPOINT_FORMAT,
+    version: 1,
+    exportedAt: new Date(createdAt).toISOString(),
+    isolationKey: typeof raw['isolationKey'] === 'string' ? raw['isolationKey'] : '',
+    chatId: typeof raw['chatId'] === 'string' ? raw['chatId'] : '',
+    source: { storageMode: 'sqlite' },
+    catalog: sheetsOnlyCatalog(tableSnapshot) as TableCatalog,
+    templateSnapshot: {
+      presetName,
+      chatOverridePresetName: null,
+      templateJson: '',
+      data: cloneCheckpointJson(templateData) as TableCatalog,
+    },
+    guideSnapshot: { guide, data: cloneCheckpointJson(guideData) as TableCatalog },
+  });
+}
+
+function parseV3TableCheckpointFile(raw: Record<string, unknown>): TableCheckpointFile {
+  if (raw['version'] !== 1) {
+    throw new Error(`不支持的 Checkpoint 版本：${String(raw['version'])}。`);
+  }
+  const integrity = readCheckpointIntegrity(raw);
+
+  const catalog = normalizeCheckpointCatalogClone(raw['catalog'], 'catalog');
+
+  const templateSnapshot = raw['templateSnapshot'];
+  if (!isRecordValue(templateSnapshot)) {
+    throw new Error('Checkpoint 缺少模板信息。');
+  }
+  const templateJson = typeof templateSnapshot['templateJson'] === 'string' ? templateSnapshot['templateJson'] : '';
+  if (!templateJson.trim()) {
+    throw new Error('Checkpoint templateSnapshot.templateJson 无效。');
+  }
+  let parsedTemplate: unknown;
+  try {
+    parsedTemplate = JSON.parse(templateJson) as unknown;
+  } catch {
+    throw new Error('Checkpoint templateSnapshot.templateJson 不是有效 JSON。');
+  }
+  const templateData = normalizeCheckpointCatalogClone(parsedTemplate, 'templateSnapshot.data');
+
+  const guideSnapshot = raw['guideSnapshot'];
+  if (!isRecordValue(guideSnapshot)) {
+    throw new Error('Checkpoint 缺少指导表信息。');
+  }
+  let guide: UdbV3ChatSheetGuide | null = null;
+  let guideData: TableCatalog | undefined;
+  const rawGuide = guideSnapshot['guide'];
+  if (rawGuide !== null && rawGuide !== undefined) {
+    if (!isRecordValue(rawGuide) || !Array.isArray(rawGuide['sheets'])) {
+      throw new Error('Checkpoint guideSnapshot.guide 无效。');
+    }
+    guide = cloneCheckpointJson(rawGuide) as unknown as UdbV3ChatSheetGuide;
+  }
+  if (guideSnapshot['data'] !== undefined) {
+    const normalizedGuideData = normalizeCheckpointCatalogClone(guideSnapshot['data'], 'guideSnapshot.data');
+    guideData = normalizedGuideData as TableCatalog;
+    if (!guide) {
+      const exportedAtForGuide = typeof raw['exportedAt'] === 'number' && Number.isFinite(raw['exportedAt'] as number)
+        ? (raw['exportedAt'] as number)
+        : Date.now();
+      guide = readMetaGuideCandidate(normalizedGuideData, 'guideSnapshot.data', exportedAtForGuide);
+    }
+  }
+
+  const exportedAtRaw = raw['exportedAt'];
+  let exportedAt = '';
+  if (typeof exportedAtRaw === 'string' && Number.isFinite(Date.parse(exportedAtRaw))) {
+    exportedAt = exportedAtRaw;
+  } else if (typeof exportedAtRaw === 'number' && Number.isFinite(exportedAtRaw) && exportedAtRaw > 0) {
+    exportedAt = new Date(exportedAtRaw).toISOString();
+  } else {
+    throw new Error('Checkpoint exportedAt 无效。');
+  }
+
+  const source = raw['source'];
+  if (source !== undefined
+    && (!isRecordValue(source) || (source['storageMode'] !== 'native' && source['storageMode'] !== 'sqlite'))) {
+    throw new Error('Checkpoint 来源存储模式无效。');
+  }
+
+  assertCanonicalCheckpointCatalog(catalog, 'catalog');
+  assertCanonicalCheckpointCatalog(templateData, 'templateSnapshot.data');
+  assertCheckpointSchemaConsistency(
+    sheetsOnlyCatalog(catalog),
+    templateData,
+    null,
+    { table: 'catalog', template: 'templateSnapshot.data', guide: 'guideSnapshot.data' },
+  );
+
+  const presetName = typeof templateSnapshot['presetName'] === 'string' ? templateSnapshot['presetName'] : '';
+  const overrideRaw = templateSnapshot['chatOverridePresetName'];
+  const chatOverridePresetName = typeof overrideRaw === 'string' && overrideRaw.trim() ? overrideRaw : null;
+
+  const unsigned: Omit<TableCheckpointFile, 'integrity'> = {
+    format: TABLE_CHECKPOINT_FORMAT,
+    version: 1,
+    exportedAt,
+    isolationKey: typeof raw['isolationKey'] === 'string' ? raw['isolationKey'] : '',
+    chatId: typeof raw['chatId'] === 'string' ? raw['chatId'] : '',
+    source: { storageMode: 'sqlite' },
+    catalog: sheetsOnlyCatalog(catalog) as TableCatalog,
+    templateSnapshot: {
+      presetName,
+      chatOverridePresetName,
+      templateJson,
+      data: cloneCheckpointJson(templateData) as TableCatalog,
+    },
+    guideSnapshot: {
+      guide,
+      ...(guideData !== undefined ? { data: guideData } : {}),
+    },
+  };
+  const unsignedWithoutTemplateData: Omit<TableCheckpointFile, 'integrity'> = {
+    ...unsigned,
+    templateSnapshot: {
+      presetName,
+      chatOverridePresetName,
+      templateJson,
+    },
+  };
+  if (!verifyCheckpointIntegrity(integrity.payloadHash, [
+    rawPayloadWithoutIntegrity(raw),
+    toV3CheckpointPayload(unsigned),
+    toV3CheckpointPayload(unsignedWithoutTemplateData),
+  ])) {
+    throw new Error('Checkpoint 完整性校验失败，文件可能已损坏或被篡改。');
+  }
+  // Re-sign the normalized payload so downstream restore verification is
+  // over exactly the object handed out here (master re-signs after repair).
+  return signTableCheckpointFile(unsigned);
 }
 
 /**
- * Parses and normalizes any supported checkpoint payload:
- * - current v3 full checkpoints (`udb_v3_checkpoint` with `catalog`), and
- * - legacy pre-rewrite checkpoints (`acu-table-checkpoint` with
- *   `tableSnapshot` / `templateSnapshot` / `guideSnapshot.data`),
- * - bare catalogs / `{ catalog }` / `{ data }` wrappers (older v3 exports).
- * Throws a descriptive `Error` for anything else. Pure: needs no bridge.
+ * STRICT checkpoint import parser (P0-16). Accepts only:
+ * - legacy `d681465c` checkpoints (`acu-table-checkpoint`, v1, native/sqlite)
+ *   with a verified FNV-1a integrity hash, canonical rows, and
+ *   template/guide/table schema consistency; and
+ * - current v3 checkpoints (`udb_v3_checkpoint`, v1) with a verified
+ *   integrity hash, canonical catalog rows, and a template snapshot that
+ *   covers every catalog sheet.
+ * Plain template JSONs, bare `{ sheet_*: … }` fragments, `{ catalog }`
+ * wrappers, wrong format/version files, and corrupted or integrity-
+ * mismatched files are all REJECTED here — before any restore/purge can
+ * run. Throws a descriptive `Error`. Pure: needs no bridge.
  */
 export function parseTableCheckpointFile(raw: unknown): TableCheckpointFile {
   assertSafeCheckpointValue(raw, '$');
   if (!isRecordValue(raw)) {
     throw new Error('Checkpoint 文件必须是 JSON 对象。');
   }
+  const format = raw['format'];
+  if (format === LEGACY_TABLE_CHECKPOINT_FORMAT) {
+    return parseLegacyTableCheckpointFile(raw);
+  }
+  if (format === TABLE_CHECKPOINT_FORMAT) {
+    return parseV3TableCheckpointFile(raw);
+  }
+  throw new Error('不支持的 Checkpoint 格式。');
+}
 
-  const isLegacy = raw['format'] === LEGACY_TABLE_CHECKPOINT_FORMAT;
-  const rawCatalog = isLegacy
-    ? raw['tableSnapshot']
-    : (raw['catalog'] ?? raw['data'] ?? raw);
-  const catalogEntries = readSheetEntries(rawCatalog, isLegacy ? 'tableSnapshot' : 'catalog');
-  const catalog: Record<string, unknown> = {};
-  for (const [sheetKey, sheet] of catalogEntries) {
-    catalog[sheetKey] = sheet;
+/**
+ * Strict validator alias for {@link parseTableCheckpointFile}: returns the
+ * normalized, integrity-verified checkpoint or throws. Import flows must
+ * run this (via the parser) before any purge/restore step.
+ */
+export function validateTableCheckpointFile(raw: unknown): TableCheckpointFile {
+  return parseTableCheckpointFile(raw);
+}
+
+/** True when `raw` is a strictly valid checkpoint file (see parser). */
+export function isValidTableCheckpointFile(raw: unknown): boolean {
+  try {
+    parseTableCheckpointFile(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Restore-time guard, evaluated BEFORE `purgeChatData()` can run: the
+ * checkpoint must carry a supported format/version and a canonical catalog,
+ * its template (when present) must cover the catalog, and an integrity hash
+ * — when present on an internally reconstructed checkpoint — must verify.
+ * Legacy-format objects are normalized through the strict parser first.
+ */
+function assertRestorableTableCheckpoint(checkpoint: TableCheckpointFile): TableCheckpointFile {
+  if (!isRecordValue(checkpoint)) {
+    throw new Error('Checkpoint 文件必须是 JSON 对象。');
+  }
+  const format = (checkpoint as Record<string, unknown>)['format'];
+  if (format === LEGACY_TABLE_CHECKPOINT_FORMAT) {
+    return parseTableCheckpointFile(checkpoint);
+  }
+  if (format !== TABLE_CHECKPOINT_FORMAT) {
+    throw new Error('不支持的 Checkpoint 格式。');
+  }
+  if (checkpoint.version !== 1) {
+    throw new Error(`不支持的 Checkpoint 版本：${String(checkpoint.version)}。`);
+  }
+  assertCanonicalCheckpointCatalog(checkpoint.catalog as Record<string, unknown>, 'catalog');
+  if (!isRecordValue(checkpoint.templateSnapshot)) {
+    throw new Error('Checkpoint 缺少模板信息。');
+  }
+  if (!isRecordValue(checkpoint.guideSnapshot)) {
+    throw new Error('Checkpoint 缺少指导表信息。');
   }
 
-  let presetName = '';
-  let chatOverridePresetName: string | null = null;
-  let templateJson = '';
-  let guide: UdbV3ChatSheetGuide | null = null;
-
-  const templateSnapshot = raw['templateSnapshot'];
-  if (isRecordValue(templateSnapshot)) {
-    if (typeof templateSnapshot['presetName'] === 'string') {
-      presetName = templateSnapshot['presetName'];
+  const templateSnapshot = checkpoint.templateSnapshot;
+  let templateCatalog: Record<string, unknown> | null = null;
+  if (templateSnapshot?.data !== undefined) {
+    templateCatalog = normalizeCheckpointCatalogClone(templateSnapshot.data, 'templateSnapshot.data');
+  } else if (typeof templateSnapshot?.templateJson === 'string' && templateSnapshot.templateJson.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(templateSnapshot.templateJson) as unknown;
+    } catch {
+      throw new Error('Checkpoint templateSnapshot.templateJson 不是有效 JSON。');
     }
-    const override = templateSnapshot['chatOverridePresetName'];
-    chatOverridePresetName = typeof override === 'string' && override.trim() ? override : null;
-    if (typeof templateSnapshot['templateJson'] === 'string') {
-      templateJson = templateSnapshot['templateJson'];
-    }
-    // Legacy templateSnapshot.data is a catalog-shaped template; its sheet
-    // set must at least cover every restored sheet key.
-    const legacyTemplateData = templateSnapshot['data'];
-    if (legacyTemplateData !== undefined) {
-      const templateKeys = new Set(readSheetEntries(legacyTemplateData, 'templateSnapshot.data').map(([key]) => key));
-      for (const [sheetKey] of catalogEntries) {
-        if (!templateKeys.has(sheetKey)) {
-          throw new Error(`Checkpoint templateSnapshot.data.${sheetKey} 不存在，模板与数据表不一致。`);
-        }
-      }
-    }
+    templateCatalog = normalizeCheckpointCatalogClone(parsed, 'templateSnapshot.data');
+  }
+  if (templateCatalog) {
+    assertCanonicalCheckpointCatalog(templateCatalog, 'templateSnapshot.data');
+    assertCheckpointSchemaConsistency(
+      sheetsOnlyCatalog(checkpoint.catalog as Record<string, unknown>),
+      templateCatalog,
+      null,
+      { table: 'catalog', template: 'templateSnapshot.data', guide: 'guideSnapshot.data' },
+    );
   }
 
-  const sourceRecord = isRecordValue(raw['source']) ? raw['source'] : {};
-  const exportedAtRaw = raw['exportedAt'] ?? raw['createdAt'];
-  const exportedAt = typeof exportedAtRaw === 'string'
-    ? exportedAtRaw
-    : (typeof exportedAtRaw === 'number' && Number.isFinite(exportedAtRaw)
-      ? new Date(exportedAtRaw).toISOString()
-      : new Date().toISOString());
-  const exportedAtMs = Number.isFinite(Date.parse(exportedAt)) ? Date.parse(exportedAt) : Date.now();
-
-  const guideSnapshot = raw['guideSnapshot'];
-  if (isRecordValue(guideSnapshot)) {
-    const rawGuide = guideSnapshot['guide'];
-    if (isRecordValue(rawGuide) && Array.isArray(rawGuide['sheets'])) {
-      guide = rawGuide as unknown as UdbV3ChatSheetGuide;
-    }
-    // Legacy guideSnapshot.data (catalog-shaped guide): convert it into
-    // the v3 meta guide so a restored chat keeps its blank guide table.
-    // An explicit v3 guide above still wins; malformed legacy data throws.
-    if (guideSnapshot['data'] !== undefined) {
-      const converted = readMetaGuideCandidate(guideSnapshot['data'], 'guideSnapshot.data', exportedAtMs);
-      if (!converted) {
-        throw new Error('guideSnapshot.data 必须是对象。');
-      }
-      guide ??= converted;
-    }
-    if (!guide && guideSnapshot['internalSheetGuide'] !== undefined) {
-      guide = readMetaGuideCandidate(
-        guideSnapshot['internalSheetGuide'],
-        'guideSnapshot.internalSheetGuide',
-        exportedAtMs,
-      );
+  if (checkpoint.integrity !== undefined) {
+    const integrity = readCheckpointIntegrity(checkpoint as unknown as Record<string, unknown>);
+    const rawRecord = checkpoint as unknown as Record<string, unknown>;
+    if (!verifyCheckpointIntegrity(integrity.payloadHash, [
+      toV3CheckpointPayload(checkpoint),
+      rawPayloadWithoutIntegrity(rawRecord),
+    ])) {
+      throw new Error('Checkpoint 完整性校验失败，文件可能已损坏或被篡改。');
     }
   }
-  // Top-level legacy `internalSheetGuide` (v3-shaped or catalog-shaped).
-  if (!guide && raw['internalSheetGuide'] !== undefined) {
-    guide = readMetaGuideCandidate(raw['internalSheetGuide'], 'internalSheetGuide', exportedAtMs);
-  }
-
-  return {
-    format: TABLE_CHECKPOINT_FORMAT,
-    version: 1,
-    exportedAt,
-    isolationKey: typeof raw['isolationKey'] === 'string' ? raw['isolationKey'] : '',
-    chatId: typeof raw['chatId'] === 'string' ? raw['chatId'] : '',
-    source: { storageMode: sourceRecord['storageMode'] === 'native' ? 'sqlite' : 'sqlite' },
-    catalog: catalog as TableCatalog,
-    templateSnapshot: { presetName, chatOverridePresetName, templateJson },
-    guideSnapshot: { guide },
-  };
+  return checkpoint;
 }
 
 interface CheckpointTableDomain {
@@ -2344,13 +2998,16 @@ async function replaceCatalogViaFacade(
 ): Promise<void> {
   if (typeof table.purgeChatData === 'function') {
     await table.purgeChatData();
-  } else {
-    const existing = table.getCatalog();
-    if (existing) {
-      for (const { sheetKey } of getSortedSheets(existing)) {
-        if (isSheetKey(sheetKey)) {
-          await table.dropSheet(sheetKey, messageIndex);
-        }
+  }
+  // P0-02/P0-15: `purgeChatData()` may re-materialize the active default
+  // template sheets into memory/SQLite; drop any sheet not present in the
+  // incoming checkpoint so restore produces the exact checkpoint sheet set.
+  const targetKeys = new Set(entries.map(([key]) => key));
+  const existing = table.getCatalog();
+  if (existing) {
+    for (const { sheetKey } of getSortedSheets(existing)) {
+      if (isSheetKey(sheetKey) && !targetKeys.has(sheetKey)) {
+        await table.dropSheet(sheetKey, messageIndex);
       }
     }
   }
@@ -2388,11 +3045,15 @@ export async function restoreTableCheckpointFile(
   const host = bridge.runtime.services.host;
   const activeCode = settings.getActiveIsolationCode();
   const chatId = String(host.getChatId() ?? '');
-  const entries = readSheetEntries(checkpoint.catalog, 'catalog');
+  // Strict restore-time validation BEFORE any purge can run (P0-16): format,
+  // version, canonical rows, template coverage, and integrity (when present
+  // on this checkpoint object) are all verified up front.
+  const effectiveCheckpoint: TableCheckpointFile = assertRestorableTableCheckpoint(checkpoint);
+  const entries = readSheetEntries(effectiveCheckpoint.catalog, 'catalog');
 
   const previousCatalog = table.getCatalog() ? cloneCatalog(table.getCatalog() as TableCatalog) : null;
   const previousOverride = readChatOverridePresetName(chatId);
-  const overrideToRestore = checkpoint.templateSnapshot.chatOverridePresetName ?? previousOverride;
+  const overrideToRestore = effectiveCheckpoint.templateSnapshot.chatOverridePresetName ?? previousOverride;
 
   let templateRestored = false;
   let guideRestored = false;
@@ -2434,7 +3095,7 @@ export async function restoreTableCheckpointFile(
       }
     }
 
-    const guide = checkpoint.guideSnapshot.guide;
+    const guide = effectiveCheckpoint.guideSnapshot.guide;
     if (guide && chatId) {
       const metaStore = new UdbChatMetaStore();
       const chatRecord = host.getChat() as ChatMessageRecord[];

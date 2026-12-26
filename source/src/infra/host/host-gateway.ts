@@ -550,6 +550,46 @@ export class TauriTavernHostGateway implements IHostGateway {
   private lastRealSaveAt = 0;
   private disposed = false;
 
+  // P0-14: 120s watchdog + page-lifecycle flush for coalesced saves.
+  private saveWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveRetryCount = 0;
+  private lifecycleHooksInstalled = false;
+  private lifecycleWindow: Record<string, unknown> | null = null;
+  private lifecycleDocument: Record<string, unknown> | null = null;
+  private lifecycleVisibilityTarget: Record<string, unknown> | null = null;
+
+  private readonly onPageHideBound = (): void => {
+    void this.flushOnPageHidden('pagehide');
+  };
+
+  private readonly onVisibilityChangeBound = (): void => {
+    const doc = this.lifecycleDocument;
+    if (doc && doc['visibilityState'] === 'hidden') {
+      void this.flushOnPageHidden('visibilitychange');
+    }
+  };
+
+  private readonly onBeforeUnloadBound = (event: unknown): void => {
+    if (this.disposed || !this.hasDirtySave()) return;
+    if (!this.keepDirtyIfSameChat('page close')) return;
+    void this.flushCoalescedSave();
+    if (isRecord(event)) {
+      const preventDefault = getFn(event, 'preventDefault');
+      if (preventDefault) {
+        try {
+          preventDefault.call(event);
+        } catch {
+          // Ignore: the flush is already in flight.
+        }
+      }
+      try {
+        event['returnValue'] = true;
+      } catch {
+        // Ignore: read-only event objects in some hosts.
+      }
+    }
+  };
+
   private readonly postChatSaveListeners = new Set<(persisted: boolean) => void>();
   private readonly hostEventCleanups = new Set<() => void>();
 
@@ -985,6 +1025,108 @@ export class TauriTavernHostGateway implements IHostGateway {
       this.dirtyChatKey = key;
     }
     this.dirtySeq += 1;
+    this.ensureSaveLifecycleHooks();
+  }
+
+  private addLifecycleListener(
+    target: Record<string, unknown> | null,
+    eventName: string,
+    handler: (event: unknown) => void,
+  ): boolean {
+    const add = getFn(target, 'addEventListener');
+    if (!target || !add) return false;
+    try {
+      add.call(target, eventName, handler);
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        `[HostGateway] Failed to register "${eventName}" save-flush listener:`,
+        errorMessage(error),
+      );
+      return false;
+    }
+  }
+
+  private removeLifecycleListener(
+    target: Record<string, unknown> | null,
+    eventName: string,
+    handler: (event: unknown) => void,
+  ): void {
+    const remove = getFn(target, 'removeEventListener');
+    if (!target || !remove) return;
+    try {
+      remove.call(target, eventName, handler);
+    } catch (error) {
+      this.logger.warn(
+        `[HostGateway] Failed to unregister "${eventName}" save-flush listener:`,
+        errorMessage(error),
+      );
+    }
+  }
+
+  private ensureSaveLifecycleHooks(): void {
+    if (this.disposed || this.lifecycleHooksInstalled) return;
+    const win = this.resolveWindow();
+    if (!win) return;
+    const docRaw = win['document'];
+    const doc = isRecord(docRaw) ? docRaw : null;
+    const visibilityTarget = doc && getFn(doc, 'addEventListener') ? doc : win;
+    let installed = false;
+    installed = this.addLifecycleListener(win, 'pagehide', this.onPageHideBound) || installed;
+    installed = this.addLifecycleListener(win, 'beforeunload', this.onBeforeUnloadBound) || installed;
+    installed =
+      this.addLifecycleListener(visibilityTarget, 'visibilitychange', this.onVisibilityChangeBound) ||
+      installed;
+    if (installed) {
+      this.lifecycleHooksInstalled = true;
+      this.lifecycleWindow = win;
+      this.lifecycleDocument = doc;
+      this.lifecycleVisibilityTarget = visibilityTarget;
+    }
+  }
+
+  private removeSaveLifecycleHooks(): void {
+    if (!this.lifecycleHooksInstalled) return;
+    this.lifecycleHooksInstalled = false;
+    const win = this.lifecycleWindow;
+    const visibilityTarget = this.lifecycleVisibilityTarget;
+    this.lifecycleWindow = null;
+    this.lifecycleDocument = null;
+    this.lifecycleVisibilityTarget = null;
+    this.removeLifecycleListener(win, 'pagehide', this.onPageHideBound);
+    this.removeLifecycleListener(win, 'beforeunload', this.onBeforeUnloadBound);
+    this.removeLifecycleListener(visibilityTarget, 'visibilitychange', this.onVisibilityChangeBound);
+  }
+
+  private clearSaveWatchdog(): void {
+    if (this.saveWatchdogTimer !== null) {
+      clearTimeout(this.saveWatchdogTimer);
+      this.saveWatchdogTimer = null;
+    }
+  }
+
+  private armSaveWatchdog(delayMs?: number): void {
+    if (this.disposed || this.saveWatchdogTimer !== null) return;
+    const computed =
+      delayMs ?? Math.max(0, this.lastRealSaveAt + this.coalesceDeferMaxMs - this.clock.now());
+    this.saveWatchdogTimer = setTimeout(() => {
+      this.saveWatchdogTimer = null;
+      void this.flushCoalescedSave();
+    }, Math.max(0, computed));
+  }
+
+  private armSaveRetryWatchdog(): void {
+    if (this.disposed || !this.hasDirtySave()) return;
+    this.saveRetryCount = Math.min(3, this.saveRetryCount + 1);
+    const retryDelay = Math.min(this.coalesceDeferMaxMs, 5000 * this.saveRetryCount);
+    this.clearSaveWatchdog();
+    this.armSaveWatchdog(retryDelay);
+  }
+
+  private async flushOnPageHidden(reason: 'pagehide' | 'visibilitychange'): Promise<void> {
+    if (this.disposed || (!this.hasDirtySave() && !this.inFlightSave)) return;
+    this.logger.info(`[HostGateway] Page ${reason} detected; flushing pending coalesced chat save.`);
+    await this.flushCoalescedSave();
   }
 
   private keepDirtyIfSameChat(scene: string): boolean {
@@ -1050,6 +1192,14 @@ export class TauriTavernHostGateway implements IHostGateway {
           break;
         }
       }
+      if (lastOk && !this.hasDirtySave()) {
+        this.saveRetryCount = 0;
+        this.clearSaveWatchdog();
+      } else if (this.hasDirtySave()) {
+        // P0-14: a failed flush keeps the dirty state and retries on the
+        // watchdog instead of silently reporting success.
+        this.armSaveRetryWatchdog();
+      }
       return lastOk;
     })();
     this.inFlightSave = task;
@@ -1061,18 +1211,29 @@ export class TauriTavernHostGateway implements IHostGateway {
     return task;
   }
 
-  private async flushCoalescedSave(): Promise<void> {
+  private async flushCoalescedSave(): Promise<boolean> {
     if (this.inFlightSave) {
       await this.inFlightSave;
     }
-    if (!this.hasDirtySave()) return;
-    if (!this.keepDirtyIfSameChat('coalesced window close')) return;
-    await this.runCoalescedSaveLoop();
+    if (!this.hasDirtySave()) return true;
+    if (!this.keepDirtyIfSameChat('coalesced window close')) return false;
+    return this.runCoalescedSaveLoop();
+  }
+
+  /** Whether coalesced changes are still waiting for a successful host save. */
+  hasPendingCoalescedChatSave(): boolean {
+    return this.hasDirtySave();
+  }
+
+  /** Flushes any pending coalesced save now; resolves false (dirty kept) on host failure. */
+  async flushCoalescedChatSave(): Promise<boolean> {
+    return this.flushCoalescedSave();
   }
 
   beginCoalescedSaveWindow(): () => Promise<void> {
     if (this.coalesceDepth === 0) {
       this.lastRealSaveAt = Math.max(this.lastRealSaveAt, this.clock.now());
+      this.ensureSaveLifecycleHooks();
     }
     this.coalesceDepth += 1;
     let closed = false;
@@ -1098,18 +1259,24 @@ export class TauriTavernHostGateway implements IHostGateway {
 
   async saveChat(options?: SaveChatOptions): Promise<boolean> {
     const ctx = this.resolveContext();
+    // Mark dirty first: even when the host save is unavailable right now the
+    // pending change stays dirty so lifecycle/watchdog flushes can retry,
+    // and this call reports failure instead of false success (P0-14).
+    this.markDirtySave();
     if (!getFn(ctx, 'saveChat')) {
       this.logger.warn('[HostGateway] saveChat is unavailable, skipping.');
       return false;
     }
-
-    this.markDirtySave();
 
     const immediate = options?.immediate === true;
     const withinWindow = this.coalesceDepth > 0;
     const withinDeferBudget = this.clock.now() - this.lastRealSaveAt < this.coalesceDeferMaxMs;
 
     if (!immediate && withinWindow && withinDeferBudget) {
+      // Deferred: accepted into the window, but the 120s watchdog (and
+      // pagehide/visibilitychange/beforeunload hooks) guarantee the flush;
+      // the window closer reports the real outcome via dirty state.
+      this.armSaveWatchdog();
       this.notifyPostChatSave(false);
       return true;
     }
@@ -1285,6 +1452,9 @@ export class TauriTavernHostGateway implements IHostGateway {
     }
     this.postChatSaveListeners.clear();
     this.coalesceDepth = 0;
+    this.clearSaveWatchdog();
+    this.removeSaveLifecycleHooks();
+    this.saveRetryCount = 0;
     this.clearDirtySave();
   }
 

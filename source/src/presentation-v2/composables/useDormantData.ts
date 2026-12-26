@@ -5,9 +5,14 @@
  * a sheet that appears in earlier frames (snapshot or delta-added) but is
  * absent from the current catalog was dropped by a template switch or a
  * deletion and its data still lives in the older frames. The restore
- * snapshot is the latest full sheet known from a snapshot/added frame;
- * sheets only ever seen as row deltas cannot be faithfully restored and
- * are reported as integrity issues instead of being silently skipped.
+ * snapshot starts from the latest full sheet known from a snapshot/added
+ * frame and then replays every later per-sheet delta (`upsertRows`,
+ * `deleteRowIds`, `rowOrder`, `metaPatch`) onto it (master
+ * `dormant-data-service` parity), so waking a dormant table recovers its
+ * LATEST rows instead of a snapshot up to a dozen deltas behind. Sheets
+ * only ever seen as row deltas (no full sheet to replay onto) cannot be
+ * faithfully restored and are reported as integrity issues instead of
+ * being silently skipped.
  * Dormant columns come from `hiddenPhysicalColumns` on live sheets.
  */
 import { computed, ref } from 'vue';
@@ -17,11 +22,14 @@ import {
 } from '../../core/sheet-identity';
 import { deepCloneSheet, getSortedSheets, isSheetKey, type TableCatalog, type TableSheet } from '../../core/table-model';
 import {
+  applyDeltaToCatalog,
   decodeCatalogCompact,
   UDB_V3_MESSAGE_FIELD,
   type UdbV3CompactSheet,
+  type UdbV3SheetDelta,
   type UdbV3SlotFrame,
 } from '../../infra/persistence';
+import { UdbChatMetaStore } from '../../infra/persistence/chat-meta-store';
 import { getUiBridge } from '../../ui-bridge/runtime-context';
 import { getSheetColumnProjection } from '../../ui-bridge/v3-facades';
 import { useDialogStore } from '../stores/dialog-store';
@@ -72,18 +80,22 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function minimalCatalogMate(): TableCatalog['mate'] {
+  return {
+    type: 'chatSheets',
+    version: 1,
+    updateConfigUiSentinel: -1,
+    globalInjectionConfig: {
+      readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+      wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+    },
+  };
+}
+
 function decodeStandaloneSheet(compact: UdbV3CompactSheet): TableSheet | null {
   try {
     const catalog = decodeCatalogCompact({
-      mate: {
-        type: 'chatSheets',
-        version: 1,
-        updateConfigUiSentinel: -1,
-        globalInjectionConfig: {
-          readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
-          wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
-        },
-      },
+      mate: minimalCatalogMate(),
       sheets: [compact],
     });
     const sheet = catalog[compact.sheetKey];
@@ -103,6 +115,94 @@ function readSlotFrame(message: unknown, isolationKey: string): UdbV3SlotFrame |
     return raw as unknown as UdbV3SlotFrame;
   }
   return null;
+}
+
+/**
+ * Replays one per-sheet delta onto a dormant table's last full snapshot
+ * using the shared codec applier, so row upserts/deletes/reorders and
+ * `metaPatch` changes (name, orderNo, source/update/export config) land
+ * on the restore snapshot exactly as they landed on the live catalog.
+ * Returns the pre-delta snapshot unchanged when no full sheet exists yet
+ * (delta-only sheets stay unrestorable and surface as integrity issues).
+ */
+function applySheetDeltaToSnapshot(sheet: TableSheet | null, delta: UdbV3SheetDelta): TableSheet | null {
+  if (!sheet || !isSheetKey(delta.sheetKey)) return sheet;
+  try {
+    const single: TableCatalog = {
+      mate: minimalCatalogMate(),
+      [delta.sheetKey]: deepCloneSheet(sheet),
+    };
+    const next = applyDeltaToCatalog(single, { sheets: [delta] });
+    const updated = next[delta.sheetKey];
+    if (!updated || typeof updated !== 'object' || !('content' in updated)) return sheet;
+    return deepCloneSheet(updated as TableSheet);
+  } catch {
+    return sheet;
+  }
+}
+
+function presetNameFromUnknownRecord(value: unknown): string | undefined {
+  if (!isPlainRecord(value)) return undefined;
+  for (const key of ['presetName', 'name', 'templatePresetName']) {
+    const raw = value[key];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  return undefined;
+}
+
+/**
+ * Resolves the real template preset name a dormant table was sourced
+ * from, when the chat/settings carry one: migrated chat-meta scoped
+ * template payload first, then the legacy first-message scoped config,
+ * then this chat's template override / the active global preset.
+ * Returns undefined when nothing names the source (display layer then
+ * honestly shows "未记录" instead of a fabricated name).
+ */
+function resolveSourcePresetName(
+  chat: readonly unknown[],
+  isolationKey: string,
+): string | undefined {
+  try {
+    const meta = new UdbChatMetaStore().readChatMeta(
+      chat as unknown as Parameters<UdbChatMetaStore['readChatMeta']>[0],
+    );
+    const scoped = meta?.scopedConfigs[isolationKey] ?? meta?.scopedConfigs[''];
+    const fromMeta = presetNameFromUnknownRecord(isPlainRecord(scoped?.['template']) ? scoped['template'] : undefined)
+      ?? presetNameFromUnknownRecord(scoped);
+    if (fromMeta) return fromMeta;
+  } catch {
+    // Meta unreadable: fall through to the legacy/settings sources.
+  }
+  const first = chat[0];
+  if (isPlainRecord(first)) {
+    const legacyScoped = first['TavernDB_ACU_ScopedConfig'];
+    if (isPlainRecord(legacyScoped)) {
+      const templateSection = legacyScoped['template'];
+      if (isPlainRecord(templateSection)) {
+        const byIsolation = presetNameFromUnknownRecord(templateSection[isolationKey]);
+        if (byIsolation) return byIsolation;
+        const direct = presetNameFromUnknownRecord(templateSection);
+        if (direct) return direct;
+      }
+    }
+  }
+  const bridge = getUiBridge();
+  if (bridge) {
+    try {
+      const profile = bridge.runtime.services.settings.getActiveProfile();
+      const chatId = String(bridge.runtime.services.host.getChatId() ?? '');
+      const overrides = isPlainRecord(profile.sections['chatTemplateOverrides'])
+        ? profile.sections['chatTemplateOverrides']
+        : null;
+      const overrideName = chatId && overrides ? overrides[chatId] : undefined;
+      if (typeof overrideName === 'string' && overrideName.trim()) return overrideName.trim();
+      const activeName = profile.activeTemplatePresetName?.trim();
+      if (activeName) return activeName;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 function evaluateWakeGuards(
@@ -211,6 +311,11 @@ export function useDormantData() {
         for (const sheetDelta of delta.sheets ?? []) {
           if (!isSheetKey(sheetDelta.sheetKey)) continue;
           const record = ensure(sheetDelta.sheetKey);
+          // Replay the delta onto the last full snapshot so a dormant
+          // table wakes with its LATEST rows/meta, not the stale snapshot
+          // from up to a dozen frames ago (PR-23). Delta-only sheets have
+          // no full sheet to replay onto and stay unrestorable.
+          record.lastFullSheet = applySheetDeltaToSnapshot(record.lastFullSheet, sheetDelta);
           record.lastSeenMessageIndex = index;
           record.lastSeenAtTime = frame.createdAt;
           delete record.droppedAtMessageIndex;
@@ -243,6 +348,7 @@ export function useDormantData() {
 
     const entries: DormantTableEntry_ACU[] = [];
     const issues: DormantIntegrityIssue_ACU[] = [];
+    const sourcePresetName = resolveSourcePresetName(chat, isolationKey);
     restoreBySheetKey.clear();
     for (const record of history.values()) {
       if (currentKeys.has(record.sheetKey)) {
@@ -275,6 +381,7 @@ export function useDormantData() {
         hiddenAt: record.droppedAtTime ?? record.lastSeenAtTime,
         hiddenAtMessageIndex: record.droppedAtMessageIndex ?? (record.lastSeenMessageIndex >= 0 ? record.lastSeenMessageIndex : undefined),
         hiddenAtTime: record.droppedAtTime ?? record.lastSeenAtTime,
+        ...(sourcePresetName ? { sourcePresetName } : {}),
         canWake: guards.canWake,
         ...(guards.reason ? { wakeBlockedReason: guards.reason } : {}),
       });

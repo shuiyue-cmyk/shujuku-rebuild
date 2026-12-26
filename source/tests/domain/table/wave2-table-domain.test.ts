@@ -525,8 +525,9 @@ describe('wave2 fill-prompt-builder hardening', () => {
       contextDepth: 1,
     });
     const combined = messages.map(m => m.content).join('\n');
-    expect(combined).toContain('[3,"陈默"]');
+    expect(combined.includes('[3,"陈默"]') || combined.includes('| 3 | 陈默 |')).toBe(true);
     expect(combined).not.toContain('[1,"林风"]');
+    expect(combined).not.toContain('| 1 | 林风 |');
     expect(combined).toContain('sendLatestRows=1');
   });
 });
@@ -636,7 +637,11 @@ describe('wave2 TableDomainService integration', () => {
     await service.loadChatSession('');
     expect(service.getFlightModeState().enabled).toBe(false);
     expect(service.getHiddenChronicleRowIds()).toEqual([]);
-    expect(service.projectCatalogForPrompt()).toBeNull();
+    // P0-02: a fresh chat materializes a header-only template catalog
+    // (mate-only for the empty mock template) instead of null — and it
+    // contains no chronicle sheet leaked from Chat A.
+    expect(service.projectCatalogForPrompt()).not.toBeNull();
+    expect(service.getCatalog()?.['sheet_chronicle']).toBeUndefined();
   });
 
   it('reads legacy flight state stuffed under the empty scoped slot for non-default isolation keys', async () => {

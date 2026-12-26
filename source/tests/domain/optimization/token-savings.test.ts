@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AiCompletionRequest, AiCompletionResult, IAiGateway } from '@domain/contracts';
 import {
+  CHRONICLE_LOCKED_BLOCKED_REASON,
   ChronicleCompressor,
   type ChronicleCompressionOutput,
   DEFAULT_TOKEN_SAVINGS_CONCURRENCY,
+  isChronicleRowLocked,
+  pickSummarySheetKeyByPriority,
+  resolveChronicleCompressionLocks,
   countCompressionTokens,
   createDefaultTokenSavingsSettings,
   estimateCompressionTokenCount,
@@ -58,8 +62,14 @@ describe('token savings settings & audit parser', () => {
       auditPreset: '',
     });
 
-    expect(normalizeTokenSavingsSettings({ concurrency: 0 }).concurrency).toBe(1);
-    expect(normalizeTokenSavingsSettings({ concurrency: -8 }).concurrency).toBe(1);
+    // Master (TB-02): safe integer >= 1 kept verbatim with NO ceiling
+    // (TokenSavingsPage allows any >= 1); invalid values fall back to 2.
+    expect(normalizeTokenSavingsSettings({ concurrency: 0 }).concurrency).toBe(2);
+    expect(normalizeTokenSavingsSettings({ concurrency: -8 }).concurrency).toBe(2);
+    expect(normalizeTokenSavingsSettings({ concurrency: 20 }).concurrency).toBe(20);
+    expect(normalizeTokenSavingsSettings({ concurrency: 100 }).concurrency).toBe(100);
+    expect(normalizeTokenSavingsSettings({ concurrency: 2.5 }).concurrency).toBe(2);
+    expect(normalizeTokenSavingsSettings({ concurrency: '3' }).concurrency).toBe(3);
   });
 
   it('parses BabelTele { equivalent } JSON and fallback audit verdicts conservatively', () => {
@@ -866,5 +876,222 @@ describe('per-entry failure tolerance (#33)', () => {
     expect(results[1]?.candidate).toBeUndefined();
     expect(results[1]?.skipped).toBe('network 429: rate limited');
     expect(results[2]?.candidate?.text).toBe('short');
+  });
+});
+
+describe('W9-D P0-25 universal compression protection for chronicle source', () => {
+  it('validateCompressedCandidate blocks script/template/fence/JSON candidates for chronicle too', () => {
+    const original = '这是一条很长的纪要原文内容需要被压缩处理。';
+    for (const candidate of [
+      '含 {{变量}} 的短文本',
+      '含 ${变量} 的短文本',
+      '```json\n{"a":1}\n```',
+      '<script>alert(1)</script> 短文本',
+      '{"structured":true}',
+      '短文本 <% 模板 %>',
+    ]) {
+      const result = validateCompressedCandidate(original, candidate, 'chronicle');
+      expect(result.ok, candidate).toBe(false);
+      expect(result.reason, candidate).toBe('blocked');
+    }
+  });
+
+  it('compressor refuses a script-bearing chronicle candidate without auditing it', async () => {
+    let auditCalls = 0;
+    const aiGateway = createMockAiGateway(async (request) => {
+      if (request.messages[0]?.content.includes('独立的文本保真复核员')) {
+        auditCalls += 1;
+        return makeCompletionResult('{"equivalent": true}');
+      }
+      return makeCompletionResult(JSON.stringify({ text: '{{危险模板}} 短' }));
+    });
+    const compressor = new ChronicleCompressor({ aiGateway });
+    const original = '这是一条很长的纪要原文内容需要被压缩处理。';
+    const result = await compressor.compressEntries([{ rowId: 'r1', text: original }], {
+      enabled: true,
+      autoChronicle: false,
+      concurrency: 1,
+      compressionPreset: 'comp',
+      auditPreset: 'audit',
+    });
+    expect(result.outputs[0]?.compressedText).toBe(original);
+    expect(result.outputs[0]?.auditPassed).toBe(false);
+    expect(auditCalls).toBe(0);
+    expect(result.compressedCount).toBe(0);
+  });
+
+  it('preview skips a chronicle original carrying script/template content for every source', async () => {
+    const aiGateway = createMockAiGateway(async () => makeCompletionResult('{"text":"short"}'));
+    const preview = await previewTokenSavingsItem({
+      item: { id: 'r1', original: '纪要正文 {{user}} 模板变量与很长的说明文字。' },
+      source: 'chronicle',
+      aiGateway,
+    });
+    expect(preview.candidate).toBeUndefined();
+    expect(preview.skipped).toBe('含脚本、变量或固定输出格式，已保护');
+    expect(aiGateway.complete).not.toHaveBeenCalled();
+  });
+});
+
+describe('W9-D P0-12 chronicle lock refusals in the compressor', () => {
+  const enabled = {
+    enabled: true,
+    autoChronicle: false,
+    concurrency: 1,
+    compressionPreset: 'comp',
+    auditPreset: 'audit',
+  };
+
+  it('compressEntries never calls AI for entries marked blocked/locked and keeps originals', async () => {
+    const aiGateway = createMockAiGateway(async (request) => {
+      if (request.messages[0]?.content.includes('独立的文本保真复核员')) {
+        return makeCompletionResult('{"equivalent": true}');
+      }
+      return makeCompletionResult(JSON.stringify({ text: 'Brief.' }));
+    });
+    const compressor = new ChronicleCompressor({ aiGateway });
+    const result = await compressor.compressEntries([
+      { rowId: 'r1', text: 'locked row with a fairly long chronicle text', blocked: CHRONICLE_LOCKED_BLOCKED_REASON },
+      { rowId: 'r2', text: 'another locked row with long chronicle text', locked: true },
+      { rowId: 'r3', text: 'free row with a fairly long chronicle text' },
+    ], enabled);
+    expect(result.status).toBe('ok');
+    expect(result.outputs[0]).toEqual({
+      rowId: 'r1',
+      compressedText: 'locked row with a fairly long chronicle text',
+      auditPassed: false,
+      skipReason: '纪要已锁定',
+    });
+    const secondLocked: ChronicleCompressionOutput | undefined = result.outputs[1];
+    expect(secondLocked?.skipReason).toBe('纪要已锁定');
+    expect(result.outputs[1]?.compressedText).toBe('another locked row with long chronicle text');
+    expect(result.outputs[2]?.auditPassed).toBe(true);
+    expect(result.compressedCount).toBe(1);
+    // Exactly one compression + one audit call (for the free row only).
+    expect(aiGateway.complete).toHaveBeenCalledTimes(2);
+  });
+
+  it('compressEntries honours lockedRowIds and lock buckets (row/col/cell)', async () => {
+    const aiGateway = createMockAiGateway(async (request) => {
+      if (request.messages[0]?.content.includes('独立的文本保真复核员')) {
+        return makeCompletionResult('{"equivalent": true}');
+      }
+      return makeCompletionResult(JSON.stringify({ text: 'Brief.' }));
+    });
+    const compressor = new ChronicleCompressor({ aiGateway });
+    const byIds = await compressor.compressEntries([
+      { rowId: 'r1', text: 'first row with a fairly long chronicle text' },
+    ], enabled, undefined, 'chronicle', { lockedRowIds: ['r1'] });
+    const byIdsOut: ChronicleCompressionOutput | undefined = byIds.outputs[0];
+    expect(byIdsOut?.skipReason).toBe('纪要已锁定');
+    expect(byIds.compressedCount).toBe(0);
+
+    const byBucket = await compressor.compressEntries([
+      { rowId: 'r1', text: 'first row with a fairly long chronicle text' },
+      { rowId: 'r2', text: 'second row with a fairly long chronicle text' },
+    ], enabled, undefined, 'chronicle', {
+      lockBucket: { v: 2, rowIds: [], colNames: [], cells: [['r2', '纪要']] },
+      columnName: '纪要',
+    });
+    expect(byIds.compressedCount).toBe(0);
+    expect(byBucket.outputs[0]?.auditPassed).toBe(true);
+    const byBucketOut: ChronicleCompressionOutput | undefined = byBucket.outputs[1];
+    expect(byBucketOut?.skipReason).toBe('纪要已锁定');
+
+    const byColumn = await compressor.compressEntries([
+      { rowId: 'r9', text: 'ninth row with a fairly long chronicle text' },
+    ], enabled, undefined, 'chronicle', {
+      lockBucket: { v: 2, rowIds: [], colNames: ['纪要'], cells: [] },
+      columnName: '纪要',
+    });
+    const byColumnOut: ChronicleCompressionOutput | undefined = byColumn.outputs[0];
+    expect(byColumnOut?.skipReason).toBe('纪要已锁定');
+    expect(byColumn.compressedCount).toBe(0);
+  });
+
+  it('previewTokenSavingsItem refuses locked items before any AI call', async () => {
+    const aiGateway = createMockAiGateway(async () => makeCompletionResult('{"text":"x"}'));
+    const byFlag = await previewTokenSavingsItem({
+      item: { id: 'r1', original: 'locked chronicle text that is long enough', locked: true },
+      source: 'chronicle',
+      aiGateway,
+    });
+    expect(byFlag.skipped).toBe('纪要已锁定');
+    const bySet = await previewTokenSavingsItem({
+      item: { id: 'r2', original: 'locked chronicle text that is long enough' },
+      source: 'chronicle',
+      aiGateway,
+      lockedRowIds: new Set(['r2']),
+    });
+    expect(bySet.skipped).toBe('纪要已锁定');
+    expect(aiGateway.complete).not.toHaveBeenCalled();
+  });
+
+  it('selectVerifiedCompressionOutputs drops locked outputs at write-back', () => {
+    const verified = selectVerifiedCompressionOutputs({
+      entries: [
+        { rowId: 'r1', text: 'original one long text here' },
+        { rowId: 'r2', text: 'original two long text here' },
+      ],
+      outputs: [
+        { rowId: 'r1', compressedText: 'short one', auditPassed: true },
+        { rowId: 'r2', compressedText: 'short two', auditPassed: true },
+      ],
+      currentTextByRowId: { r1: 'original one long text here', r2: 'original two long text here' },
+      lockedRowIds: ['r2'],
+    });
+    expect(verified).toEqual([{ rowId: 'r1', compressedText: 'short one', auditPassed: true }]);
+  });
+});
+
+describe('W9-D TB-03 sheet priority & lock resolution helpers', () => {
+  it('pickSummarySheetKeyByPriority follows 纪要表 > 总结表 > 总体大纲 regardless of key order', () => {
+    const names: Record<string, string> = {
+      sheet_outline: '总体大纲',
+      sheet_summary: '总结表',
+      sheet_chronicle: '纪要表',
+    };
+    expect(pickSummarySheetKeyByPriority(Object.keys(names), key => names[key])).toBe('sheet_chronicle');
+    const reversed: Record<string, string> = {
+      sheet_chronicle: '纪要表',
+      sheet_outline: '总体大纲',
+    };
+    expect(pickSummarySheetKeyByPriority(Object.keys(reversed), key => reversed[key])).toBe('sheet_chronicle');
+    expect(pickSummarySheetKeyByPriority(['sheet_a'], () => '其他表')).toBeNull();
+  });
+
+  it('resolveChronicleCompressionLocks handles v2 row/col/cell locks', () => {
+    const content = [
+      ['row_id', '编码', '纪要'],
+      ['r1', 'AM1', 'one'],
+      ['r2', 'AM2', 'two'],
+      ['r3', 'AM3', 'three'],
+    ];
+    const byRow = resolveChronicleCompressionLocks({ v: 2, rowIds: ['r2'], colNames: [], cells: [] }, '纪要', content);
+    expect([...byRow.lockedRowIds]).toEqual(['r2']);
+    const byCell = resolveChronicleCompressionLocks({ v: 2, rowIds: [], colNames: [], cells: [['r3', '纪要'], ['r1', '编码']] }, '纪要', content);
+    expect([...byCell.lockedRowIds]).toEqual(['r3']);
+    const byCol = resolveChronicleCompressionLocks({ v: 2, rowIds: [], colNames: ['纪要'], cells: [] }, '纪要', content);
+    expect(byCol.columnLocked).toBe(true);
+    expect(isChronicleRowLocked('r1', '纪要', { v: 2, rowIds: [], colNames: ['纪要'], cells: [] }, content)).toBe(true);
+  });
+
+  it('resolveChronicleCompressionLocks migrates legacy positional buckets via content', () => {
+    const content = [
+      ['row_id', '编码', '纪要'],
+      ['r1', 'AM1', 'one'],
+      ['r2', 'AM2', 'two'],
+    ];
+    // legacy: data row 1 (=r2) locked, data col 1 (=纪要, 0-based excl row_id) locked cell 0:1 (=r1/纪要)
+    const state = resolveChronicleCompressionLocks({ rows: [1], cols: [], cells: ['0:1'] }, '纪要', content);
+    expect(new Set(state.lockedRowIds)).toEqual(new Set(['r2', 'r1']));
+    const colState = resolveChronicleCompressionLocks({ rows: [], cols: [1], cells: [] }, '纪要', content);
+    expect(colState.columnLocked).toBe(true);
+    const wrapped = resolveChronicleCompressionLocks(
+      { v: 2, rowIds: [], colNames: [], cells: [], legacy: { rows: [0], cols: [], cells: [] } },
+      '纪要',
+      content,
+    );
+    expect([...wrapped.lockedRowIds]).toEqual(['r1']);
   });
 });

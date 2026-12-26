@@ -5,20 +5,31 @@
 import { computed, reactive, ref } from 'vue';
 import { isAiFloor } from '../../core/ai-floor';
 import { getSortedSheets, type TableCatalog } from '../../core/table-model';
+import { isReservedIsolationCode, normalizeIsolationCode } from '../../domain/settings/defaults';
 import {
   exportCombinedSettingsBundle,
   importCombinedSettingsBundle,
+  parseLegacyCombinedSettingsBundle,
 } from '../../domain/settings/template-preset-manager';
 import { repairCatalogIntegrity } from '../../domain/table/summary-timeline';
 import type { DeleteFloorRangeResult, PurgeChatDataResult } from '../../domain/table/table-domain';
 import { getLockScopeKey } from '../../domain/table/table-lock-manager';
-import type { UdbV3ChatSheetGuide } from '../../infra/persistence/types';
+import {
+  UDB_V3_CHAT_META_FIELD,
+  UDB_V3_LEGACY_TOMBSTONE_FIELD,
+  UDB_V3_MESSAGE_FIELD,
+  decodeCatalogCompact,
+  type UdbV3ChatSheetGuide,
+  type UdbV3SlotFrame,
+} from '../../infra/persistence';
+import { UdbChatMetaStore } from '../../infra/persistence/chat-meta-store';
 import { maskSensitiveLogText } from '../../ui-bridge/log-buffer';
 import { getUiBridge, getUiLogger } from '../../ui-bridge/runtime-context';
 import {
   buildTableCheckpoint,
   parseTableCheckpointFile,
   restoreTableCheckpointFile,
+  signTableCheckpointFile,
   type TableCheckpointFile,
 } from '../../ui-bridge/v3-extra-facades';
 import { findBlockingTemplateRecoveryWarning_ACU } from './useTemplateRecoveryGuard';
@@ -144,6 +155,10 @@ export interface TableCheckpointFileV1_ACU {
   templateSnapshot?: TableCheckpointTemplateSnapshot_ACU;
   guideSnapshot?: TableCheckpointGuideSnapshot_ACU;
   locks?: TableCheckpointLocks_ACU;
+  integrity?: {
+    algorithm: 'fnv1a';
+    payloadHash: string;
+  };
   metadata?: {
     chatId: string;
     isolationKey: string;
@@ -187,6 +202,266 @@ function normalizeRetainRecentLayers(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0) return 0;
   return Math.floor(n);
+}
+
+/**
+ * Legacy per-message table fields (master
+ * `MESSAGE_TABLE_FIELDS_ACU` in chat-message-data-repo.ts). A full purge
+ * must clear these on every message, not just the current isolation
+ * slot's v3 frames, or pre-v3 data resurrects on reload (P0-15).
+ */
+const LEGACY_MESSAGE_TABLE_FIELDS_ACU: readonly string[] = [
+  'TavernDB_ACU_IsolatedData',
+  'TavernDB_ACU_IndependentData',
+  'TavernDB_ACU_Data',
+  'TavernDB_ACU_SummaryData',
+  'TavernDB_ACU_Identity',
+  'TavernDB_ACU_ModifiedKeys',
+  'TavernDB_ACU_UpdateGroupKeys',
+  'TavernDB_ACU_LocalMessageAnchor',
+];
+
+/** Legacy scope/guide containers mirrored on chat[0] and in chatMetadata. */
+const LEGACY_SCOPE_CONTAINER_FIELDS_ACU: readonly string[] = [
+  'TavernDB_ACU_ScopedConfig',
+  'TavernDB_ACU_InternalSheetGuide',
+  'TavernDB_ACU_TableHeaderGuide',
+];
+
+/** Every chat-message field a hard purge clears (v3 + legacy + meta). */
+const PURGE_MESSAGE_FIELDS_ACU: readonly string[] = [
+  UDB_V3_MESSAGE_FIELD,
+  UDB_V3_CHAT_META_FIELD,
+  UDB_V3_LEGACY_TOMBSTONE_FIELD,
+  ...LEGACY_MESSAGE_TABLE_FIELDS_ACU,
+  ...LEGACY_SCOPE_CONTAINER_FIELDS_ACU,
+];
+
+interface ChatFieldSnapshotEntry {
+  field: string;
+  existed: boolean;
+  value: unknown;
+}
+
+interface ChatMessageFieldSnapshot {
+  message: Record<string, unknown>;
+  fields: ChatFieldSnapshotEntry[];
+}
+
+function cloneUnknownJson(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  try {
+    return JSON.parse(JSON.stringify(value)) as unknown;
+  } catch {
+    return value;
+  }
+}
+
+function snapshotChatMessageFields(
+  chat: readonly Record<string, unknown>[],
+  fields: readonly string[],
+): ChatMessageFieldSnapshot[] {
+  return chat.map(message => ({
+    message,
+    fields: fields.map(field => ({
+      field,
+      existed: Object.prototype.hasOwnProperty.call(message, field),
+      value: cloneUnknownJson(message[field]),
+    })),
+  }));
+}
+
+function restoreChatMessageFields(snapshots: readonly ChatMessageFieldSnapshot[]): void {
+  for (const snapshot of snapshots) {
+    for (const entry of snapshot.fields) {
+      if (entry.existed) snapshot.message[entry.field] = cloneUnknownJson(entry.value);
+      else delete snapshot.message[entry.field];
+    }
+  }
+}
+
+function snapshotChatMetadataContainers(
+  metadata: Record<string, unknown> | null,
+): Array<{ field: string; existed: boolean; value: unknown }> {
+  if (!metadata) return [];
+  const fields: string[] = [];
+  for (const field of LEGACY_SCOPE_CONTAINER_FIELDS_ACU) {
+    fields.push(field, `${field}__chatId`);
+  }
+  return fields.map(field => ({
+    field,
+    existed: Object.prototype.hasOwnProperty.call(metadata, field),
+    value: cloneUnknownJson(metadata[field]),
+  }));
+}
+
+function restoreChatMetadataContainers(
+  metadata: Record<string, unknown> | null,
+  snapshot: readonly { field: string; existed: boolean; value: unknown }[],
+): void {
+  if (!metadata) return;
+  for (const entry of snapshot) {
+    if (entry.existed) metadata[entry.field] = cloneUnknownJson(entry.value);
+    else delete metadata[entry.field];
+  }
+}
+
+function clearKnownFieldsOnMessage(
+  message: Record<string, unknown>,
+  fields: readonly string[],
+): boolean {
+  let had = false;
+  for (const field of fields) {
+    if (Object.prototype.hasOwnProperty.call(message, field)) {
+      had = true;
+      delete message[field];
+    }
+  }
+  return had;
+}
+
+/**
+ * Removes the given sheet keys from a parsed legacy container value.
+ * Returns the pruned value (possibly the same reference when nothing
+ * matched) and whether anything changed.
+ */
+function pruneSheetKeysFromLegacyValue(
+  value: unknown,
+  targetSet: ReadonlySet<string>,
+  depth: number,
+): { value: unknown; changed: boolean } {
+  if (depth > 6 || value === null || typeof value !== 'object') {
+    return { value, changed: false };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map(item => {
+      const pruned = pruneSheetKeysFromLegacyValue(item, targetSet, depth + 1);
+      if (pruned.changed) changed = true;
+      return pruned.value;
+    });
+    return changed ? { value: next, changed } : { value, changed: false };
+  }
+  if (!isRecordValue(value)) return { value, changed: false };
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (targetSet.has(key)) {
+      changed = true;
+      continue;
+    }
+    const pruned = pruneSheetKeysFromLegacyValue(entry, targetSet, depth + 1);
+    if (pruned.changed) changed = true;
+    next[key] = pruned.value;
+  }
+  return changed ? { value: next, changed } : { value, changed: false };
+}
+
+/**
+ * Clears legacy table fields for the given sheet selection (or all
+ * sheets when `targetSet` is null) from one message. Returns true when
+ * the message actually carried (and lost) legacy table data.
+ */
+function clearLegacyTableDataOnMessage(
+  message: Record<string, unknown>,
+  targetSet: ReadonlySet<string> | null,
+): boolean {
+  let touched = false;
+  for (const field of LEGACY_MESSAGE_TABLE_FIELDS_ACU) {
+    if (field === 'TavernDB_ACU_Identity' && targetSet) continue;
+    if (!Object.prototype.hasOwnProperty.call(message, field)) continue;
+    if (!targetSet) {
+      delete message[field];
+      touched = true;
+      continue;
+    }
+    const raw = message[field];
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        const pruned = pruneSheetKeysFromLegacyValue(parsed, targetSet, 0);
+        if (pruned.changed) {
+          message[field] = JSON.stringify(pruned.value);
+          touched = true;
+        }
+      } catch {
+        // Unparseable legacy payload: leave it rather than deleting
+        // other sheets' data blindly.
+      }
+      continue;
+    }
+    const pruned = pruneSheetKeysFromLegacyValue(raw, targetSet, 0);
+    if (pruned.changed) {
+      message[field] = pruned.value;
+      touched = true;
+    }
+  }
+  return touched;
+}
+
+function readChatSlotFrame(message: unknown, isolationKey: string): UdbV3SlotFrame | null {
+  if (!isRecordValue(message)) return null;
+  const envelope = message[UDB_V3_MESSAGE_FIELD];
+  if (!isRecordValue(envelope)) return null;
+  const raw = envelope[isolationKey.trim()];
+  if (!isRecordValue(raw)) return null;
+  if (raw['kind'] === 'snap' || raw['kind'] === 'delta') {
+    return raw as unknown as UdbV3SlotFrame;
+  }
+  return null;
+}
+
+/** All isolation keys that carry v3 frames or meta in this chat. */
+function collectChatIsolationKeys(chat: readonly Record<string, unknown>[]): string[] {
+  const keys = new Set<string>();
+  for (const message of chat) {
+    const envelope = message[UDB_V3_MESSAGE_FIELD];
+    if (isRecordValue(envelope)) {
+      for (const key of Object.keys(envelope)) keys.add(key);
+    }
+  }
+  const first = chat[0];
+  if (first) {
+    const meta = first[UDB_V3_CHAT_META_FIELD];
+    if (isRecordValue(meta)) {
+      const tags = meta['isolationTags'];
+      if (Array.isArray(tags)) {
+        for (const tag of tags) {
+          if (typeof tag === 'string') keys.add(tag);
+        }
+      }
+      for (const field of ['scopedConfigs', 'sheetGuides'] as const) {
+        const record = meta[field];
+        if (isRecordValue(record)) {
+          for (const key of Object.keys(record)) keys.add(key);
+        }
+      }
+    }
+  }
+  return [...keys];
+}
+
+function chatMessageHasLegacyTableData(message: Record<string, unknown>): boolean {
+  return LEGACY_MESSAGE_TABLE_FIELDS_ACU.some(
+    field => Object.prototype.hasOwnProperty.call(message, field),
+  );
+}
+
+function legacyIsolationKeysOnMessage(message: Record<string, unknown>): string[] {
+  const keys: string[] = [];
+  const identity = message['TavernDB_ACU_Identity'];
+  if (typeof identity === 'string') keys.push(identity);
+  const isolated = message['TavernDB_ACU_IsolatedData'];
+  let parsed: unknown = isolated;
+  if (typeof isolated === 'string') {
+    try {
+      parsed = JSON.parse(isolated) as unknown;
+    } catch {
+      parsed = null;
+    }
+  }
+  if (isRecordValue(parsed)) keys.push(...Object.keys(parsed));
+  return keys;
 }
 
 async function readFileText(file: File): Promise<string> {
@@ -502,7 +777,7 @@ export function useDataManagement() {
       const templateData = coversCatalog(parsedTemplateData) ? parsedTemplateData : undefined;
       const guideData = buildCatalogGuideDataFromMetaGuide(built.guideSnapshot.guide)
         ?? (templateData ? blankCatalogFromTemplate(templateData) : undefined);
-      const checkpoint: TableCheckpointFileV1_ACU = {
+      const signedBase = signTableCheckpointFile({
         format: 'udb_v3_checkpoint',
         version: 1,
         exportedAt: built.exportedAt,
@@ -520,6 +795,9 @@ export function useDataManagement() {
           guide: built.guideSnapshot.guide,
           ...(guideData ? { data: guideData } : {}),
         },
+      });
+      const checkpoint: TableCheckpointFileV1_ACU = {
+        ...signedBase,
         locks: {
           tableUpdateLocks: cloneJsonValue(profile.tableUpdateLocks[scopeKey] ?? {}) as Record<string, unknown>,
           specialIndexLocks,
@@ -560,21 +838,111 @@ export function useDataManagement() {
       return;
     }
     busyAction.value = 'import-combined-settings';
+    // Pre-import snapshot for rollback when the template application
+    // step fails after settings were written (master
+    // `importCombinedSettingsWithRollback_ACU` semantics).
+    const settingsBefore = cloneJsonValue(bridge.runtime.services.settings.getSnapshot());
+    const templateJsonBefore = bridge.runtime.services.settings.getActiveTemplateJson();
+    const rollbackImportedSettings = async (): Promise<void> => {
+      await bridge.runtime.services.settings.withWrite(draft => {
+        draft.globalMeta = cloneJsonValue(settingsBefore.globalMeta) as typeof draft.globalMeta;
+        draft.profiles = cloneJsonValue(settingsBefore.profiles) as unknown as typeof draft.profiles;
+        draft.customTemplates = cloneJsonValue(settingsBefore.customTemplates) as typeof draft.customTemplates;
+        draft.templatePresets = cloneJsonValue(settingsBefore.templatePresets) as typeof draft.templatePresets;
+      }).catch((): void => undefined);
+    };
     try {
       const parsed = JSON.parse(await readFileText(file)) as unknown;
+      // Legacy d681465c bundles are validated before any mutation; an
+      // invalid one must surface as an error, never as
+      // "已导入 0 个 API 预设与 0 个模板预设" success (PR-25).
+      const legacyParse = parseLegacyCombinedSettingsBundle(parsed);
+      if (legacyParse.detected && legacyParse.error) {
+        throw new Error(legacyParse.error);
+      }
+      const isLegacyBundle = legacyParse.detected && !!legacyParse.plan;
       let summary = { importedPresets: 0, importedTemplates: 0, warnings: [] as string[] };
       const writeResult = await bridge.runtime.services.settings.withWrite(draft => {
         summary = importCombinedSettingsBundle(draft, parsed);
+        if (isLegacyBundle) {
+          // The legacy plan writes the imported template into the active
+          // profile's `customTemplates[code]` slot, but
+          // `resolveActiveTemplateJson` consults a non-empty
+          // `activeTemplatePresetName` first — clearing it is what makes
+          // the imported template actually take effect (master applied
+          // the template to the global scope, replacing the old one).
+          const activeCode = normalizeIsolationCode(draft.globalMeta.activeIsolationCode);
+          const targetCode = isReservedIsolationCode(activeCode) ? '' : activeCode;
+          const target = draft.profiles[targetCode];
+          if (target) {
+            target.activeTemplatePresetName = '';
+            // Drop only THIS chat's template override so the imported
+            // global template (just applied below) is the one in effect
+            // for the current chat; other chats keep their overrides.
+            const currentChatId = String(bridge.runtime.services.host.getChatId() ?? '');
+            const overrides = target.sections['chatTemplateOverrides'];
+            if (currentChatId && isRecordValue(overrides)) {
+              const nextOverrides = { ...overrides };
+              delete nextOverrides[currentChatId];
+              target.sections['chatTemplateOverrides'] = nextOverrides;
+            }
+          }
+        }
       });
       if (!writeResult.ok) {
         throw new Error(writeResult.error || '配置写入失败。');
       }
+
+      const settings = bridge.runtime.services.settings;
+      const templateJsonAfter = settings.getActiveTemplateJson();
+      const templateChanged = templateJsonAfter !== templateJsonBefore;
+      const warnings = [...summary.warnings];
+      let applyWarning = '';
+      if (templateChanged) {
+        // Apply the (new) global template to the current chat when the
+        // runtime can take it; on failure roll the settings import back
+        // instead of leaving a half-applied import behind.
+        const tableDomain = bridge.runtime.services.table as unknown as {
+          isSqlReadReady?: () => boolean;
+          applyTemplateCatalog?: (
+            templateCatalog: TableCatalog,
+            options?: { preserveExistingRows?: boolean },
+          ) => Promise<{ ok: boolean }>;
+        };
+        const appliedCatalog = parseTemplateCatalogJsonLocal(templateJsonAfter);
+        const canApply = !!appliedCatalog
+          && typeof tableDomain.applyTemplateCatalog === 'function'
+          && typeof tableDomain.isSqlReadReady === 'function'
+          && tableDomain.isSqlReadReady()
+          && bridge.runtime.services.host.getChatLength() > 0;
+        if (canApply && appliedCatalog) {
+          let applyError = '';
+          try {
+            const applied = await tableDomain.applyTemplateCatalog(appliedCatalog, { preserveExistingRows: true });
+            if (!applied.ok) applyError = '导入的模板应用到当前聊天失败。';
+          } catch (error) {
+            applyError = error instanceof Error ? error.message : '导入的模板应用失败。';
+          }
+          if (applyError) {
+            await rollbackImportedSettings();
+            throw new Error(`${applyError}已回滚本次合并配置导入。`);
+          }
+        } else {
+          applyWarning = '全局模板已更新，但当前聊天未就绪（无聊天记录或 SQL 未就绪），未应用到当前聊天；下次加载聊天时会生效。';
+        }
+      }
+
       useRouterStore().syncFeatureGatesFromSettings();
       refresh();
-      toast.success(
-        `已导入 ${summary.importedPresets} 个 API 预设与 ${summary.importedTemplates} 个模板预设。`,
-        { muteable: false },
-      );
+      const detail = `已导入 ${summary.importedPresets} 个 API 预设与 ${summary.importedTemplates} 个模板预设。`;
+      const issueText = [...warnings, ...(applyWarning ? [applyWarning] : [])].join('；');
+      if (summary.importedPresets === 0 && summary.importedTemplates === 0 && issueText) {
+        toast.error(`${detail}但未导入任何内容：${maskSensitiveLogText(issueText)}`, { muteable: false });
+      } else if (issueText) {
+        toast.warning(`${detail}警告：${maskSensitiveLogText(issueText)}`, { muteable: false, durationMs: 6000 });
+      } else {
+        toast.success(detail, { muteable: false });
+      }
     } catch (error) {
       toast.error(`导入合并配置失败：${maskSensitiveLogText(error instanceof Error ? error.message : '未知错误')}`);
     } finally {
@@ -601,6 +969,111 @@ export function useDataManagement() {
     }
   }
 
+  interface IsolationFrameInfo {
+    frameCount: number;
+    latestSnapSheetCount: number;
+    hasLegacy: boolean;
+  }
+
+  /**
+   * Real per-isolation evidence gathered from the chat itself: v3 frame
+   * counts and latest-snapshot sheet counts per isolation key, plus
+   * whether legacy `TavernDB_ACU_*` data is still present for the key.
+   * (Master scanned every V2 isolation domain in the chat; the v3
+   * equivalent must not collapse to one synthetic current-slot entry.)
+   */
+  function collectIsolationFrameInfo(): Map<string, IsolationFrameInfo> {
+    const info = new Map<string, IsolationFrameInfo>();
+    const ensure = (key: string): IsolationFrameInfo => {
+      const existing = info.get(key);
+      if (existing) return existing;
+      const created: IsolationFrameInfo = { frameCount: 0, latestSnapSheetCount: 0, hasLegacy: false };
+      info.set(key, created);
+      return created;
+    };
+    const bridge = getUiBridge();
+    if (!bridge) return info;
+    let chat: readonly Record<string, unknown>[] = [];
+    try {
+      chat = bridge.runtime.services.host.getChat() as readonly Record<string, unknown>[];
+    } catch {
+      return info;
+    }
+    for (const key of collectChatIsolationKeys(chat)) ensure(key);
+    for (const message of chat) {
+      const envelope = message[UDB_V3_MESSAGE_FIELD];
+      if (isRecordValue(envelope)) {
+        for (const [key, raw] of Object.entries(envelope)) {
+          const entry = ensure(key);
+          entry.frameCount += 1;
+          if (isRecordValue(raw) && raw['kind'] === 'snap') {
+            try {
+              entry.latestSnapSheetCount = getSortedSheets(
+                decodeCatalogCompact((raw as unknown as Extract<UdbV3SlotFrame, { kind: 'snap' }>).catalog),
+              ).length;
+            } catch {
+              // Corrupt snapshot: keep the last countable sheet count.
+            }
+          }
+        }
+      }
+      if (chatMessageHasLegacyTableData(message)) {
+        for (const key of legacyIsolationKeysOnMessage(message)) ensure(key).hasLegacy = true;
+        // Flat legacy fields without an identity tag belong to the
+        // default ('') slot.
+        if (legacyIsolationKeysOnMessage(message).length === 0) ensure('').hasLegacy = true;
+      }
+    }
+    return info;
+  }
+
+  function computeV2IsolationDiagnostics(): V2IsolationDiagnostic_ACU[] {
+    const bridge = getUiBridge();
+    if (!bridge) return [];
+    const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
+    const catalog = bridge.runtime.services.table.getCatalog();
+    const currentSheetCount = catalog ? getSortedSheets(catalog).length : 0;
+    const warnings = readSessionWarnings();
+    const blocking = findBlockingTemplateRecoveryWarning_ACU(warnings);
+    const corruptCount = warnings.filter(warning => /corrupt/i.test(warning)).length;
+    const frameInfo = collectIsolationFrameInfo();
+    if (!frameInfo.has(isolationKey)) {
+      frameInfo.set(isolationKey, { frameCount: 0, latestSnapSheetCount: currentSheetCount, hasLegacy: false });
+    }
+    const diagnostics: V2IsolationDiagnostic_ACU[] = [];
+    for (const [key, entry] of frameInfo.entries()) {
+      const isCurrent = key === isolationKey;
+      const sheetCount = isCurrent ? currentSheetCount : entry.latestSnapSheetCount;
+      let status = 'ok';
+      let diagMessage = '';
+      if (isCurrent && (blocking || corruptCount > 0)) {
+        status = blocking ? 'needs_recovery' : 'corrupt_frames';
+        diagMessage = `udb_v3 隔离域检测到 ${warnings.length} 条恢复警告（损坏帧 ${corruptCount} 条）：${maskSensitiveLogText(warnings.join('；'))} 请在下方生成恢复计划并提交 Checkpoint 收敛重建（如有需要先导出 Checkpoint 备份）。`;
+      } else if (entry.hasLegacy && entry.frameCount > 0) {
+        status = 'mixed_legacy_v3';
+        diagMessage = `隔离域「${key || '默认'}」同时存在 legacy 数据与 ${entry.frameCount} 个 udb_v3 帧（最新快照 ${sheetCount} 张表），可提交收敛重建为单一 v3 快照。`;
+      } else if (entry.hasLegacy) {
+        status = 'legacy_only';
+        diagMessage = `隔离域「${key || '默认'}」仅有 legacy 数据、尚未产生 udb_v3 帧；提交恢复会以当前有效目录收敛为 v3 快照。`;
+      } else {
+        diagMessage = `udb_v3 隔离域正常（${sheetCount} 张表${entry.frameCount > 0 ? `，${entry.frameCount} 个帧` : ''}）。`;
+      }
+      diagnostics.push({
+        isolationKey: key,
+        status,
+        summary: diagMessage,
+        message: diagMessage,
+        isCurrentIsolation: isCurrent,
+        sheetCount,
+      });
+    }
+    diagnostics.sort((a, b) => {
+      if (a.isCurrentIsolation !== b.isCurrentIsolation) return a.isCurrentIsolation ? -1 : 1;
+      return a.isolationKey.localeCompare(b.isolationKey);
+    });
+    return diagnostics;
+  }
+
   async function scanV2IsolationDiagnostics(): Promise<void> {
     busyAction.value = 'scan-v2-isolation-diagnostics';
     try {
@@ -609,30 +1082,17 @@ export function useDataManagement() {
         v2IsolationDiagnostics.value = [];
         return;
       }
-      const isolationKey = bridge.runtime.services.settings.getActiveIsolationCode();
-      const catalog = bridge.runtime.services.table.getCatalog();
-      const sheetCount = catalog ? getSortedSheets(catalog).length : 0;
-      const warnings = readSessionWarnings();
-      const blocking = findBlockingTemplateRecoveryWarning_ACU(warnings);
-      const corruptCount = warnings.filter(warning => /corrupt/i.test(warning)).length;
-      let status = 'ok';
-      let diagMessage = `udb_v3 隔离域正常（${sheetCount} 张表）。`;
-      if (blocking || corruptCount > 0) {
-        status = blocking ? 'needs_recovery' : 'corrupt_frames';
-        diagMessage = `udb_v3 隔离域检测到 ${warnings.length} 条恢复警告（损坏帧 ${corruptCount} 条）：${maskSensitiveLogText(warnings.join('；'))} 请在下方生成恢复计划并提交 Checkpoint 收敛重建（如有需要先导出 Checkpoint 备份）。`;
-      }
-      v2IsolationDiagnostics.value = [{
-        isolationKey,
-        status,
-        summary: diagMessage,
-        message: diagMessage,
-        isCurrentIsolation: true,
-        sheetCount,
-      }];
-      if (status === 'ok') {
+      v2IsolationDiagnostics.value = computeV2IsolationDiagnostics();
+      const needsAttention = v2IsolationDiagnostics.value.filter(
+        diagnostic => diagnostic.isCurrentIsolation && diagnostic.status !== 'ok',
+      );
+      if (needsAttention.length === 0) {
         toast.info('已完成 udb_v3 隔离域只读诊断。');
       } else {
-        toast.warning(diagMessage, { muteable: false, durationMs: 6000 });
+        const first = needsAttention[0];
+        if (first) {
+          toast.warning(first.message, { muteable: false, durationMs: 6000 });
+        }
       }
     } finally {
       busyAction.value = '';
@@ -643,7 +1103,10 @@ export function useDataManagement() {
     busyAction.value = 'prepare-v2-recovery';
     try {
       const warnings = readSessionWarnings();
-      if (warnings.length === 0) {
+      const diagnostics = computeV2IsolationDiagnostics();
+      const current = diagnostics.find(diagnostic => diagnostic.isCurrentIsolation);
+      const corruptCount = warnings.filter(warning => /corrupt/i.test(warning)).length;
+      if (warnings.length === 0 && (!current || current.status === 'ok')) {
         v2RecoverySummary.value = {
           needed: false,
           status: 'clean',
@@ -652,33 +1115,92 @@ export function useDataManagement() {
         toast.info(v2RecoverySummary.value.message);
         return;
       }
-      const corruptCount = warnings.filter(warning => /corrupt/i.test(warning)).length;
-      v2RecoverySummary.value = {
-        needed: true,
-        status: 'v3_corrupt_frames',
-        message: `检测到 ${warnings.length} 条 udb_v3 帧恢复警告（损坏帧 ${corruptCount} 条）。提交后将以当前有效目录重建为单一快照帧并清理损坏帧；建议先导出 Checkpoint 备份。`,
-      };
+      if (warnings.length > 0) {
+        v2RecoverySummary.value = {
+          needed: true,
+          status: 'v3_corrupt_frames',
+          message: `检测到 ${warnings.length} 条 udb_v3 帧恢复警告（损坏帧 ${corruptCount} 条）。提交前将先导出原始 frame 备份，提交后以当前有效目录重建为单一快照帧并清理损坏帧。`,
+        };
+      } else {
+        v2RecoverySummary.value = {
+          needed: true,
+          status: 'legacy_convergence_needed',
+          message: `${current?.message ?? '当前隔离域存在需要收敛的遗留数据。'}提交前将先导出原始 frame 备份，提交后以当前有效目录收敛重建为单一 v3 快照。`,
+        };
+      }
       toast.warning(v2RecoverySummary.value.message, { muteable: false, durationMs: 6000 });
     } finally {
       busyAction.value = '';
     }
   }
 
+  /**
+   * Raw (pre-rebuild) backup payload: every v3 frame of the active
+   * isolation slot with its message index, the chat-meta anchor, and
+   * any legacy table fields still on messages. This is what the
+   * recovery confirmation dialog promises ("原始 frame 会保留为隔离
+   * 备份") — a checkpoint built from the live catalog is NOT a raw
+   * frame backup (PR-26).
+   */
+  function collectRawV2RecoveryBackup(isolationKey: string): {
+    frames: Array<{ messageIndex: number; frame: unknown }>;
+    legacyFields: Array<{ messageIndex: number; fields: Record<string, unknown> }>;
+    chatMeta: unknown;
+    frameCount: number;
+  } {
+    const bridge = getUiBridge();
+    const chat = bridge
+      ? (bridge.runtime.services.host.getChat() as readonly Record<string, unknown>[])
+      : [];
+    const frames: Array<{ messageIndex: number; frame: unknown }> = [];
+    const legacyFields: Array<{ messageIndex: number; fields: Record<string, unknown> }> = [];
+    chat.forEach((message, messageIndex) => {
+      const frame = readChatSlotFrame(message, isolationKey);
+      if (frame) frames.push({ messageIndex, frame: cloneUnknownJson(frame) });
+      const fields: Record<string, unknown> = {};
+      for (const field of PURGE_MESSAGE_FIELDS_ACU) {
+        if (field === UDB_V3_MESSAGE_FIELD) continue;
+        if (Object.prototype.hasOwnProperty.call(message, field)) {
+          fields[field] = cloneUnknownJson(message[field]);
+        }
+      }
+      if (Object.keys(fields).length > 0) legacyFields.push({ messageIndex, fields });
+    });
+    const first = chat[0];
+    const chatMeta = first ? cloneUnknownJson(first[UDB_V3_CHAT_META_FIELD]) : null;
+    return { frames, legacyFields, chatMeta, frameCount: frames.length };
+  }
+
   function exportV2RecoveryBackups(): void {
+    const bridge = getUiBridge();
+    const isolationKey = bridge?.runtime.services.settings.getActiveIsolationCode() ?? '';
+    const raw = collectRawV2RecoveryBackup(isolationKey);
     const built = buildTableCheckpoint();
-    if (!built) {
-      toast.warning('当前隔离标识没有可导出的恢复备份。');
+    if (raw.frames.length === 0 && raw.legacyFields.length === 0 && !built) {
+      toast.warning('当前隔离标识没有可导出的 V2 恢复原始 frame 备份。');
       return;
     }
     downloadJsonToHost_ACU(
       `TavernDB_recovery_backups_${formatCheckpointExportTimestamp()}.json`,
-      { version: 1, isolationKey: built.isolationKey, checkpoint: built },
+      {
+        version: 1,
+        isolationKey,
+        rawFrames: raw.frames,
+        legacyFields: raw.legacyFields,
+        chatMeta: raw.chatMeta,
+        ...(built ? { checkpoint: built } : {}),
+      },
     );
-    toast.success('已导出当前有效目录的 Checkpoint 备份。');
+    toast.success(
+      raw.frames.length > 0
+        ? `已导出 ${raw.frames.length} 个原始 frame 备份。`
+        : '已导出当前有效目录的 Checkpoint 备份。',
+    );
   }
 
   async function commitV2Recovery(_confirmOrphanDataReplace: boolean): Promise<void> {
-    if (v2RecoverySummary.value?.status !== 'v3_corrupt_frames' && readSessionWarnings().length === 0) {
+    const summary = v2RecoverySummary.value;
+    if (!summary?.needed && readSessionWarnings().length === 0) {
       v2RecoverySummary.value = null;
       toast.info('当前无需执行遗留 V2 恢复。');
       return;
@@ -689,6 +1211,28 @@ export function useDataManagement() {
       if (!built) {
         throw new Error('当前聊天没有可用于收敛重建的表格数据。');
       }
+      // Export the raw pre-rebuild backup BEFORE the destructive
+      // rebuild, matching the confirmation dialog's promise that the
+      // original frames are retained as an isolated backup. If the
+      // backup cannot be exported, abort instead of destroying the
+      // only copy of the frames.
+      const isolationKey = built.isolationKey;
+      const raw = collectRawV2RecoveryBackup(isolationKey);
+      const backupFileName = `TavernDB_recovery_backups_${formatCheckpointExportTimestamp()}.json`;
+      try {
+        downloadJsonToHost_ACU(backupFileName, {
+          version: 1,
+          isolationKey,
+          rawFrames: raw.frames,
+          legacyFields: raw.legacyFields,
+          chatMeta: raw.chatMeta,
+          checkpoint: built,
+        });
+      } catch (backupError) {
+        throw new Error(
+          `原始 frame 备份导出失败，已取消恢复以免丢失原始数据：${backupError instanceof Error ? backupError.message : '未知错误'}`,
+        );
+      }
       // Convergence: purge every floor frame for this slot and rewrite the
       // currently-valid catalog as one fresh snapshot at the latest AI
       // floor, preserving template override, guide and locks. Corrupt
@@ -697,13 +1241,16 @@ export function useDataManagement() {
       const remaining = readSessionWarnings();
       v2RecoverySummary.value = null;
       refresh();
+      const backupNote = raw.frames.length > 0
+        ? `原始 frame 已导出备份（${raw.frames.length} 帧，${backupFileName}）。`
+        : '恢复前备份已导出。';
       if (remaining.length > 0) {
         toast.warning(
-          `Checkpoint 收敛重建已完成，但仍检测到 ${remaining.length} 条恢复警告，请重新诊断。`,
+          `Checkpoint 收敛重建已完成，但仍检测到 ${remaining.length} 条恢复警告，请重新诊断。${backupNote}`,
           { muteable: false, durationMs: 6000 },
         );
       } else {
-        toast.success('已完成 Checkpoint 收敛重建，当前会话警告已清除。', { muteable: false });
+        toast.success(`已完成 Checkpoint 收敛重建，当前会话警告已清除。${backupNote}`, { muteable: false });
       }
     } catch (error) {
       logger.error('[UDB-V3] commitV2Recovery failed', error);
@@ -1121,6 +1668,25 @@ export function useDataManagement() {
       const previousOverrides = isRecordValue(profileBefore.sections.chatTemplateOverrides)
         ? { ...(profileBefore.sections.chatTemplateOverrides as Record<string, unknown>) }
         : null;
+      // PR-24: the per-isolation custom template slot is what
+      // `resolveActiveTemplateJson` falls back to after the preset name
+      // is cleared, so a reset that leaves it in place silently keeps
+      // the old custom template. Snapshot it for rollback and clear it
+      // together with the preset name below.
+      const snapshotBefore = settings.getSnapshot();
+      const hadCustomTemplate = Object.prototype.hasOwnProperty.call(
+        snapshotBefore.customTemplates,
+        activeCode,
+      );
+      const previousCustomTemplate = snapshotBefore.customTemplates[activeCode];
+      // Chat template archives live in the chat-meta scoped configs;
+      // snapshot them so a failed apply can restore them cleanly.
+      const chatForMeta = bridge.runtime.services.host.getChat();
+      const metaStore = new UdbChatMetaStore();
+      const metaBefore = metaStore.readChatMeta(chatForMeta);
+      const scopedConfigsBefore = metaBefore
+        ? (cloneJsonValue(metaBefore.scopedConfigs) as Record<string, Record<string, unknown>>)
+        : null;
 
       const rollbackSettings = async (): Promise<void> => {
         await settings.withWrite(draft => {
@@ -1138,7 +1704,27 @@ export function useDataManagement() {
           if (previousOverrides && chatId) {
             profile.sections.chatTemplateOverrides = { ...previousOverrides };
           }
+          if (hadCustomTemplate && previousCustomTemplate !== undefined) {
+            draft.customTemplates[activeCode] = previousCustomTemplate;
+          } else {
+            delete draft.customTemplates[activeCode];
+          }
         }).catch((): void => undefined);
+        if (scopedConfigsBefore) {
+          try {
+            const currentMeta = metaStore.readChatMeta(chatForMeta);
+            if (currentMeta) {
+              metaStore.writeChatMeta(chatForMeta, {
+                ...currentMeta,
+                scopedConfigs: cloneJsonValue(scopedConfigsBefore),
+                updatedAt: Date.now(),
+              });
+            }
+          } catch {
+            // Best-effort meta rollback; settings rollback above is the
+            // primary guarantee and the failure is logged by the caller.
+          }
+        }
       };
 
       const result = await settings.withWrite(draft => {
@@ -1179,18 +1765,49 @@ export function useDataManagement() {
         if (cleanup.restoreTemplateAndPrompts) {
           profile.activeTemplatePresetName = '';
           delete profile.sections.charCardPrompt;
+          // Clear the per-isolation custom template slot too, so the
+          // built-in default template is what actually resolves now
+          // (PR-24; master applied the default snapshot to the scope).
+          delete draft.customTemplates[activeCode];
         }
       });
       if (!result.ok) {
         throw new Error(result.error || '恢复默认 settings 保存失败。');
       }
 
+      // Clear this chat's template archives from the chat meta (master
+      // `clearCurrentChatTemplateSnapshots_ACU` cleared archives along
+      // with the override). Done before applying the template, whose
+      // save persists the cleaned meta; rollback restores the snapshot.
+      if (cleanup.restoreTemplateAndPrompts || cleanup.clearTemplateSnapshots) {
+        if (metaBefore) {
+          const nextScoped: Record<string, Record<string, unknown>> = {};
+          for (const [slot, config] of Object.entries(metaBefore.scopedConfigs)) {
+            const nextConfig: Record<string, unknown> = { ...(config as Record<string, unknown>) };
+            delete nextConfig['templateArchives'];
+            delete nextConfig['chatTemplateArchives'];
+            delete nextConfig['templateArchiveEntries'];
+            nextScoped[slot] = nextConfig;
+          }
+          metaStore.writeChatMeta(chatForMeta, {
+            ...metaBefore,
+            scopedConfigs: nextScoped,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+
       // Actually APPLY the (now default) template to the current chat so
       // the runtime catalog + guide reflect it, instead of only flipping
-      // settings fields. Skipped silently when the chat has no message /
-      // SQL yet (nothing to commit into); a failed apply rolls settings back.
+      // settings fields. Never report success when the application had
+      // to be skipped (SQL unready / no chat / no template): roll the
+      // settings + archives changes back and surface the failure
+      // (PR-24).
       if (cleanup.restoreTemplateAndPrompts || cleanup.clearTemplateSnapshots) {
-        if (rejectStaleActionScope(scope)) return;
+        if (rejectStaleActionScope(scope)) {
+          await rollbackSettings();
+          return;
+        }
         const tableDomain = bridge.runtime.services.table as unknown as {
           isSqlReadReady?: () => boolean;
           applyTemplateCatalog?: (
@@ -1199,24 +1816,29 @@ export function useDataManagement() {
           ) => Promise<{ ok: boolean }>;
         };
         const defaultCatalog = parseTemplateCatalogJsonLocal(settings.getActiveTemplateJson());
-        if (
-          defaultCatalog
-          && typeof tableDomain.applyTemplateCatalog === 'function'
-          && typeof tableDomain.isSqlReadReady === 'function'
-          && tableDomain.isSqlReadReady()
-          && bridge.runtime.services.host.getChatLength() > 0
-        ) {
-          let applyError = '';
-          try {
-            const applied = await tableDomain.applyTemplateCatalog(defaultCatalog, { preserveExistingRows: true });
-            if (!applied.ok) applyError = '默认模板应用到当前聊天失败。';
-          } catch (error) {
-            applyError = error instanceof Error ? error.message : '默认模板应用失败。';
-          }
-          if (applyError) {
-            await rollbackSettings();
-            throw new Error(`${applyError}已回滚恢复默认设置更改。`);
-          }
+        const skipReason = !defaultCatalog
+          ? '无法解析要恢复的默认模板'
+          : typeof tableDomain.applyTemplateCatalog !== 'function'
+            ? '当前表格服务不支持模板应用'
+            : typeof tableDomain.isSqlReadReady !== 'function' || !tableDomain.isSqlReadReady()
+              ? 'SQL 运行时未就绪'
+              : bridge.runtime.services.host.getChatLength() <= 0
+                ? '当前聊天没有消息'
+                : '';
+        if (skipReason || !defaultCatalog) {
+          await rollbackSettings();
+          throw new Error(`默认模板未能应用到当前聊天（${skipReason || '未知原因'}），已回滚恢复默认设置更改。`);
+        }
+        let applyError = '';
+        try {
+          const applied = await tableDomain.applyTemplateCatalog(defaultCatalog, { preserveExistingRows: true });
+          if (!applied.ok) applyError = '默认模板应用到当前聊天失败。';
+        } catch (error) {
+          applyError = error instanceof Error ? error.message : '默认模板应用失败。';
+        }
+        if (applyError) {
+          await rollbackSettings();
+          throw new Error(`${applyError}已回滚恢复默认设置更改。`);
         }
       }
       useRouterStore().syncFeatureGatesFromSettings();
@@ -1239,6 +1861,71 @@ export function useDataManagement() {
       return 'purge';
     }
     return 'range';
+  }
+
+  async function resolveWorldbookTargetBook(): Promise<string | null> {
+    const bridge = getUiBridge();
+    if (!bridge) return null;
+    const host = bridge.runtime.services.host;
+    if (!host.isWorldbookAvailable()) return null;
+    try {
+      const sections = bridge.runtime.services.settings.getActiveProfile().sections;
+      const wbRecord = isRecordValue(sections['worldbookConfig']) ? sections['worldbookConfig'] : undefined;
+      const rawTarget = typeof wbRecord?.['injectionTarget'] === 'string' && wbRecord['injectionTarget'].trim()
+        ? wbRecord['injectionTarget'].trim()
+        : 'character';
+      if (rawTarget === 'character') {
+        const binding = await host.getCharacterWorldbookBinding();
+        return binding.primary ?? null;
+      }
+      return rawTarget;
+    } catch {
+      return null;
+    }
+  }
+
+  const DB_GENERATED_WORLDBOOK_COMMENTS_ACU: readonly string[] = [
+    'TavernDB-ACU-WrapperStart',
+    'TavernDB-ACU-WrapperEnd',
+    'TavernDB-ACU-PersonsHeader',
+    'TavernDB-ACU-MemoryStart',
+    'TavernDB-ACU-MemoryEnd',
+  ];
+
+  function isDatabaseGeneratedWorldbookComment(comment: unknown): boolean {
+    const text = String(comment ?? '');
+    return DB_GENERATED_WORLDBOOK_COMMENTS_ACU.some(target =>
+      text === target || new RegExp(`^ACU-\\[[^\\]]+\\]-${target}$`).test(text),
+    );
+  }
+
+  /**
+   * Deletes database-generated wrapper/header worldbook entries from
+   * the injection-target book (master
+   * `cleanupDatabaseGeneratedWorldbookEntries_ACU`). Failures are
+   * collected as warnings, never thrown — the chat purge itself has
+   * already been saved at this point.
+   */
+  async function cleanupDatabaseGeneratedWorldbookEntries(): Promise<string[]> {
+    const warnings: string[] = [];
+    const bridge = getUiBridge();
+    if (!bridge) return warnings;
+    const host = bridge.runtime.services.host;
+    if (!host.isWorldbookAvailable()) return warnings;
+    try {
+      const book = await resolveWorldbookTargetBook();
+      if (!book) return warnings;
+      const entries = await host.getWorldbookEntries(book);
+      const uids = entries
+        .filter(entry => isDatabaseGeneratedWorldbookComment(entry.comment))
+        .map(entry => entry.uid);
+      if (uids.length > 0) {
+        await host.deleteWorldbookEntries(book, uids);
+      }
+    } catch (error) {
+      warnings.push(`数据库派生世界书条目清理失败：${error instanceof Error ? error.message : '未知错误'}`);
+    }
+    return warnings;
   }
 
   async function deleteLocalData(
@@ -1284,11 +1971,194 @@ export function useDataManagement() {
         throw new Error('当前表格服务不支持按楼层范围删除或清空操作。');
       }
 
+      const host = bridge.runtime.services.host;
+      const chat = host.getChat() as unknown as Array<Record<string, unknown>>;
+      const chatId = String(host.getChatId() ?? '');
+
       if (expectedPath === 'purge') {
+        // ── P0-15 hard purge (master `purgeCurrentChatDatabaseState_ACU`
+        // parity): clear ALL isolation keys' v3 frames (the domain purge
+        // only clears the active slot), legacy `TavernDB_ACU_*` fields
+        // and chatMetadata containers on every message, the chat
+        // template override + archives (via the meta field), then
+        // verify the strict save before claiming success — rolling the
+        // chat fields back when the save fails.
+        const messageSnapshot = snapshotChatMessageFields(chat, PURGE_MESSAGE_FIELDS_ACU);
+        const metadataRecord = (() => {
+          try {
+            return host.getChatMetadata?.() ?? null;
+          } catch {
+            return null;
+          }
+        })();
+        const metadataSnapshot = snapshotChatMetadataContainers(metadataRecord);
+        const isolationKeysBefore = new Set<string>([
+          ...collectChatIsolationKeys(chat),
+          activeCode,
+        ]);
+        const overridesBefore = isRecordValue(settings.getActiveProfile().sections.chatTemplateOverrides)
+          ? { ...(settings.getActiveProfile().sections.chatTemplateOverrides as Record<string, unknown>) }
+          : {};
+        const hadOverrideBefore = !!chatId && Object.prototype.hasOwnProperty.call(overridesBefore, chatId);
+        const rollbackPurge = async (): Promise<void> => {
+          restoreChatMessageFields(messageSnapshot);
+          restoreChatMetadataContainers(metadataRecord, metadataSnapshot);
+          if (chatId && hadOverrideBefore) {
+            await settings.withWrite(draft => {
+              const profile = draft.profiles[activeCode];
+              if (!profile) return;
+              const map = { ...overridesBefore };
+              profile.sections.chatTemplateOverrides = map;
+            }).catch((): void => undefined);
+          }
+          await host.saveChat({ immediate: true }).catch((): boolean => false);
+        };
+
         const purgeRes = await tableDomain.purgeChatData();
+        if (!purgeRes.ok) {
+          await rollbackPurge();
+          toast.error('硬清空失败，已回滚并严格保存恢复状态。', { muteable: false });
+          return;
+        }
+
+        let extraClearedFrames = 0;
+        let extraTouchedMessages = 0;
+        for (const message of chat) {
+          let touched = false;
+          const envelope = message[UDB_V3_MESSAGE_FIELD];
+          if (isRecordValue(envelope) && Object.keys(envelope).length > 0) {
+            extraClearedFrames += Object.keys(envelope).length;
+            delete message[UDB_V3_MESSAGE_FIELD];
+            touched = true;
+          }
+          if (clearLegacyTableDataOnMessage(message, null)) touched = true;
+          if (clearKnownFieldsOnMessage(message, LEGACY_SCOPE_CONTAINER_FIELDS_ACU)) touched = true;
+          if (Object.prototype.hasOwnProperty.call(message, UDB_V3_CHAT_META_FIELD)) {
+            delete message[UDB_V3_CHAT_META_FIELD];
+            touched = true;
+          }
+          if (touched) extraTouchedMessages += 1;
+        }
+        let clearedMetadataContainers = 0;
+        if (metadataRecord) {
+          for (const field of LEGACY_SCOPE_CONTAINER_FIELDS_ACU) {
+            for (const key of [field, `${field}__chatId`]) {
+              if (Object.prototype.hasOwnProperty.call(metadataRecord, key)) {
+                delete metadataRecord[key];
+                clearedMetadataContainers += 1;
+              }
+            }
+          }
+        }
+        if (chatId) {
+          const overrideWrite = await settings.withWrite(draft => {
+            const profile = draft.profiles[activeCode];
+            if (!profile) return;
+            const current = profile.sections.chatTemplateOverrides;
+            if (isRecordValue(current)) {
+              const next = { ...current };
+              delete next[chatId];
+              profile.sections.chatTemplateOverrides = next;
+            }
+          });
+          if (!overrideWrite.ok) {
+            await rollbackPurge();
+            toast.error(
+              `硬清空失败：聊天模板覆盖保存失败（${overrideWrite.error || '设置写入失败'}），已回滚。`,
+              { muteable: false },
+            );
+            return;
+          }
+        }
+
+        // Strict save verification: never show a success toast when the
+        // host save failed (master fail-closed purge semantics).
+        const persisted = await host.saveChat({ immediate: true });
+        if (!persisted) {
+          await rollbackPurge();
+          toast.error('硬清空严格保存失败，已回滚并严格保存恢复状态。', { muteable: false });
+          return;
+        }
+        const cleanupWarnings: string[] = [];
+        // Derived resources: chat vector indexes for every isolation
+        // key that had frames, then database-generated worldbook
+        // entries. Failures degrade to warnings (data is saved).
+        if (chatId && typeof bridge.runtime.services.vector.deleteScopeIndex === 'function') {
+          for (const key of isolationKeysBefore) {
+            try {
+              const cleared = await bridge.runtime.services.vector.deleteScopeIndex(chatId, key);
+              if (cleared === false) {
+                cleanupWarnings.push(`向量索引清理失败（${key || '默认隔离'}）`);
+              }
+            } catch (vectorError) {
+              cleanupWarnings.push(
+                `向量索引清理失败（${key || '默认隔离'}）：${vectorError instanceof Error ? vectorError.message : '未知错误'}`,
+              );
+            }
+          }
+        }
+        cleanupWarnings.push(...await cleanupDatabaseGeneratedWorldbookEntries());
+
+        // Fall back cleanly to a header-only template structure so the
+        // purged chat is immediately usable (master rebuilds the
+        // global template's pristine empty structure after purge).
+        let fallbackApplied = false;
+        try {
+          const tableCtl = tableDomain as unknown as {
+            isSqlReadReady?: () => boolean;
+            applyTemplateCatalog?: (
+              templateCatalog: TableCatalog,
+              options?: { preserveExistingRows?: boolean },
+            ) => Promise<{ ok: boolean }>;
+          };
+          const defaultCatalog = parseTemplateCatalogJsonLocal(settings.getActiveTemplateJson());
+          if (
+            defaultCatalog
+            && typeof tableCtl.applyTemplateCatalog === 'function'
+            && typeof tableCtl.isSqlReadReady === 'function'
+            && tableCtl.isSqlReadReady()
+            && host.getChatLength() > 0
+          ) {
+            const applied = await tableCtl.applyTemplateCatalog(
+              blankCatalogFromTemplate(defaultCatalog),
+              { preserveExistingRows: false },
+            );
+            if (applied.ok) {
+              fallbackApplied = true;
+            } else {
+              cleanupWarnings.push('硬清空已完成，但回落全局模板空结构失败。');
+            }
+          }
+        } catch (fallbackError) {
+          cleanupWarnings.push(
+            `硬清空已完成，但回落全局模板空结构失败：${maskSensitiveLogText(fallbackError instanceof Error ? fallbackError.message : '未知错误')}`,
+          );
+        }
+        if (fallbackApplied) {
+          try {
+            const book = await resolveWorldbookTargetBook();
+            const catalogNow = tableDomain.getCatalog();
+            if (book && catalogNow) {
+              await bridge.runtime.services.worldbook.syncCatalogToWorldbook(catalogNow, book, {
+                isolationKey: activeCode,
+              });
+            }
+          } catch (syncError) {
+            logger.warn('[UDB-V3] worldbook sync after purge fallback failed', syncError);
+          }
+        }
+
         refresh();
-        if (purgeRes.clearedFrames > 0 || purgeRes.clearedMeta) {
-          toast.success(`已清空当前聊天的本地数据（${purgeRes.clearedFrames} 帧）。`, { muteable: false });
+        const totalCleared = purgeRes.clearedFrames + extraClearedFrames;
+        if (totalCleared > 0 || purgeRes.clearedMeta || extraTouchedMessages > 0 || clearedMetadataContainers > 0) {
+          if (cleanupWarnings.length > 0) {
+            toast.warning(
+              `已清空当前聊天的本地数据（${totalCleared} 帧）。警告：${maskSensitiveLogText(cleanupWarnings[0] ?? '')}`,
+              { muteable: false, durationMs: 6000 },
+            );
+          } else {
+            toast.success(`已清空当前聊天的本地数据（${totalCleared} 帧）。`, { muteable: false });
+          }
         } else {
           toast.info('当前聊天没有需要清空的本地数据。', { muteable: false });
         }
@@ -1296,18 +2166,86 @@ export function useDataManagement() {
         const totalFloors = Math.max(1, getAiMessageCount());
         const effectiveStart = start ?? 1;
         const effectiveEnd = end ?? totalFloors;
+        // Snapshot v3 envelopes + legacy fields so a failed strict save
+        // can roll back both the domain range delete and the legacy
+        // clearing below (never claim success on a failed save).
+        const rollbackSnapshot = snapshotChatMessageFields(chat, [
+          UDB_V3_MESSAGE_FIELD,
+          ...LEGACY_MESSAGE_TABLE_FIELDS_ACU,
+        ]);
         const deleteRes = await tableDomain.deleteDataInFloorRange(
           effectiveStart,
           effectiveEnd,
           sheetKeys ?? undefined,
         );
+
+        // Pure-legacy chats (no v3 write yet) have no frames for the
+        // domain delete to remove; clear their legacy fields in range
+        // directly instead of silently reporting "没有数据" (P0-15).
+        const targetSet = sheetKeys ? new Set(sheetKeys) : null;
+        let legacyClearedMessages = 0;
+        let aiFloor = 0;
+        const targetIndices = new Set<number>();
+        chat.forEach((message, index) => {
+          if (isAiFloor(message)) {
+            aiFloor += 1;
+            if (aiFloor >= effectiveStart && aiFloor <= effectiveEnd) targetIndices.add(index);
+          }
+        });
+        for (const [index, message] of chat.entries()) {
+          if (!targetIndices.has(index)) continue;
+          const identity = message['TavernDB_ACU_Identity'];
+          const ownsLegacy = mode === 'all'
+            || identity === undefined
+            || identity === ''
+            || identity === activeCode;
+          if (!ownsLegacy) {
+            if (Object.prototype.hasOwnProperty.call(message, 'TavernDB_ACU_LocalMessageAnchor')) {
+              delete message['TavernDB_ACU_LocalMessageAnchor'];
+              legacyClearedMessages += 1;
+            }
+            continue;
+          }
+          if (clearLegacyTableDataOnMessage(message, targetSet)) {
+            legacyClearedMessages += 1;
+          }
+        }
+
+        const rangeAffectedFrames = deleteRes.removedFrames + deleteRes.modifiedFrames;
+        const persisted = rangeAffectedFrames > 0 || legacyClearedMessages > 0
+          ? await host.saveChat({ immediate: true })
+          : true;
+        if (!persisted) {
+          restoreChatMessageFields(rollbackSnapshot);
+          await host.saveChat({ immediate: true }).catch((): boolean => false);
+          toast.error('按范围删除保存失败，已回滚删除并严格保存恢复状态。', { muteable: false });
+          return;
+        }
+
         refresh();
         const affected = deleteRes.removedFrames + deleteRes.modifiedFrames;
-        if (affected > 0) {
+        if (affected > 0 || legacyClearedMessages > 0) {
+          const legacyNote = legacyClearedMessages > 0
+            ? `，清理 ${legacyClearedMessages} 条消息的旧格式数据`
+            : '';
           toast.success(
-            `已按范围删除第 ${effectiveStart}~${effectiveEnd} 楼数据（移除 ${deleteRes.removedFrames} 帧，更新 ${deleteRes.modifiedFrames} 帧）。`,
+            `已按范围删除第 ${effectiveStart}~${effectiveEnd} 楼数据（移除 ${deleteRes.removedFrames} 帧，更新 ${deleteRes.modifiedFrames} 帧${legacyNote}）。`,
             { muteable: false },
           );
+          // Best-effort worldbook resync so derived entries reflect the
+          // deletion; failures are logged, not flipped into errors.
+          try {
+            const book = await resolveWorldbookTargetBook();
+            const catalogNow = tableDomain.getCatalog();
+            if (book && catalogNow) {
+              await bridge.runtime.services.worldbook.syncCatalogToWorldbook(catalogNow, book, {
+                isolationKey: activeCode,
+              });
+            }
+          } catch (syncError) {
+            logger.warn('[UDB-V3] worldbook sync after range delete failed', syncError);
+          }
+          refresh();
         } else {
           toast.info('没有发现符合当前楼层范围的数据。', { muteable: false });
         }

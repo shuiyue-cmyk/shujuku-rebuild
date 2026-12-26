@@ -12,9 +12,15 @@ import {
 import {
   parseWorldbookReadConfigFromSection,
   type BuildFillMessagesOptions,
+  type DeleteFloorRangeResult,
   type RunFillBatchRequest,
   type RunFillBatchResult,
 } from '../../domain/table/table-domain';
+import {
+  decodeCatalogCompact,
+  UDB_V3_MESSAGE_FIELD,
+  type UdbV3SlotFrame,
+} from '../../infra/persistence';
 import { getUiBridge, getUiLogger, notifyTableFillRunEnded } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
@@ -62,6 +68,27 @@ function asFillMessagesCapable(table: unknown): FillMessagesCapableTableDomain |
   return null;
 }
 
+/** Structural view of the domain's floor-range deletion (clear-before-refill). */
+interface RangeDeletableTableDomain {
+  deleteDataInFloorRange(
+    startFloor: number,
+    endFloor: number,
+    targetSheetKeys?: readonly string[],
+  ): Promise<DeleteFloorRangeResult>;
+}
+
+function asRangeDeletableTableDomain(table: unknown): RangeDeletableTableDomain | null {
+  if (
+    table !== null
+    && typeof table === 'object'
+    && 'deleteDataInFloorRange' in table
+    && typeof (table as Record<string, unknown>)['deleteDataInFloorRange'] === 'function'
+  ) {
+    return table as RangeDeletableTableDomain;
+  }
+  return null;
+}
+
 function readHiddenChronicleRowIds(table: unknown): readonly string[] {
   if (
     table !== null
@@ -77,6 +104,111 @@ function readHiddenChronicleRowIds(table: unknown): readonly string[] {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const LEGACY_TRACKED_FIELDS_ACU: readonly string[] = [
+  'TavernDB_ACU_IsolatedData',
+  'TavernDB_ACU_IndependentData',
+  'TavernDB_ACU_Data',
+  'TavernDB_ACU_SummaryData',
+  'TavernDB_ACU_ModifiedKeys',
+  'TavernDB_ACU_UpdateGroupKeys',
+];
+
+function legacyValueMentionsSheet(value: unknown, sheetKey: string, depth: number): boolean {
+  if (depth > 5 || value === null || value === undefined) return false;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return legacyValueMentionsSheet(JSON.parse(trimmed) as unknown, sheetKey, depth + 1);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  if (Array.isArray(value)) {
+    return value.some(item => item === sheetKey || legacyValueMentionsSheet(item, sheetKey, depth + 1));
+  }
+  if (isPlainRecord(value)) {
+    for (const [key, entry] of Object.entries(value)) {
+      if (key === sheetKey) return true;
+      if (legacyValueMentionsSheet(entry, sheetKey, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function readV3SlotFrameForKey(message: unknown, isolationKey: string): UdbV3SlotFrame | null {
+  if (!isPlainRecord(message)) return null;
+  const envelope = message[UDB_V3_MESSAGE_FIELD];
+  if (!isPlainRecord(envelope)) return null;
+  const raw = envelope[isolationKey.trim()];
+  if (!isPlainRecord(raw)) return null;
+  if (raw['kind'] === 'snap' || raw['kind'] === 'delta') {
+    return raw as unknown as UdbV3SlotFrame;
+  }
+  return null;
+}
+
+/**
+ * Derives each sheet's last tracked (actually filled) AI floor from the
+ * chat's own table history — v3 frames touching the sheet (snapshots
+ * containing it, delta added/changed/dropped sheets) plus legacy
+ * `TavernDB_ACU_*` containers mentioning it. This is the v3 analogue of
+ * master's `resolveTableHistoryStateFromChat_ACU`
+ * (`lastTrackedUpdateAiFloor`, update-orchestrator.ts:4431): auto-fill
+ * commits frames but never writes `manualFillProgressByScope`, so the
+ * catch-up watermark must consult history or it re-fills already-filled
+ * floors from floor 0 (TB-10).
+ */
+function deriveTrackedAiFloorBySheet(
+  chat: readonly unknown[],
+  isolationKey: string,
+  targetSheetKeys: readonly string[],
+): { tracked: Map<string, number>; hasAnyFrame: boolean } {
+  const tracked = new Map<string, number>();
+  const targetSet = new Set(targetSheetKeys);
+  let hasAnyFrame = false;
+  let aiFloor = 0;
+  const touch = (sheetKey: string): void => {
+    if (!targetSet.has(sheetKey)) return;
+    if (aiFloor > (tracked.get(sheetKey) ?? 0)) tracked.set(sheetKey, aiFloor);
+  };
+  for (const message of chat) {
+    if (isPlainRecord(message) && isAiFloor(message)) aiFloor += 1;
+    if (!isPlainRecord(message)) continue;
+    const frame = readV3SlotFrameForKey(message, isolationKey);
+    if (frame) {
+      hasAnyFrame = true;
+      if (frame.kind === 'snap') {
+        try {
+          for (const { sheetKey } of getSortedSheets(decodeCatalogCompact(frame.catalog))) {
+            touch(sheetKey);
+          }
+        } catch {
+          // Corrupt snapshot: other frames/legacy evidence still count.
+        }
+      } else {
+        for (const compact of frame.delta.addedSheets ?? []) touch(compact.sheetKey);
+        for (const sheetDelta of frame.delta.sheets ?? []) touch(sheetDelta.sheetKey);
+        for (const sheetKey of frame.delta.droppedSheetKeys ?? []) touch(sheetKey);
+      }
+      for (const sheetKey of frame.changedSheetKeys ?? []) touch(sheetKey);
+    }
+    for (const sheetKey of targetSet) {
+      for (const field of LEGACY_TRACKED_FIELDS_ACU) {
+        if (Object.prototype.hasOwnProperty.call(message, field)
+          && legacyValueMentionsSheet(message[field], sheetKey, 0)) {
+          hasAnyFrame = true;
+          touch(sheetKey);
+          break;
+        }
+      }
+    }
+  }
+  return { tracked, hasAnyFrame };
 }
 
 function buildWorldbookReadConfigFromSections(
@@ -626,6 +758,18 @@ export function useManualUpdate(): ManualUpdateState {
       globalStartOrdinal = aiMessageIndices.filter(idx => idx <= lastFrameIdx).length;
     }
 
+    // TB-10: auto-fill commits chat frames but never writes the manual
+    // progress record, so the watermark also consults the actual chat
+    // table history (`lastTrackedUpdateAiFloor` analogue). A sheet only
+    // ever auto-filled must not restart from floor 0 just because a
+    // manual record exists for another sheet.
+    const historyChat = bridge?.runtime.services.host.getChat() ?? [];
+    const trackedHistory = deriveTrackedAiFloorBySheet(
+      historyChat,
+      scope.isolationKey,
+      targetKeys,
+    );
+
     const ordinalByMessageIndex = new Map<number, number>();
     aiMessageIndices.forEach((messageIndex, ordinal) => {
       ordinalByMessageIndex.set(messageIndex, ordinal + 1);
@@ -634,11 +778,21 @@ export function useManualUpdate(): ManualUpdateState {
     const startBySheet = new Map<string, number>();
     for (const sheetKey of targetKeys) {
       const recorded = progress?.[sheetKey];
-      // A recorded per-sheet watermark wins; a sheet missing from an existing
-      // progress record was never filled (new/imported sheet) and starts at
-      // 0. Only chats with no progress record at all fall back to the
-      // global frame watermark.
-      startBySheet.set(sheetKey, recorded !== undefined ? recorded : progress !== null ? 0 : globalStartOrdinal);
+      const historyTracked = trackedHistory.tracked.get(sheetKey);
+      const candidates = [recorded, historyTracked].filter(
+        (value): value is number => value !== undefined,
+      );
+      if (candidates.length > 0) {
+        startBySheet.set(sheetKey, Math.max(...candidates));
+      } else {
+        // Never filled by either path: start at 0 when any progress/frame
+        // evidence exists (new/imported sheet); only chats with no
+        // evidence at all fall back to the global frame watermark.
+        startBySheet.set(
+          sheetKey,
+          progress !== null || trackedHistory.hasAnyFrame ? 0 : globalStartOrdinal,
+        );
+      }
     }
 
     const sheetsByStart = new Map<number, string[]>();
@@ -713,7 +867,7 @@ export function useManualUpdate(): ManualUpdateState {
       return;
     }
     const tableDomain = bridge.runtime.services.table;
-    const catalog = tableDomain.getCatalog();
+    let catalog = tableDomain.getCatalog();
     if (!catalog) {
       finishToast('warning', '当前表格运行时未就绪。');
       return;
@@ -851,19 +1005,26 @@ export function useManualUpdate(): ManualUpdateState {
         rangeEndAiFloor,
         targetSheetKeys: targetKeys.slice(),
         completedThroughBySheet: { ...completedThrough },
-        backupCatalog: null,
+        // Persist the pre-refill backup from the start (master
+        // ManualRefillSession parity): after clear-before-refill a crash
+        // or reload must still find the backup to restore/resume from,
+        // not a session whose backup only appears on graceful failure.
+        backupCatalog: backupSnapshot ? cloneCatalog(backupSnapshot) : null,
         updatedAt: Date.now(),
       };
       refillSession.value = sessionRecord;
       persistRefillSession(scope, sessionRecord);
     }
 
-    const persistIncompleteSession = (withBackup: boolean): void => {
+    const persistIncompleteSession = (_withBackup: boolean): void => {
       if (!sessionRecord) return;
       const next: ManualRefillSessionRecord = {
         ...sessionRecord,
         completedThroughBySheet: { ...completedThrough },
-        backupCatalog: withBackup && backupSnapshot ? cloneCatalog(backupSnapshot) : null,
+        // The pre-refill backup rides along on every persisted incomplete
+        // session (range was already cleared, so partial progress still
+        // needs the backup for manual restore after a reload).
+        backupCatalog: backupSnapshot ? cloneCatalog(backupSnapshot) : null,
         updatedAt: Date.now(),
       };
       sessionRecord = next;
@@ -910,6 +1071,53 @@ export function useManualUpdate(): ManualUpdateState {
     };
 
     try {
+      // P0-24 clear-before-refill (master `clearBeforeUpdate: true`,
+      // update-orchestrator.ts:5612,5764): a fresh manual refill first
+      // deletes the target tables' old data inside the refill range
+      // (pre-range data stays as the refill baseline), then refills onto
+      // the cleared state. Without this, stale rows/errors from the old
+      // fill survive underneath the new one. Resume skips the clear (the
+      // original run already cleared; completed sheets hold fresh data).
+      // Zero-commit failures after the clear roll back via the persisted
+      // pre-refill backup in `restoreBackupIfNeeded`.
+      if (mode === 'manual' && sessionRecord && sessionRecord.rangeEndAiFloor >= sessionRecord.rangeStartAiFloor
+        && sessionRecord.rangeEndAiFloor > 0 && chunks.length > 0) {
+        if (signal.aborted) {
+          await finishTerminated();
+          return;
+        }
+        const rangeDeletable = asRangeDeletableTableDomain(tableDomain);
+        if (rangeDeletable) {
+          let clearError = '';
+          try {
+            const clearResult = await rangeDeletable.deleteDataInFloorRange(
+              sessionRecord.rangeStartAiFloor,
+              sessionRecord.rangeEndAiFloor,
+              targetKeys,
+            );
+            if (!clearResult.ok) clearError = '范围数据清理被拒绝。';
+          } catch (error) {
+            clearError = error instanceof Error ? error.message : '范围数据清理失败。';
+          }
+          if (!isChatActionScopeCurrent_ACU(scope)) {
+            persistIncompleteSession(true);
+            finishToast('warning', CHAT_ACTION_SCOPE_CHANGED_MESSAGE_ACU);
+            return;
+          }
+          if (clearError) {
+            const restored = await restoreBackupIfNeeded();
+            if (!restored) persistIncompleteSession(true);
+            finishToast(
+              'error',
+              restored
+                ? `手动重填前清理范围数据失败：${clearError}（已自动恢复执行前备份）`
+                : `手动重填前清理范围数据失败：${clearError}`,
+            );
+            return;
+          }
+          catalog = tableDomain.getCatalog() ?? catalog;
+        }
+      }
       const fillMessagesCapable = asFillMessagesCapable(tableDomain);
       for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
         const chunk = chunks[chunkIdx]!;
@@ -1149,7 +1357,7 @@ export function useManualUpdate(): ManualUpdateState {
       const confirmed = await dialogStore.confirm({
         title: '执行手动填表',
         message: `即将执行手动填表。\n\n本次范围：${manualRefillRangeLabel.value}\n选中表：${selectedSheetSummary.value}\n注入目标：${injectionTargetLabel(sections)}`,
-        dangerMessage: '失败且尚未写入任何数据时会自动恢复执行前备份；已部分写入时会保留备份，可在当前聊天内手动恢复。存档进度以 AI 回复楼层为准。',
+        dangerMessage: '系统会先删除本次重填范围内选中表的旧数据，再以清理后的状态作为填表基底重新填写；范围外数据与未选中的表不会被删除。失败且尚未写入任何新数据时会自动恢复执行前备份；已部分写入时会保留备份，可在当前聊天内手动恢复或继续重填。存档进度以 AI 回复楼层为准。',
         confirmLabel: '确认并继续',
         cancelLabel: '取消',
         confirmVariant: 'danger',

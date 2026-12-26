@@ -36,6 +36,7 @@ import type {
   IContinuationDomain,
   IOptimizationDomain,
   IVectorDomain,
+  TokenSavingsSettings,
   VectorSearchHit,
 } from '../../domain/m5-contracts';
 import type { ContinuationHostGenerationBridge } from '../../domain/continuation/host-generation-bridge';
@@ -63,6 +64,16 @@ import {
   selectVerifiedCompressionOutputs,
   type ChronicleEntryInput,
 } from '../../domain/optimization/token-savings';
+import {
+  getLockScopeKey,
+  resolveLockStateForSheet,
+} from '../../domain/table/table-lock-manager';
+import { encodeCatalogCompact } from '../../infra/persistence/codec';
+import {
+  UDB_V3_FORMAT_VERSION,
+  UDB_V3_MESSAGE_FIELD,
+  type UdbV3SnapshotFrame,
+} from '../../infra/persistence/types';
 import { filterRecentMessagesForContext } from '../../domain/plot/plot-task-scheduler';
 import type { MvuAnalysisGate } from './mvu-analysis-gate';
 import {
@@ -270,6 +281,15 @@ function isFlightModeActive(table: ITableDomain): boolean {
 
 function hasBatchUpdateRows(table: ITableDomain): table is ITableDomain & TableBatchUpdater {
   return typeof (table as Partial<TableBatchUpdater>).batchUpdateRows === 'function';
+}
+
+/** Concrete table domain exposes fill-end notification outside the shared contract. */
+interface TableFillRunEndedNotifier {
+  onFillRunEnded(listener: () => void): () => void;
+}
+
+function hasOnFillRunEnded(table: ITableDomain): table is ITableDomain & TableFillRunEndedNotifier {
+  return typeof (table as Partial<TableFillRunEndedNotifier>).onFillRunEnded === 'function';
 }
 
 function hasPruneFrames(table: ITableDomain): table is ITableDomain & TableFramePruner {
@@ -836,6 +856,11 @@ export class HostEventRouter implements IHostEventRouter {
   private pendingFillRerun = false;
   private pendingMutationReason: 'deleted' | 'swiped' | 'edited' | null = null;
   private readonly lastCompressedRowHashes = new Map<string, string>();
+  private chronicleShadow: {
+    readonly chatId: string | null;
+    readonly isolationKey: string;
+    readonly entries: ChronicleEntryInput[];
+  } | null = null;
   private readonly processedFloors = new Map<string, ProcessedFloorRecord>();
   private lastAiFloorSignature: string | null = null;
   private generationSeqCounter = 0;
@@ -1227,6 +1252,21 @@ export class HostEventRouter implements IHostEventRouter {
     if (this.mvuGate) {
       this.unsubscribers.push(this.mvuGate.attach());
     }
+    // TB-01: manual fill / catch-up run outside runAutoFill, so post-fill
+    // chronicle compression must hook the table domain's fill-end signal.
+    // stop()/dispose() release it through the shared unsubscribers list.
+    if (hasOnFillRunEnded(this.table)) {
+      try {
+        this.unsubscribers.push(
+          this.table.onFillRunEnded(() => {
+            this.handleExternalFillRunEnded();
+          }),
+        );
+      } catch (error: unknown) {
+        this.logger.warn(`[HostEventRouter] onFillRunEnded subscribe failed: ${errorMessage(error)}`);
+      }
+    }
+    this.seedChronicleShadow();
     this.installDocumentSendIntentCapture();
 
     subscribe('CHAT_CHANGED', (...args) => {
@@ -1409,6 +1449,7 @@ export class HostEventRouter implements IHostEventRouter {
         loadSpan.end({ ok: false, error: errorMessage(error) });
         throw error;
       }
+      this.seedChronicleShadow();
 
       if (hasContinuationLoader(this.continuation)) {
         try {
@@ -2895,6 +2936,12 @@ export class HostEventRouter implements IHostEventRouter {
               }
             }
 
+            this.chronicleShadow = {
+              chatId: activeChatId,
+              isolationKey,
+              entries: extractChronicleCompressionData(updatedCatalog)?.entries ?? [],
+            };
+
             const tokenSavings = this.optimization.getTokenSavingsSettings();
             if (
               tokenSavings.enabled
@@ -2998,12 +3045,18 @@ export class HostEventRouter implements IHostEventRouter {
       ? selectChangedChronicleEntries(changedFrom, uncompressed)
       : uncompressed;
     if (changed.length === 0) return;
-    const candidates = changed
+    const allCandidates = changed
       .map(entry => {
         const row = after.rowByRowId.get(entry.rowId);
         return row ? { rowId: entry.rowId, text: entry.text, row } : null;
       })
       .filter((c): c is { rowId: string; text: string; row: TableCellValue[] } => c !== null);
+    // P0-12: locked chronicle rows/columns/cells are never queued for
+    // background compression (baseline `blocked: 纪要已锁定` parity).
+    const lockedBeforeQueue = this.collectLockedChronicleRowIds(catalog, after.sheetKey, after.targetCol);
+    const candidates = lockedBeforeQueue.size > 0
+      ? allCandidates.filter(c => !lockedBeforeQueue.has(c.rowId))
+      : allCandidates;
     if (candidates.length === 0) return;
 
     const capturedChatId = this.host.getChatId();
@@ -3067,9 +3120,23 @@ export class HostEventRouter implements IHostEventRouter {
       }
       if (updates.length > 0) {
         if (!isCurrent()) return;
-        await this.table.batchUpdateRows(after.sheetKey, updates, floorIndex);
+        // P0-12 re-verify: a lock taken while compression was in flight wins
+        // over the compressed output — locked rows are never overwritten.
+        const lockedAtWrite = this.collectLockedChronicleRowIds(
+          this.table.getCatalog() ?? catalog,
+          after.sheetKey,
+          after.targetCol,
+        );
+        const writableUpdates = lockedAtWrite.size > 0
+          ? updates.filter(u => !lockedAtWrite.has(u.rowId))
+          : updates;
+        const writableHashes = lockedAtWrite.size > 0
+          ? appliedHashes.filter(a => !lockedAtWrite.has(a.rowId))
+          : appliedHashes;
+        if (writableUpdates.length === 0) return;
+        await this.table.batchUpdateRows(after.sheetKey, writableUpdates, floorIndex);
         // Only record compressed hashes once the batch actually landed.
-        for (const applied of appliedHashes) {
+        for (const applied of writableHashes) {
           this.lastCompressedRowHashes.set(applied.rowId, applied.hash);
         }
         if (!isCurrent()) return;
@@ -3099,6 +3166,237 @@ export class HostEventRouter implements IHostEventRouter {
         this.activeCompressionFloorIndex = null;
       }
       this.maybeRunDeferredEditedReload();
+    }
+  }
+
+  private seedChronicleShadow(): void {
+    try {
+      this.chronicleShadow = {
+        chatId: this.host.getChatId(),
+        isolationKey: this.settings.getActiveIsolationCode(),
+        entries: extractChronicleCompressionData(this.table.getCatalog())?.entries ?? [],
+      };
+    } catch {
+      this.chronicleShadow = null;
+    }
+  }
+
+  /**
+   * P0-12: rowIds in `catalog`'s chronicle sheet whose target body column is
+   * locked (row lock, column lock, or cell lock) for the current
+   * chat/isolation scope. Locks live on the active profile
+   * (`tableUpdateLocks`), keyed by `getLockScopeKey(chatId, isolationKey)`.
+   */
+  private collectLockedChronicleRowIds(
+    catalog: TableCatalog,
+    sheetKey: string,
+    targetCol: number,
+  ): ReadonlySet<string> {
+    const locked = new Set<string>();
+    try {
+      const bucket = this.settings.getActiveProfile().tableUpdateLocks?.[
+        getLockScopeKey(this.host.getChatId(), this.settings.getActiveIsolationCode())
+      ]?.[sheetKey];
+      if (!bucket) return locked;
+      const sheetEntry = getSortedSheets(catalog).find(entry => entry.sheetKey === sheetKey);
+      if (!sheetEntry) return locked;
+      const resolved = resolveLockStateForSheet(bucket, sheetEntry.sheet);
+      if (!resolved.hasAny) return locked;
+      const headers = sheetEntry.sheet.content[0] ?? [];
+      const colName = String(headers[targetCol] ?? '');
+      if (colName && resolved.colNames.has(colName)) {
+        for (const entry of extractChronicleCompressionData(catalog)?.entries ?? []) {
+          locked.add(entry.rowId);
+        }
+        return locked;
+      }
+      for (const rowId of resolved.rowIds) {
+        locked.add(rowId);
+      }
+      if (colName) {
+        for (const [rowId, cellCol] of resolved.cells) {
+          if (cellCol === colName) locked.add(rowId);
+        }
+      }
+      return locked;
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] Failed to resolve chronicle locks: ${errorMessage(error)}`);
+      return locked;
+    }
+  }
+
+  /**
+   * TB-01: post-fill hook for fills driven outside `runAutoFill` (manual fill
+   * and catch-up). The table domain fires this synchronously inside
+   * `runFillBatch`, so an in-flight auto-fill (`fillInFlight`) means
+   * `runAutoFill` will queue compression itself — skip to avoid duplicates.
+   * The shadow snapshot diffs against pre-fill chronicle entries so only
+   * entries the fill actually added/changed are compressed.
+   */
+  private handleExternalFillRunEnded(): void {
+    try {
+      if (this.disposed || !this.running) return;
+      if (this.fillInFlight) return;
+      let tokenSavings: TokenSavingsSettings | undefined;
+      try {
+        tokenSavings = this.optimization.getTokenSavingsSettings();
+      } catch {
+        return;
+      }
+      if (!tokenSavings?.enabled || !tokenSavings.autoChronicle) return;
+      const catalog = this.table.getCatalog();
+      if (!catalog) return;
+      const current = extractChronicleCompressionData(catalog);
+      if (!current) return;
+      const chatId = this.host.getChatId();
+      const isolationKey = this.settings.getActiveIsolationCode();
+      const changedFrom = this.chronicleShadow
+        && this.chronicleShadow.chatId === chatId
+        && this.chronicleShadow.isolationKey === isolationKey
+        ? this.chronicleShadow.entries
+        : current.entries;
+      this.chronicleShadow = { chatId, isolationKey, entries: current.entries };
+      let floorIndex = this.lastFilledFloorIndex;
+      try {
+        const chatNow = this.host.getChat();
+        for (let i = chatNow.length - 1; i >= 0; i -= 1) {
+          const msg = chatNow[i];
+          if (msg && isAiFloor(msg)) {
+            floorIndex = i;
+            break;
+          }
+        }
+      } catch {
+        // Keep the lastFilledFloorIndex fallback.
+      }
+      void this.runBackgroundChronicleCompression(
+        catalog,
+        Math.max(0, floorIndex),
+        this.epochGuard.current(),
+        changedFrom,
+      );
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] External fill-end compression hook failed: ${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * P0-13 plan scan (synchronous so the common no-graft mutation path gains
+   * no extra await hops): when a deleted/swiped floor carried the sole
+   * intact `snap` frame, the surviving `delta` frames can no longer replay
+   * and the reload would wipe the table to empty. Returns the graft target
+   * (latest surviving frame-bearing AI floor, falling back to the latest
+   * frame floor, then the latest AI / non-user floor — baseline
+   * checkpoint-delete-guard graft parity) or null when no graft is needed.
+   */
+  private findSnapGraftPlan(): { targetIndex: number; writeKey: string; seq: number } | null {
+    try {
+      if (this.disposed) return null;
+      const chat = this.host.getChat();
+      if (!Array.isArray(chat) || chat.length === 0) return null;
+      const rawKey = this.settings.getActiveIsolationCode();
+      const trimmedKey = typeof rawKey === 'string' ? rawKey.trim() : '';
+      const candidateKeys = [...new Set([rawKey, trimmedKey])];
+
+      let hasIntactSnap = false;
+      let hasAnyFrame = false;
+      let maxSeq = 0;
+      let lastFrameIndex: number | null = null;
+      let lastAiFrameIndex: number | null = null;
+      let lastAiIndex: number | null = null;
+      let lastNonUserIndex: number | null = null;
+      const usedKeys = new Set<string>();
+
+      for (let i = 0; i < chat.length; i += 1) {
+        const message = chat[i];
+        if (!message) continue;
+        if (isAiFloor(message)) {
+          lastAiIndex = i;
+        } else if (message['is_user'] !== true) {
+          lastNonUserIndex = i;
+        }
+        const envelope = isRecord(message[UDB_V3_MESSAGE_FIELD]) ? message[UDB_V3_MESSAGE_FIELD] : null;
+        if (!envelope) continue;
+        for (const key of candidateKeys) {
+          if (!Object.prototype.hasOwnProperty.call(envelope, key)) continue;
+          const frame = envelope[key];
+          if (!isRecord(frame)) continue;
+          hasAnyFrame = true;
+          usedKeys.add(key);
+          lastFrameIndex = i;
+          if (isAiFloor(message)) lastAiFrameIndex = i;
+          const seq = frame['seq'];
+          if (typeof seq === 'number' && Number.isFinite(seq) && seq > maxSeq) maxSeq = seq;
+          const compact = frame['catalog'];
+          if (
+            frame['v'] === UDB_V3_FORMAT_VERSION
+            && frame['kind'] === 'snap'
+            && typeof frame['seq'] === 'number'
+            && Number.isFinite(frame['seq'])
+            && typeof frame['createdAt'] === 'number'
+            && Number.isFinite(frame['createdAt'])
+            && typeof frame['source'] === 'string'
+            && frame['source'].length > 0
+            && isRecord(compact)
+            && isRecord(compact['mate'])
+            && Array.isArray(compact['sheets'])
+          ) {
+            hasIntactSnap = true;
+          }
+        }
+      }
+
+      if (hasIntactSnap || !hasAnyFrame) return null;
+      if (!hasAnySheetRows(this.table.getCatalog())) return null;
+
+      const targetIndex = lastAiFrameIndex ?? lastFrameIndex ?? lastAiIndex ?? lastNonUserIndex;
+      if (targetIndex === null) return null;
+      return {
+        targetIndex,
+        writeKey: usedKeys.has(trimmedKey) ? trimmedKey : rawKey,
+        seq: maxSeq + 1,
+      };
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] Snap checkpoint scan failed: ${errorMessage(error)}`);
+      return null;
+    }
+  }
+
+  /** P0-13: materialize the still-live catalog as a fresh snap frame at the planned floor. */
+  private async applySnapGraftPlan(
+    plan: { targetIndex: number; writeKey: string; seq: number },
+    extraMeta: Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      if (this.disposed) return;
+      const capturedEpoch = this.epochGuard.current();
+      const capturedChatId = this.host.getChatId();
+      const chat = this.host.getChat();
+      const catalog = this.table.getCatalog();
+      if (!Array.isArray(chat) || !catalog || !hasAnySheetRows(catalog)) return;
+      if (plan.targetIndex < 0 || plan.targetIndex >= chat.length) return;
+      if (this.disposed || !this.epochGuard.isCurrent(capturedEpoch) || this.host.getChatId() !== capturedChatId) {
+        return;
+      }
+
+      const frame: UdbV3SnapshotFrame = {
+        v: UDB_V3_FORMAT_VERSION,
+        kind: 'snap',
+        seq: plan.seq,
+        createdAt: this.clock.now(),
+        source: 'system',
+        catalog: encodeCatalogCompact(catalog),
+      };
+      const nextChat = chat.map((message, index) => {
+        if (index !== plan.targetIndex) return message;
+        const envelope = isRecord(message[UDB_V3_MESSAGE_FIELD]) ? message[UDB_V3_MESSAGE_FIELD] : {};
+        return { ...message, [UDB_V3_MESSAGE_FIELD]: { ...envelope, [plan.writeKey]: frame } };
+      });
+      await this.host.setChatMessages(nextChat, { refresh: 'affected' });
+      extraMeta['checkpointGrafted'] = true;
+      extraMeta['checkpointGraftFloor'] = plan.targetIndex;
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] Failed to materialize snap checkpoint after deletion: ${errorMessage(error)}`);
     }
   }
 
@@ -3150,6 +3448,17 @@ export class HostEventRouter implements IHostEventRouter {
       this.lastAiFloorSignature = null;
       this.pendingFillRerun = false;
 
+      // P0-13: graft a materialized snap onto a surviving floor BEFORE the
+      // reload when deletion/swipe destroyed the sole intact snapshot. The
+      // plan scan is synchronous, so mutations needing no graft keep the
+      // exact pre-fix microtask timing of the reload chain.
+      if (reason === 'deleted' || reason === 'swiped') {
+        const graftPlan = this.findSnapGraftPlan();
+        if (graftPlan) {
+          await this.applySnapGraftPlan(graftPlan, extraMeta);
+        }
+      }
+
       const loadSpan = this.tracer.startSpan(
         'table.load_chat_session',
         { reason: `chat_mutated:${reason}` },
@@ -3163,6 +3472,7 @@ export class HostEventRouter implements IHostEventRouter {
         loadSpan.end({ ok: false, error: errorMessage(error) });
         throw error;
       }
+      this.seedChronicleShadow();
 
       if (!this.disposed && this.epochGuard.isCurrent(nextEpoch)) {
         await this.refreshTargetWorldbook();

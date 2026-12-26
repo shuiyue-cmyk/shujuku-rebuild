@@ -254,7 +254,7 @@ describe('table-lock-manager', () => {
 });
 
 describe('summary-timeline', () => {
-  it('detects summary/chronicle sheets and assigns missing index codes without rewriting locked ones', () => {
+  it('detects summary/chronicle sheets and renumbers the whole index column when lock-enabled (P0-09)', () => {
     const summary = makeSummarySheet();
     expect(isSummaryOrChronicleSheet(summary)).toBe(true);
     expect(getSummaryIndexColumnIndex(summary)).toBe(1);
@@ -271,12 +271,18 @@ describe('summary-timeline', () => {
     };
 
     const lockedResult = applySummaryIndexSequence(withMissing, { locked: true });
-    expect(lockedResult.reassignedCount).toBe(1);
+    // Enabled: entire column renumbered by position (missing + garbled alike).
+    expect(lockedResult.reassignedCount).toBe(2);
     expect(lockedResult.sheet.content[1]![1]).toBe('AM0001');
     expect(lockedResult.sheet.content[2]![1]).toBe('AM0002');
     expect(lockedResult.sheet.content[3]![1]).toBe('AM0003');
-    // Preserved verbatim when locked
-    expect(lockedResult.sheet.content[4]![1]).toBe('CUSTOM-TAG');
+    expect(lockedResult.sheet.content[4]![1]).toBe('AM0004');
+
+    // Disabled: codes left completely intact.
+    const unlockedResult = applySummaryIndexSequence(withMissing, { locked: false });
+    expect(unlockedResult.reassignedCount).toBe(0);
+    expect(unlockedResult.sheet.content[3]![1]).toBeNull();
+    expect(unlockedResult.sheet.content[4]![1]).toBe('CUSTOM-TAG');
   });
 
   it('repairs missing/duplicate row_ids, row lengths, orderNo, and mate', () => {

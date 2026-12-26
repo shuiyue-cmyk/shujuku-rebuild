@@ -17,7 +17,17 @@ import {
 } from '../../core/table-model';
 import { cloneCatalogPreservingExtras } from './sheet-extras';
 
-const SUMMARY_NAME_PATTERN = /纪要|大纲|总结|编年史|summary|chronicle|outline/i;
+/**
+ * Master (`d681465c` `isSummaryOrOutlineTable_ACU`) summary-sheet scope:
+ * only these exact display names receive special-index renumbering. The
+ * previous broad substring match (any name containing 纪要/大纲/总结/…)
+ * renumbered custom sheets master never touched.
+ */
+export const SUMMARY_SHEET_EXACT_NAMES: ReadonlySet<string> = new Set([
+  '纪要表',
+  '总结表',
+  '总体大纲',
+]);
 
 const EXACT_INDEX_HEADER_NAMES: ReadonlySet<string> = new Set([
   'code_index',
@@ -27,11 +37,10 @@ const EXACT_INDEX_HEADER_NAMES: ReadonlySet<string> = new Set([
   '事件编码',
   '索引编码',
   '编码',
+  '索引',
 ]);
 
-const PARTIAL_INDEX_HEADER_PATTERN = /code_index|index_code|编码/i;
-
-const INDEX_CODE_PATTERN = /^([A-Za-z]+)(\d+)$/;
+const PARTIAL_INDEX_HEADER_PATTERN = /code_index|index_code|编码|索引/i;
 
 const DEFAULT_PLACEMENT: PlacementConfig = {
   position: 'at_depth_as_system',
@@ -68,7 +77,13 @@ function isBlankCell(cell: TableCellValue | undefined): boolean {
 
 /**
  * Returns the 1-based content column index for a sheet's summary/chronicle
- * index code column, or `-1` if no such column exists.
+ * index code column, or `-1` when the sheet has no data columns.
+ *
+ * Detection mirrors master `getSummaryIndexColumnIndex_ACU`: prefer a
+ * "编码/索引" header, and when none exists fall back to the LAST data
+ * column (instead of giving up). Callers must gate on
+ * {@link isSummaryOrChronicleSheet} — the fallback alone does not make a
+ * sheet a summary sheet.
  */
 export function getSummaryIndexColumnIndex(sheet: TableSheet): number {
   const headers = sheet.content[0];
@@ -84,7 +99,7 @@ export function getSummaryIndexColumnIndex(sheet: TableSheet): number {
     }
   }
 
-  // Pass 2: substring match for index/code headers.
+  // Pass 2: substring match for index/code headers (master: /编码|索引/).
   for (let i = 1; i < headers.length; i += 1) {
     const text = normalizeHeaderText(headers[i]);
     if (text && PARTIAL_INDEX_HEADER_PATTERN.test(text)) {
@@ -92,19 +107,20 @@ export function getSummaryIndexColumnIndex(sheet: TableSheet): number {
     }
   }
 
-  return -1;
+  // Pass 3 (master fallback): the last column is the index column.
+  return headers.length - 1;
 }
 
 /**
- * Recognizes chronicle, summary, or outline tables by sheet display name
- * or by the presence of a summary index code column.
+ * Master-scope summary/chronicle recognition: ONLY the exact names
+ * `纪要表` / `总结表` / `总体大纲` qualify (see `SUMMARY_SHEET_EXACT_NAMES`).
  */
 export function isSummaryOrChronicleSheet(sheet: TableSheet): boolean {
-  if (SUMMARY_NAME_PATTERN.test(sheet.name ?? '')) {
-    return true;
-  }
-  return getSummaryIndexColumnIndex(sheet) >= 1;
+  return SUMMARY_SHEET_EXACT_NAMES.has((sheet.name ?? '').trim());
 }
+
+/** Alias naming the master `isSummaryOrOutlineTable_ACU` scope. */
+export const isSpecialIndexSummarySheet = isSummaryOrChronicleSheet;
 
 /**
  * Formats a sequential summary index code (e.g. `1` -> `AM0001`).
@@ -116,7 +132,16 @@ export function formatSummaryIndexCode(sequenceNumber: number, prefix = 'AM'): s
 }
 
 export interface ApplySummaryIndexOptions {
+  /**
+   * Master special-index-lock semantics (`isSpecialIndexLockEnabled_ACU`,
+   * default `true`): when ENABLED, the whole index column is renumbered
+   * sequentially; when disabled, codes are left completely intact.
+   * `enabled`/`renumber` are accepted aliases; omitted means enabled
+   * (master default-locked), matching the settings default.
+   */
   readonly locked?: boolean;
+  readonly enabled?: boolean;
+  readonly renumber?: boolean;
   readonly prefix?: string;
 }
 
@@ -126,93 +151,49 @@ export interface ApplySummaryIndexResult {
 }
 
 /**
- * Assigns missing sequential index codes to a summary/chronicle sheet without
- * rewriting locked or existing valid codes.
+ * Applies master special-index sequencing to one summary/chronicle sheet
+ * (P0-09): when the special index lock is ENABLED (`locked`/`enabled`/
+ * `renumber` true, the master default), EVERY data row's index code is
+ * rewritten sequentially by position — `AM0001`, `AM0002`, … — so missing,
+ * garbled, and duplicate codes are all repaired. When DISABLED, the sheet
+ * is returned untouched (existing codes, valid or not, stay as-is),
+ * matching `applySpecialIndexSequenceToSummaryTables_ACU`'s early return.
  */
 export function applySummaryIndexSequence(
   sheet: TableSheet,
   options: ApplySummaryIndexOptions = {},
 ): ApplySummaryIndexResult {
+  const enabled = options.enabled ?? options.renumber ?? options.locked ?? true;
+  if (enabled !== true) {
+    return { sheet, reassignedCount: 0 };
+  }
+
   const indexCol = getSummaryIndexColumnIndex(sheet);
   if (indexCol < 1 || sheet.content.length <= 1) {
     return { sheet, reassignedCount: 0 };
   }
 
-  const locked = options.locked === true;
-  let detectedPrefix = options.prefix
-    ? options.prefix.trim().replace(/[^A-Za-z]/g, '').toUpperCase()
-    : '';
-  let maxSeq = 0;
-  const seenValidCodes = new Set<string>();
+  // Master `formatSummaryIndexCode_ACU` is always AM-prefixed; only an
+  // explicit caller prefix overrides it.
+  const prefix = options.prefix
+    ? options.prefix.trim().replace(/[^A-Za-z]/g, '').toUpperCase() || 'AM'
+    : 'AM';
 
-  for (let r = 1; r < sheet.content.length; r += 1) {
-    const row = sheet.content[r];
-    if (!Array.isArray(row)) continue;
-    const raw = row[indexCol];
-    if (isBlankCell(raw)) continue;
-    const text = String(raw).trim();
-    const match = INDEX_CODE_PATTERN.exec(text);
-    if (match) {
-      const codePrefix = match[1]!.toUpperCase();
-      const seqNum = Number.parseInt(match[2]!, 10);
-      if (!detectedPrefix) {
-        detectedPrefix = codePrefix;
-      }
-      if (Number.isFinite(seqNum) && seqNum > maxSeq) {
-        maxSeq = seqNum;
-      }
-      seenValidCodes.add(text.toUpperCase());
-    }
-  }
-
-  const prefix = detectedPrefix || 'AM';
   const nextRows: TableRow[] = sheet.content.map(row => row.slice());
-  const assignedCodes = new Set<string>();
-  let nextSeq = maxSeq + 1;
   let reassignedCount = 0;
-
-  const allocateNextCode = (): string => {
-    let candidate = formatSummaryIndexCode(nextSeq, prefix);
-    nextSeq += 1;
-    while (seenValidCodes.has(candidate.toUpperCase()) || assignedCodes.has(candidate.toUpperCase())) {
-      candidate = formatSummaryIndexCode(nextSeq, prefix);
-      nextSeq += 1;
-    }
-    assignedCodes.add(candidate.toUpperCase());
-    return candidate;
-  };
 
   for (let r = 1; r < nextRows.length; r += 1) {
     const row = nextRows[r]!;
     while (row.length <= indexCol) {
       row.push(null);
     }
-
+    const target = formatSummaryIndexCode(r, prefix);
     const raw = row[indexCol];
-    if (isBlankCell(raw)) {
-      row[indexCol] = allocateNextCode();
+    const current = raw === null || raw === undefined ? '' : String(raw).trim();
+    if (current !== target) {
+      row[indexCol] = target;
       reassignedCount += 1;
-      continue;
     }
-
-    const text = String(raw).trim();
-    const upper = text.toUpperCase();
-    const isValidFormat = INDEX_CODE_PATTERN.test(text);
-
-    if (locked) {
-      // Under special index lock, preserve every existing non-empty code verbatim.
-      assignedCodes.add(upper);
-      continue;
-    }
-
-    if (isValidFormat && !assignedCodes.has(upper)) {
-      assignedCodes.add(upper);
-      continue;
-    }
-
-    // Non-locked invalid or duplicate code: assign a fresh sequential code.
-    row[indexCol] = allocateNextCode();
-    reassignedCount += 1;
   }
 
   if (reassignedCount === 0) {

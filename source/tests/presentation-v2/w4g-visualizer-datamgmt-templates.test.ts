@@ -7,7 +7,7 @@ import { createUdbAppRuntime } from '@app/runtime';
 import { computeCatalogFingerprint, TemplateAssistantService } from '@domain/assistants/template-assistant';
 import { VisualizerDomainService } from '@domain/assistants/visualizer-domain';
 import { UdbChatMetaStore } from '@infra/persistence/chat-meta-store';
-import { bindUiBridge, getUiBridge, unbindUiBridge } from '@ui-bridge';
+import { bindUiBridge, computeCheckpointPayloadHash, getUiBridge, unbindUiBridge } from '@ui-bridge';
 import { useDialogStore } from '../../src/presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../src/presentation-v2/stores/toast-store';
 import { useVisualizerStore } from '../../src/presentation-v2/stores/visualizer-store';
@@ -239,7 +239,7 @@ describe('W4-G visualizer / datamgmt / templates', () => {
     const tableSheet = createSheet();
     const templateSheet = createSheet({ content: [['row_id', 'Name']] });
     const guideSheet = createSheet({ content: [['row_id', 'Name']] });
-    const legacy = {
+    const legacyPayload = {
       format: 'acu-table-checkpoint',
       version: 1,
       createdAt: 1700000000000,
@@ -252,7 +252,10 @@ describe('W4-G visualizer / datamgmt / templates', () => {
       guideSnapshot: {
         data: { mate: { type: 'chatSheets', version: 1 }, sheet_a: guideSheet },
       },
-      integrity: { algorithm: 'fnv1a', payloadHash: 'legacy-hash' },
+    };
+    const legacy = {
+      ...legacyPayload,
+      integrity: { algorithm: 'fnv1a', payloadHash: computeCheckpointPayloadHash(legacyPayload) },
     };
 
     const dm = useDataManagement();
@@ -334,7 +337,10 @@ describe('W4-G visualizer / datamgmt / templates', () => {
     const dialog = useDialogStore();
     const toast = useToastStore();
     const confirmSpy = vi.spyOn(dialog, 'confirm').mockResolvedValue(true);
-    await runtime.services.table.upsertSheet('sheet_a', createSheet());
+    await runtime.services.table.applyTemplateCatalog({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_a: createSheet(),
+    } as never);
     await runtime.services.settings.upsertTemplatePreset({
       name: 'SameG',
       templateJson: JSON.stringify(blankCatalogOf(createSheet())),
@@ -491,7 +497,10 @@ describe('W4-G visualizer / datamgmt / templates', () => {
   it('refresh computes runtime/chat-snapshot differs flags from schema fingerprints', async () => {
     harness = await setupRuntime();
     const { runtime } = harness;
-    await runtime.services.table.upsertSheet('sheet_a', createSheet());
+    await runtime.services.table.applyTemplateCatalog({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_a: createSheet(),
+    } as never);
     await runtime.services.settings.upsertTemplatePreset({
       name: 'P1',
       templateJson: JSON.stringify(blankCatalogOf(createSheet())),
@@ -888,7 +897,10 @@ describe('W4-G visualizer / datamgmt / templates', () => {
     harness = await setupRuntime();
     const { runtime } = harness;
     const sheet = createSheet();
-    await runtime.services.table.upsertSheet('sheet_a', sheet);
+    await runtime.services.table.applyTemplateCatalog({
+      mate: { type: 'chatSheets', version: 1 },
+      sheet_a: sheet,
+    } as never);
     await runtime.services.settings.upsertTemplatePreset({
       name: 'GlobalSame',
       templateJson: JSON.stringify(blankCatalogOf(sheet)),

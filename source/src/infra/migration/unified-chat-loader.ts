@@ -25,6 +25,10 @@ import {
   type UdbV3VectorMirrorRef,
   type UdbV3VectorPackRef,
 } from '../persistence';
+import type {
+  EnsureSurvivingCheckpointOptions,
+  EnsureSurvivingCheckpointResult,
+} from '../persistence/journal-store';
 import { LegacyChatImporter } from './chat-migrator';
 import { normalizeLegacyIsolationCode, type LegacyVectorMirrorInfo } from './legacy-types';
 
@@ -95,8 +99,16 @@ export class UnifiedChatPersistence {
     chatMetadata?: Record<string, unknown> | null,
     activeChatId?: string | null,
   ): LoadedChatMetaResult {
-    const v3Meta = this.metaStore.readChatMeta(chat);
-    if (v3Meta !== null) {
+    // PR-15: an active purge tombstone (per-slot or full-chat via the
+    // dedicated `chat[0]` field, which survives `udb_v3_meta` deletion)
+    // blocks legacy `chatMetadata` / `TavernDB_ACU_*` resurrection: stale
+    // template/guide/flight-mode blobs for suppressed slots are stripped
+    // from every meta source before merging.
+    const suppressed = this.metaStore.readLegacyTombstones(chat);
+    const suppressedSet = new Set<string>(suppressed);
+    const v3MetaRaw = this.metaStore.readChatMeta(chat);
+    if (v3MetaRaw !== null) {
+      const v3Meta = this.metaStore.stripSuppressedSlotsFromMeta(v3MetaRaw, suppressed);
       // A previously written (possibly empty) `udb_v3_meta` must not shadow
       // legacy scoped config / sheet guides that only exist in the
       // authoritative `chatMetadata` or `chat[0]` legacy fields. Merge
@@ -106,16 +118,15 @@ export class UnifiedChatPersistence {
       if (legacyMeta === null) {
         return { meta: v3Meta, source: 'udb_v3' };
       }
-      const suppressed = new Set<string>(this.metaStore.readLegacyTombstones(chat));
       const scopedConfigs: Record<string, Record<string, unknown>> = { ...v3Meta.scopedConfigs };
       for (const [tag, config] of Object.entries(legacyMeta.scopedConfigs)) {
-        if (suppressed.has(tag)) continue;
+        if (suppressedSet.has(tag)) continue;
         const existing = scopedConfigs[tag];
         scopedConfigs[tag] = existing ? { ...config, ...existing } : { ...config };
       }
       const sheetGuides = { ...v3Meta.sheetGuides };
       for (const [tag, guide] of Object.entries(legacyMeta.sheetGuides)) {
-        if (suppressed.has(tag)) continue;
+        if (suppressedSet.has(tag)) continue;
         if (!sheetGuides[tag]) {
           sheetGuides[tag] = guide;
         }
@@ -127,7 +138,7 @@ export class UnifiedChatPersistence {
           sheetGuides,
           isolationTags: Array.from(new Set([
             ...v3Meta.isolationTags,
-            ...legacyMeta.isolationTags.filter(tag => !suppressed.has(tag)),
+            ...legacyMeta.isolationTags.filter(tag => !suppressedSet.has(tag)),
           ])).sort((a, b) => a.localeCompare(b)),
         },
         source: 'udb_v3',
@@ -136,7 +147,15 @@ export class UnifiedChatPersistence {
 
     const legacyMeta = this.legacyImporter.extractLegacyChatMeta(chat, chatMetadata, activeChatId);
     if (legacyMeta !== null) {
-      return { meta: legacyMeta, source: 'legacy_migrated' };
+      const stripped = this.metaStore.stripSuppressedSlotsFromMeta(legacyMeta, suppressed);
+      const hasContent =
+        Object.keys(stripped.scopedConfigs).length > 0 ||
+        Object.keys(stripped.sheetGuides).length > 0 ||
+        stripped.isolationTags.length > 0;
+      if (!hasContent) {
+        return { meta: null, source: 'empty' };
+      }
+      return { meta: stripped, source: 'legacy_migrated' };
     }
 
     return { meta: null, source: 'empty' };
@@ -178,10 +197,34 @@ export class UnifiedChatPersistence {
       if (v3Result.found) {
         return v3Result;
       }
-      // v3 frames exist in range but none replay (corrupt / delta-only):
-      // surface an explicit empty state instead of silently masking the
-      // damage with older legacy data.
+      // P0-13: v3 frames exist in range but none replay — typically the sole
+      // snapshot floor was deleted/swiped, orphaning the surviving deltas
+      // (replayUpTo already tried the checkpoint backup). Fall back to the
+      // legacy frames instead of returning an empty catalog, which the next
+      // write would otherwise cement as data loss.
       v3Warnings = v3Result.warnings;
+      const legacySlot = await this.legacyImporter.importChatSlot(chat, key, upToMessageIndex);
+      if (legacySlot.catalog !== null) {
+        const lastSourceIndex = legacySlot.sourceMessageIndices.length > 0
+          ? legacySlot.sourceMessageIndices[legacySlot.sourceMessageIndices.length - 1] ?? null
+          : null;
+        return {
+          found: true,
+          source: 'legacy_migrated',
+          catalog: legacySlot.catalog,
+          lastFrameMessageIndex: lastSourceIndex,
+          lastSnapshotMessageIndex: lastSourceIndex,
+          lastSeq: 0,
+          deltasSinceSnapshot: 0,
+          framesReplayed: legacySlot.sourceMessageIndices.length,
+          vectorMirror: mapLegacyVectorMirror(legacySlot.vectorMirror),
+          warnings: [
+            ...v3Warnings,
+            ...legacySlot.warnings,
+            `[UnifiedChatPersistence] udb_v3 frames exist for slot "${key}" but no snapshot could be replayed (snapshot floor lost / orphan deltas); recovered catalog from legacy frames instead of returning empty.`,
+          ],
+        };
+      }
       return {
         found: false,
         source: 'empty',
@@ -194,7 +237,7 @@ export class UnifiedChatPersistence {
         vectorMirror: v3Result.vectorMirror,
         warnings: [
           ...v3Warnings,
-          `[UnifiedChatPersistence] udb_v3 frames exist for slot "${key}" but no active snapshot could be replayed; refusing legacy fallback.`,
+          `[UnifiedChatPersistence] udb_v3 frames exist for slot "${key}" but no active snapshot, checkpoint backup, or legacy catalog could be recovered.`,
         ],
       };
     }
@@ -277,13 +320,24 @@ export class UnifiedChatPersistence {
       const hasLegacy = this.legacyImporter.hasLegacyChatData(chat, chatMetadata, activeChatId);
       if (existingMeta === null && hasLegacy) {
         const now = this.clock.now();
-        const extracted = this.legacyImporter.extractLegacyChatMeta(chat, chatMetadata, activeChatId);
+        const extractedRaw = this.legacyImporter.extractLegacyChatMeta(chat, chatMetadata, activeChatId);
+        // PR-15: never re-merge legacy blobs for tombstoned slots into the
+        // freshly initialized v3 meta on first write.
+        const extracted = extractedRaw !== null
+          ? this.metaStore.stripSuppressedSlotsFromMeta(
+              extractedRaw,
+              this.metaStore.readLegacyTombstones(chat).filter(slot => slot !== key),
+            )
+          : null;
         if (extracted === null) {
           // No scoped config / guide exists in either source we could see
           // (authoritative chatMetadata was consulted when provided). Pin a
           // migration marker meta; `loadChatMeta` still merges any legacy
           // fill-missing values, so this cannot permanently shadow config.
           const tagSet = new Set<string>(this.listAllIsolationKeys(chat));
+          for (const slot of this.metaStore.readLegacyTombstones(chat)) {
+            if (slot !== key) tagSet.delete(slot);
+          }
           if (key) {
             tagSet.add(key);
           }
@@ -299,6 +353,9 @@ export class UnifiedChatPersistence {
           this.metaStore.writeChatMeta(chat, meta);
         } else {
           const tagSet = new Set<string>(this.listAllIsolationKeys(chat));
+          for (const slot of this.metaStore.readLegacyTombstones(chat)) {
+            if (slot !== key) tagSet.delete(slot);
+          }
           for (const tag of extracted.isolationTags) {
             tagSet.add(tag);
           }
@@ -368,6 +425,22 @@ export class UnifiedChatPersistence {
   /** Alias for {@link clearSlot}. */
   purgeIsolationSlot(chat: ChatMessageRecord[], isolationKey: string): number {
     return this.clearSlot(chat, isolationKey);
+  }
+
+  /**
+   * P0-13: ensures a surviving snapshot base for a slot whose
+   * snapshot-carrying floor was deleted/swiped (or is about to be). Deletion
+   * and swipe handlers should call this after the host mutation (or with
+   * `lostMessageIndices` before it); `loadSlot` itself stays read-only and
+   * recovers via checkpoint-backup replay / legacy fallback.
+   */
+  recoverSlotCheckpoint(
+    chat: ChatMessageRecord[],
+    isolationKey: string,
+    options: EnsureSurvivingCheckpointOptions = {},
+  ): EnsureSurvivingCheckpointResult {
+    const key = normalizeLegacyIsolationCode(isolationKey);
+    return this.journalStore.promoteOrRecoverCheckpoint(chat, key, options);
   }
 
   /**

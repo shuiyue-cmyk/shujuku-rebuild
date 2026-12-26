@@ -16,7 +16,13 @@ import { createLinkedAbortController, isAbortError } from './decision-gate';
 export type TokenSavingsSource = 'chronicle' | 'worldbook';
 
 export const DEFAULT_TOKEN_SAVINGS_CONCURRENCY = 2;
-export const MAX_TOKEN_SAVINGS_CONCURRENCY = 16;
+/**
+ * Legacy ceiling kept only for import compatibility. Master
+ * (`d681465c` `readTokenSavingsSettings_ACU`) and `TokenSavingsPage.vue`
+ * impose NO upper bound (UI: `min=1`, safe-integer check only), so
+ * normalization must never silently clamp a UI-entered value down.
+ */
+export const MAX_TOKEN_SAVINGS_CONCURRENCY = Number.MAX_SAFE_INTEGER;
 
 // BabelTele §3 & §4.3 (arXiv:2606.19857v1): ported from d681465c:service/optimization/token-savings.ts
 export const DEFAULT_COMPRESSION_SYSTEM_PROMPT = [
@@ -39,9 +45,16 @@ export const TOKEN_SAVINGS_SOURCE_RULES: Readonly<Record<TokenSavingsSource, str
   worldbook: '素材是世界书条目。保留设定、世界规则、角色约束、触发条件、必须按字面输出的协议与固定用语。',
 };
 
+/** Master (`d681465c`) blocked reason for locked chronicle rows. */
+export const CHRONICLE_LOCKED_BLOCKED_REASON = '纪要已锁定';
+
 export interface ChronicleEntryInput {
   readonly rowId: string;
   readonly text: string;
+  /** Master blocked marker (`'纪要已锁定'`): locked rows are never compressed. */
+  readonly blocked?: string;
+  /** Shorthand lock flag; equivalent to `blocked: '纪要已锁定'`. */
+  readonly locked?: boolean;
 }
 
 export interface ChronicleCompressionOutput {
@@ -67,17 +80,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function readConcurrency(value: unknown): number {
-  if (typeof value !== 'number' && typeof value !== 'string') {
+  // Master semantics (`token-savings-settings.ts:8-21` + TokenSavingsPage
+  // `saveConcurrency`): a safe integer >= 1 is kept verbatim (no ceiling);
+  // anything else (0, negative, fractional, non-numeric) falls back to 2.
+  if (typeof value === 'boolean' || value === undefined || value === null) {
     return DEFAULT_TOKEN_SAVINGS_CONCURRENCY;
   }
   if (typeof value === 'string' && value.trim().length === 0) {
     return DEFAULT_TOKEN_SAVINGS_CONCURRENCY;
   }
   const numeric = Number(value);
-  if (!Number.isFinite(numeric)) {
-    return DEFAULT_TOKEN_SAVINGS_CONCURRENCY;
-  }
-  return Math.max(1, Math.min(MAX_TOKEN_SAVINGS_CONCURRENCY, Math.round(numeric)));
+  return Number.isSafeInteger(numeric) && numeric >= 1
+    ? numeric
+    : DEFAULT_TOKEN_SAVINGS_CONCURRENCY;
 }
 
 /**
@@ -435,10 +450,13 @@ function measureCompressionTokensSync(
 function checkCompressionCandidateGuards(
   original: string,
   candidate: string,
-  source: TokenSavingsSource,
+  _source: TokenSavingsSource,
 ): CompressionCandidateValidation | undefined {
   if (!candidate.trim()) return { ok: false, reason: 'empty' };
-  if (source === 'worldbook' && getWorldbookCompressionBlock('', candidate) !== undefined) {
+  // Master (`d681465c` token-savings.ts:160-178) applies the
+  // script/template/code-fence/structured-JSON protection to EVERY
+  // source unconditionally — chronicle candidates are not exempt.
+  if (getWorldbookCompressionBlock('', candidate) !== undefined) {
     return { ok: false, reason: 'blocked' };
   }
   if (!preservesCompressionAnchors(original, candidate)) return { ok: false, reason: 'anchors' };
@@ -618,6 +636,24 @@ export interface ChronicleCompressorOptions {
   readonly getTokenCountAsync?: TokenCountFn;
   /** Host providing `getTokenCountAsync` for token-based saving validation. */
   readonly host?: TokenCounterHostLike;
+  /** Row ids locked against compression (master `blocked:'纪要已锁定'`). */
+  readonly lockedRowIds?: ReadonlySet<string> | readonly string[];
+  /** Alias for `lockedRowIds`. */
+  readonly blockedRowIds?: ReadonlySet<string> | readonly string[];
+  /** Persisted lock bucket for the chronicle sheet (v2 or legacy positional). */
+  readonly lockBucket?: unknown;
+  /** Alias for `lockBucket`. */
+  readonly tableLockBucket?: unknown;
+  /** Alias for `lockBucket`. */
+  readonly locks?: unknown;
+  readonly locksBySheetKey?: Readonly<Record<string, unknown>>;
+  readonly sheetKey?: string;
+  /** Sheet (or its content) used to resolve legacy positional lock buckets. */
+  readonly sheet?: unknown;
+  readonly columnName?: string;
+  readonly column?: string;
+  /** True when the chronicle column itself is locked (all rows blocked). */
+  readonly chronicleColumnLocked?: boolean;
 }
 
 export interface ChronicleCompressEntriesOptions {
@@ -630,6 +666,18 @@ export interface ChronicleCompressEntriesOptions {
   readonly getTokenCountAsync?: TokenCountFn;
   /** Per-call host providing `getTokenCountAsync`. */
   readonly host?: TokenCounterHostLike;
+  /** Per-call locked row ids (wins/merges with the instance locks). */
+  readonly lockedRowIds?: ReadonlySet<string> | readonly string[];
+  readonly blockedRowIds?: ReadonlySet<string> | readonly string[];
+  readonly lockBucket?: unknown;
+  readonly tableLockBucket?: unknown;
+  readonly locks?: unknown;
+  readonly locksBySheetKey?: Readonly<Record<string, unknown>>;
+  readonly sheetKey?: string;
+  readonly sheet?: unknown;
+  readonly columnName?: string;
+  readonly column?: string;
+  readonly chronicleColumnLocked?: boolean;
 }
 
 /**
@@ -645,6 +693,7 @@ export class ChronicleCompressor {
   private readonly logger: Logger;
   private readonly resolvePresetId: ChronicleCompressorOptions['resolvePresetId'];
   private readonly tokenCounterOptions: CompressionCandidateValidationOptions;
+  private readonly instanceLockOptions: ChronicleCompressEntriesOptions;
   private readonly activeControllers = new Set<AbortController>();
 
   constructor(options: ChronicleCompressorOptions) {
@@ -652,6 +701,19 @@ export class ChronicleCompressor {
     this.logger = options.logger ?? NOOP_LOGGER;
     this.resolvePresetId = options.resolvePresetId;
     this.tokenCounterOptions = pickTokenCounterOptions(options);
+    this.instanceLockOptions = {
+      ...(options.lockedRowIds ? { lockedRowIds: options.lockedRowIds } : {}),
+      ...(options.blockedRowIds ? { blockedRowIds: options.blockedRowIds } : {}),
+      ...(options.lockBucket !== undefined ? { lockBucket: options.lockBucket } : {}),
+      ...(options.tableLockBucket !== undefined ? { tableLockBucket: options.tableLockBucket } : {}),
+      ...(options.locks !== undefined ? { locks: options.locks } : {}),
+      ...(options.locksBySheetKey ? { locksBySheetKey: options.locksBySheetKey } : {}),
+      ...(options.sheetKey ? { sheetKey: options.sheetKey } : {}),
+      ...(options.sheet !== undefined ? { sheet: options.sheet } : {}),
+      ...(options.columnName ? { columnName: options.columnName } : {}),
+      ...(options.column ? { column: options.column } : {}),
+      ...(options.chronicleColumnLocked ? { chronicleColumnLocked: true } : {}),
+    };
   }
 
   get isRunning(): boolean {
@@ -744,12 +806,56 @@ export class ChronicleCompressor {
       extraOptions ? pickTokenCounterOptions(extraOptions) : undefined,
       this.tokenCounterOptions,
     ]);
+    // P0-12: locked chronicle rows (per-entry flags, explicit id sets, or a
+    // persisted lock bucket resolved against the sheet) are refused before
+    // any AI call, matching master's `blocked:'纪要已锁定'` queue exclusion.
+    const lockColumn = extraOptions?.columnName ?? extraOptions?.column
+      ?? this.instanceLockOptions.columnName ?? this.instanceLockOptions.column ?? '';
+    const lockSheet = extraOptions?.sheet ?? this.instanceLockOptions.sheet;
+    const mergedLockOptions: ChronicleCompressEntriesOptions = {
+      ...this.instanceLockOptions,
+      ...extraOptions,
+    };
+    const lockedRowIds = collectChronicleLockedRowIds({
+      ...mergedLockOptions,
+      sheet: lockSheet,
+      columnName: lockColumn,
+    });
+    const lockBuckets: unknown[] = [
+      mergedLockOptions.lockBucket,
+      mergedLockOptions.tableLockBucket,
+      mergedLockOptions.locks,
+    ];
+    if (mergedLockOptions.locksBySheetKey) {
+      if (mergedLockOptions.sheetKey && mergedLockOptions.sheetKey in mergedLockOptions.locksBySheetKey) {
+        lockBuckets.push(mergedLockOptions.locksBySheetKey[mergedLockOptions.sheetKey]);
+      } else {
+        lockBuckets.push(...Object.values(mergedLockOptions.locksBySheetKey));
+      }
+    }
+    const columnLockedAll: boolean = mergedLockOptions.chronicleColumnLocked === true
+      || lockBuckets.some(bucket => bucket !== undefined && bucket !== null
+        && resolveChronicleCompressionLocks(bucket, lockColumn, lockSheet).columnLocked);
 
     try {
       const results = await mapWithBoundedConcurrency(
         entries,
         concurrency,
         async (entry, _index, runSignal) => {
+          const lockedReason: string | undefined = entryLockedReason(entry, lockedRowIds)
+            ?? (columnLockedAll ? CHRONICLE_LOCKED_BLOCKED_REASON : undefined);
+          if (lockedReason !== undefined) {
+            return {
+              output: {
+                rowId: entry.rowId,
+                compressedText: entry.text,
+                auditPassed: false,
+                skipReason: lockedReason,
+              } satisfies ChronicleCompressionOutput,
+              audited: false,
+              savedChars: 0,
+            };
+          }
           let bestCandidate = entry.text;
           let bestTokens: CompressionTokenCounts & { readonly estimatedTokens: boolean } | undefined;
           let auditPassed = false;
@@ -1025,6 +1131,18 @@ export interface SelectVerifiedCompressionOutputsArgs {
   readonly countTokens?: TokenCountFn;
   readonly getTokenCountAsync?: TokenCountFn;
   readonly host?: TokenCounterHostLike;
+  /** Locked rows are never written back (P0-12 write-back recheck). */
+  readonly lockedRowIds?: ReadonlySet<string> | readonly string[];
+  readonly blockedRowIds?: ReadonlySet<string> | readonly string[];
+  readonly lockBucket?: unknown;
+  readonly tableLockBucket?: unknown;
+  readonly locks?: unknown;
+  readonly locksBySheetKey?: Readonly<Record<string, unknown>>;
+  readonly sheetKey?: string;
+  readonly sheet?: unknown;
+  readonly columnName?: string;
+  readonly column?: string;
+  readonly chronicleColumnLocked?: boolean;
 }
 
 function verifiedTokenSaving(
@@ -1067,11 +1185,23 @@ export function selectVerifiedCompressionOutputs(
   args: SelectVerifiedCompressionOutputsArgs,
 ): ChronicleCompressionOutput[] {
   const originalByRowId = new Map<string, string>();
+  const entryByRowId = new Map<string, ChronicleEntryInput>();
   for (const entry of args.entries) {
     originalByRowId.set(entry.rowId, entry.text);
+    entryByRowId.set(entry.rowId, entry);
   }
+  const lockedRowIds = collectChronicleLockedRowIds(args);
+  const lockColumn = args.columnName ?? args.column ?? '';
+  const columnLockedAll: boolean = args.chronicleColumnLocked === true
+    || [args.lockBucket, args.tableLockBucket, args.locks].some(bucket => bucket !== undefined && bucket !== null
+      && resolveChronicleCompressionLocks(bucket, lockColumn, args.sheet).columnLocked)
+    || (args.locksBySheetKey !== undefined && Object.values(args.locksBySheetKey).some(bucket =>
+      resolveChronicleCompressionLocks(bucket, lockColumn, args.sheet).columnLocked));
   return args.outputs.filter((output: ChronicleCompressionOutput): boolean => {
     if (!output.auditPassed || output.skipped) return false;
+    if (columnLockedAll || lockedRowIds.has(output.rowId.trim())) return false;
+    const entry = entryByRowId.get(output.rowId);
+    if (entry && entryLockedReason(entry, lockedRowIds) !== undefined) return false;
     const original = originalByRowId.get(output.rowId);
     if (original === undefined) return false;
     if (output.compressedText === original) return false;
@@ -1163,6 +1293,261 @@ export function findChronicleCompressionColumnIndex(
   return columnIndex;
 }
 
+// ─── Chronicle sheet priority (TB-03) & table locks (P0-12) ─────────────────
+
+/** Master priority (`pickSummarySheetKeyByPriority_ACU`): 纪要表 > 总结表 > 总体大纲. */
+export const CHRONICLE_SHEET_NAME_PRIORITY = ['纪要表', '总结表', '总体大纲'] as const;
+
+/** Rank of a sheet name in the master priority list, or -1 when not listed. */
+export function chronicleSheetPriorityRank(sheetName: string): number {
+  return CHRONICLE_SHEET_NAME_PRIORITY.indexOf(sheetName.trim() as (typeof CHRONICLE_SHEET_NAME_PRIORITY)[number]);
+}
+
+/**
+ * Mirrors master `pickSummarySheetKeyByPriority_ACU(keys, getName)` exactly:
+ * lowest priority rank wins, ties keep the earliest key. Never object order.
+ */
+export function pickSummarySheetKeyByPriority(
+  keys: readonly string[],
+  getName: (key: string) => unknown,
+): string | null {
+  let best: string | null = null;
+  let bestRank: number = CHRONICLE_SHEET_NAME_PRIORITY.length;
+  for (const key of keys) {
+    const rank = chronicleSheetPriorityRank(String(getName(key) ?? ''));
+    if (rank >= 0 && rank < bestRank) {
+      best = key;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
+export interface ChronicleSheetCandidateLike {
+  readonly sheetKey?: string;
+  readonly key?: string;
+  readonly name?: string;
+  readonly sheetName?: string;
+}
+
+/** Picks a chronicle sheet key by master name priority (earliest wins ties). */
+export function pickChronicleCompressionSheetKey(
+  candidates: readonly ChronicleSheetCandidateLike[],
+): string | null {
+  const keys: string[] = [];
+  const nameByKey = new Map<string, string>();
+  for (const candidate of candidates) {
+    const key = candidate.sheetKey ?? candidate.key ?? '';
+    if (!key) continue;
+    keys.push(key);
+    nameByKey.set(key, candidate.name ?? candidate.sheetName ?? '');
+  }
+  return pickSummarySheetKeyByPriority(keys, key => nameByKey.get(key) ?? '');
+}
+
+/** Alias for {@link pickChronicleCompressionSheetKey}. */
+export const selectChronicleCompressionSheetKey = pickChronicleCompressionSheetKey;
+
+/**
+ * Selects the chronicle compression sheet from a catalog by master priority
+ * (`纪要表 > 总结表 > 总体大纲`), ties broken by catalog enumeration order.
+ * Returns null when no priority-named sheet exists (callers may still fall
+ * back to key-based detection). The returned sheet may be `总体大纲` when
+ * it is the ONLY priority sheet — compression listing must then refuse it.
+ */
+export function selectChronicleCompressionSheetFromCatalog(
+  catalog: Readonly<Record<string, { readonly name?: unknown }>>,
+): { readonly sheetKey: string; readonly sheetName: string } | null {
+  const candidates: ChronicleSheetCandidateLike[] = Object.entries(catalog).map(([sheetKey, sheet]) => ({
+    sheetKey,
+    name: typeof sheet?.name === 'string' ? sheet.name : String(sheet?.name ?? ''),
+  }));
+  const sheetKey = pickChronicleCompressionSheetKey(candidates);
+  if (!sheetKey) return null;
+  return { sheetKey, sheetName: candidates.find(c => c.sheetKey === sheetKey)?.name ?? '' };
+}
+
+export interface ChronicleCompressionLockState {
+  /** Row ids locked for the chronicle column (row locks + matching cell locks). */
+  readonly lockedRowIds: ReadonlySet<string>;
+  /** True when the chronicle column itself is locked (every row blocked). */
+  readonly columnLocked: boolean;
+  readonly hasAny: boolean;
+}
+
+function lockContentRows(content: unknown): readonly (readonly unknown[])[] | undefined {
+  if (Array.isArray(content)) return content as readonly (readonly unknown[])[];
+  if (isRecord(content) && Array.isArray(content['content'])) {
+    return content['content'] as readonly (readonly unknown[])[];
+  }
+  return undefined;
+}
+
+/**
+ * Resolves a persisted lock bucket (v2 identity bucket, v2 bucket carrying a
+ * preserved `legacy` positional bucket, or a bare legacy positional bucket)
+ * into the row ids locked for `columnName`. Legacy positional rows/cols/cells
+ * are mapped through `sheetOrContent` (`content` array or a sheet object)
+ * exactly like master's `migrateLegacyBucket_ACU`. Pure; never throws.
+ */
+export function resolveChronicleCompressionLocks(
+  bucket: unknown,
+  columnName: string,
+  sheetOrContent?: unknown,
+): ChronicleCompressionLockState {
+  const lockedRowIds = new Set<string>();
+  let columnLocked = false;
+  if (!isRecord(bucket)) {
+    return { lockedRowIds, columnLocked, hasAny: false };
+  }
+  const column = columnName;
+  const addRowId = (value: unknown): void => {
+    if (value === null || value === undefined) return;
+    const id = String(value).trim();
+    if (id) lockedRowIds.add(id);
+  };
+
+  if (Array.isArray(bucket['rowIds'])) {
+    for (const rowId of bucket['rowIds']) addRowId(rowId);
+  }
+  const colNames = new Set<string>();
+  if (Array.isArray(bucket['colNames'])) {
+    for (const colName of bucket['colNames']) {
+      if (colName !== null && colName !== undefined) colNames.add(String(colName));
+    }
+  }
+  if (column) columnLocked = colNames.has(column);
+  if (Array.isArray(bucket['cells'])) {
+    for (const pair of bucket['cells'] as readonly unknown[]) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      const pairCol = pair[1] === null || pair[1] === undefined ? '' : String(pair[1]);
+      if (!column || pairCol === column) addRowId(pair[0]);
+    }
+  }
+
+  const legacy = isRecord(bucket['legacy']) ? bucket['legacy'] : bucket;
+  const content = lockContentRows(sheetOrContent);
+  if (content && Array.isArray(content[0])) {
+    const headers = content[0] as readonly unknown[];
+    const rowIdAt = (rowIndex: number): string | null => {
+      const row = content[rowIndex + 1];
+      if (!Array.isArray(row)) return null;
+      const id = String(row[0] ?? '').trim();
+      return id || null;
+    };
+    const colNameAt = (colIndex: number): string | null => {
+      const header = headers[colIndex + 1];
+      return header === null || header === undefined ? null : String(header) || null;
+    };
+    if (Array.isArray(legacy['rows'])) {
+      for (const raw of legacy['rows']) {
+        const idx = Number(raw);
+        if (!Number.isInteger(idx) || idx < 0) continue;
+        const rowId = rowIdAt(idx);
+        if (rowId) lockedRowIds.add(rowId);
+      }
+    }
+    if (Array.isArray(legacy['cols']) && column) {
+      for (const raw of legacy['cols']) {
+        const idx = Number(raw);
+        if (!Number.isInteger(idx) || idx < 0) continue;
+        if (colNameAt(idx) === column) columnLocked = true;
+      }
+    }
+    if (Array.isArray(legacy['cells'])) {
+      for (const raw of legacy['cells']) {
+        if (typeof raw !== 'string') continue;
+        const match = /^(\d+):(\d+)$/.exec(raw.trim());
+        if (!match) continue;
+        if (column && colNameAt(Number(match[2])) !== column) continue;
+        const rowId = rowIdAt(Number(match[1]));
+        if (rowId) lockedRowIds.add(rowId);
+      }
+    }
+  }
+
+  const hasAny = lockedRowIds.size > 0 || columnLocked || colNames.size > 0;
+  return { lockedRowIds, columnLocked, hasAny };
+}
+
+/** True when `rowId` may not be compressed under `bucket` for `columnName`. */
+export function isChronicleRowLocked(
+  rowId: string,
+  columnName: string,
+  bucket: unknown,
+  sheetOrContent?: unknown,
+): boolean {
+  const state = resolveChronicleCompressionLocks(bucket, columnName, sheetOrContent);
+  return state.columnLocked || state.lockedRowIds.has(rowId.trim());
+}
+
+function toLockedRowIdSet(
+  value: ReadonlySet<string> | readonly string[] | undefined,
+): ReadonlySet<string> {
+  if (!value) return new Set<string>();
+  const set = new Set<string>();
+  for (const id of value) {
+    const trimmed = String(id).trim();
+    if (trimmed) set.add(trimmed);
+  }
+  return set;
+}
+
+/**
+ * Merges every supported lock input shape (entry flags are handled by the
+ * caller) into one locked-rowId set: explicit id sets, a raw bucket resolved
+ * against the sheet content/column, or a per-sheet bucket map.
+ */
+export function collectChronicleLockedRowIds(options: {
+  readonly lockedRowIds?: ReadonlySet<string> | readonly string[];
+  readonly blockedRowIds?: ReadonlySet<string> | readonly string[];
+  readonly lockBucket?: unknown;
+  readonly tableLockBucket?: unknown;
+  readonly locks?: unknown;
+  readonly locksBySheetKey?: Readonly<Record<string, unknown>>;
+  readonly sheetKey?: string;
+  readonly sheet?: unknown;
+  readonly columnName?: string;
+  readonly column?: string;
+}): ReadonlySet<string> {
+  const merged = new Set<string>([
+    ...toLockedRowIdSet(options.lockedRowIds),
+    ...toLockedRowIdSet(options.blockedRowIds),
+  ]);
+  const column = options.columnName ?? options.column ?? '';
+  const buckets: unknown[] = [options.lockBucket, options.tableLockBucket, options.locks];
+  if (options.locksBySheetKey) {
+    if (options.sheetKey && options.sheetKey in options.locksBySheetKey) {
+      buckets.push(options.locksBySheetKey[options.sheetKey]);
+    } else {
+      buckets.push(...Object.values(options.locksBySheetKey));
+    }
+  }
+  for (const rawBucket of buckets) {
+    if (rawBucket === undefined || rawBucket === null) continue;
+    const bucketList: readonly unknown[] = Array.isArray(rawBucket) ? rawBucket : [rawBucket];
+    for (const bucket of bucketList) {
+    if (bucket === undefined || bucket === null) continue;
+    const state = resolveChronicleCompressionLocks(bucket, column, options.sheet);
+    // A column lock without row identity cannot be enumerated here; callers
+    // that know they locked the column pass lockedRowIds per row. Row/cell
+    // locks are always enumerated above.
+    for (const rowId of state.lockedRowIds) merged.add(rowId);
+    }
+  }
+  return merged;
+}
+
+function entryLockedReason(
+  entry: ChronicleEntryInput,
+  lockedRowIds: ReadonlySet<string>,
+): string | undefined {
+  if (entry.blocked) return entry.blocked;
+  if (entry.locked === true) return CHRONICLE_LOCKED_BLOCKED_REASON;
+  if (lockedRowIds.has(entry.rowId.trim())) return CHRONICLE_LOCKED_BLOCKED_REASON;
+  return undefined;
+}
+
 // ─── Manual preview helpers (for Wave 3 ui-bridge facades) ─────────────────
 
 export interface TokenSavingsPreviewItemInput {
@@ -1170,6 +1555,7 @@ export interface TokenSavingsPreviewItemInput {
   readonly label?: string;
   readonly original: string;
   readonly blocked?: string;
+  readonly locked?: boolean;
 }
 
 export interface TokenSavingsPreviewCandidate {
@@ -1208,6 +1594,18 @@ export interface PreviewTokenSavingsOptions {
   readonly getTokenCountAsync?: TokenCountFn;
   /** Host providing `getTokenCountAsync` for token-based validation/display. */
   readonly host?: TokenCounterHostLike;
+  /** Locked row ids refused before any AI call (P0-12). */
+  readonly lockedRowIds?: ReadonlySet<string> | readonly string[];
+  readonly blockedRowIds?: ReadonlySet<string> | readonly string[];
+  readonly lockBucket?: unknown;
+  readonly tableLockBucket?: unknown;
+  readonly locks?: unknown;
+  readonly locksBySheetKey?: Readonly<Record<string, unknown>>;
+  readonly sheetKey?: string;
+  readonly sheet?: unknown;
+  readonly columnName?: string;
+  readonly column?: string;
+  readonly chronicleColumnLocked?: boolean;
 }
 
 function emptyPreviewStats(status: string): { readonly skipped: string } {
@@ -1230,10 +1628,22 @@ export async function previewTokenSavingsItem(
   if (item.blocked) {
     return { item, skipped: item.blocked };
   }
+  if (item.locked === true) {
+    return { item, skipped: CHRONICLE_LOCKED_BLOCKED_REASON };
+  }
+  const previewLockedRowIds = collectChronicleLockedRowIds(options);
+  if (previewLockedRowIds.has(item.id.trim())) {
+    return { item, skipped: CHRONICLE_LOCKED_BLOCKED_REASON };
+  }
+  if (options.chronicleColumnLocked === true) {
+    return { item, skipped: CHRONICLE_LOCKED_BLOCKED_REASON };
+  }
   if (options.signal?.aborted) {
     return { item, skipped: '已停止压缩' };
   }
-  if (source === 'worldbook') {
+  // Master applies the script/template/code-fence/structured-JSON
+  // protection to every source — chronicle originals are not exempt.
+  {
     const block = getWorldbookCompressionBlock(item.label ?? '', item.original);
     if (block !== undefined) {
       return { item, skipped: block };
@@ -1273,6 +1683,17 @@ export async function previewTokenSavingsItem(
         ...(options.auditPresetOverride ? { auditPresetOverride: options.auditPresetOverride } : {}),
         ...(options.resolvePresetId ? { resolvePresetId: options.resolvePresetId } : {}),
         ...tokenCounterOptions,
+        ...(options.lockedRowIds ? { lockedRowIds: options.lockedRowIds } : {}),
+        ...(options.blockedRowIds ? { blockedRowIds: options.blockedRowIds } : {}),
+        ...(options.lockBucket !== undefined ? { lockBucket: options.lockBucket } : {}),
+        ...(options.tableLockBucket !== undefined ? { tableLockBucket: options.tableLockBucket } : {}),
+        ...(options.locks !== undefined ? { locks: options.locks } : {}),
+        ...(options.locksBySheetKey ? { locksBySheetKey: options.locksBySheetKey } : {}),
+        ...(options.sheetKey ? { sheetKey: options.sheetKey } : {}),
+        ...(options.sheet !== undefined ? { sheet: options.sheet } : {}),
+        ...(options.columnName ? { columnName: options.columnName } : {}),
+        ...(options.column ? { column: options.column } : {}),
+        ...(options.chronicleColumnLocked ? { chronicleColumnLocked: true } : {}),
       },
     );
   } catch (error) {
@@ -1312,8 +1733,8 @@ export async function previewTokenSavingsItem(
     };
   }
   // Baseline preview also re-checks the worldbook protection block on the
-  // candidate regardless of source.
-  if (getWorldbookCompressionBlock('', candidateText) !== undefined && source === 'worldbook') {
+  // candidate regardless of source (master applies it unconditionally).
+  if (getWorldbookCompressionBlock('', candidateText) !== undefined) {
     return { item, skipped: '没有通过复核的压缩结果' };
   }
   const tokenCounts: CompressionTokenCounts & { readonly estimatedTokens?: boolean } | undefined =

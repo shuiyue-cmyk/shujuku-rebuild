@@ -859,7 +859,11 @@ describe('W6-C #4 legacy d681465c combined settings import', () => {
       { role: 'USER', content: '隔离提示' },
     ]);
     expect(JSON.parse(draft.customTemplates['iso1']!)).toEqual(legacyTemplate);
-    expect(draft.profiles['']!.sections['charCardPrompt']).toBeUndefined();
+    // Default profile retains its built-in Chinese charCardPrompt (P0-10)
+    // and must NOT be overwritten by the active isolation profile import.
+    expect(draft.profiles['']!.sections['charCardPrompt']).not.toEqual([
+      { role: 'USER', content: '隔离提示' },
+    ]);
   });
 
   it('rolls back atomically with an explicit error for invalid legacy bundles', () => {

@@ -100,16 +100,19 @@ import {
 } from './fill-prompt-builder';
 import {
   buildFlightModeBigSummarySheet,
+  buildLightweightFlightTemplateArchive,
   canEnableFlightMode,
   createDisabledFlightModeState,
   filterFlightModeHiddenRows,
   findChronicleSheetKey,
+  findNonFlightBigSummarySheet,
   fingerprintExpectedEnabledFlightTemplate,
   fingerprintFlightTemplateDefinitions,
   FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY,
   FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME,
   FLIGHT_MODE_META_FIELD,
   getHiddenChronicleRowIdsAfterBigSummaryInsert,
+  hasFlightBigSummaryKeyCollision,
   normalizeFlightModeState,
   parseLegacyFlightTemplateCatalog,
   type FlightModeState,
@@ -131,12 +134,15 @@ import {
 } from './sql-response-parser';
 import {
   applySummaryIndexSequence,
+  getSummaryIndexColumnIndex,
   isSummaryOrChronicleSheet,
   repairCatalogIntegrity,
 } from './summary-timeline';
 import {
   enforceLocksOnCatalogDiff,
   getLockScopeKey,
+  isLockBucketEmpty,
+  normalizeLockBucket,
 } from './table-lock-manager';
 
 export class TableRuntimeNotReadyError extends Error {
@@ -197,6 +203,14 @@ export interface RunFillBatchRequest {
   readonly presetId?: string;
   readonly maxConcurrentGroups?: number;
   readonly maxRetries?: number;
+  /**
+   * AI-33: delay between retryable fill attempts (master: 5000ms, abortable).
+   * Pass `0` in tests / fast paths; overridable per call or via the
+   * `tableFillRetryDelayMs` profile section.
+   */
+  readonly retryDelayMs?: number;
+  /** Injectable sleeper for the retry delay (tests stay fast/offline). */
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly discardUnauthorizedTableEdits?: boolean;
   readonly minResponseLength?: number;
   /** Manual extra hint (`$8`) forwarded to the unified message builder. */
@@ -253,6 +267,24 @@ export interface BatchRowUpdateItem {
   readonly values: readonly TableCellValue[];
 }
 
+/**
+ * Result of `batchUpdateRows` (P0-12): the underlying commit frame plus
+ * lock accounting. Locked rows/columns/cells are NEVER overwritten — the
+ * affected updates are skipped (original values kept) and reported here so
+ * chronicle compression (auto/manual) cannot silently clobber locked data.
+ */
+export interface BatchUpdateRowsResult extends CommitFrameResult {
+  /** Row ids whose updates were actually applied. */
+  readonly updatedRowIds: readonly string[];
+  /** Row ids that had ANY lock intervention (fully or partially skipped). */
+  readonly lockedRowIds: readonly string[];
+  /** Row ids skipped entirely (row lock, or every cell locked). */
+  readonly skippedRowIds: readonly string[];
+  /** Number of locked cells/columns/rows blocked. */
+  readonly lockedViolationsBlocked: number;
+  readonly revertedLockItems: readonly RevertedLockItem[];
+}
+
 export interface PruneFramesResult {
   readonly prunedCount: number;
   readonly promotedBoundaryIndex: number | null;
@@ -271,6 +303,95 @@ export interface PruneFramesOptions {
 
 const MISSING_TABLE_EDIT_ERROR = 'AI响应中未找到完整有效的 <tableEdit> 标签';
 const DEFAULT_TABLE_MAX_RETRIES = 3;
+/** Master orchestrator retry wait between model-error attempts (AI-33). */
+export const DEFAULT_TABLE_FILL_RETRY_DELAY_MS = 5000;
+const MAX_RETRY_HISTORY_RESPONSE_CHARS = 8000;
+
+export type TableFillErrorCategory = 'model' | 'infrastructure' | 'abort';
+
+function readNumericStatusCandidate(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === 'string' && /^\d{3}$/.test(value.trim())) return Number.parseInt(value.trim(), 10);
+  return null;
+}
+
+function extractHttpStatusFromError(error: unknown): number | null {
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    for (const key of ['status', 'statusCode', 'httpStatus', 'code']) {
+      const candidate = readNumericStatusCandidate(record[key]);
+      if (candidate !== null && candidate >= 100 && candidate <= 599) return candidate;
+    }
+    const response = record['response'];
+    if (response && typeof response === 'object') {
+      const fromResponse = readNumericStatusCandidate((response as Record<string, unknown>)['status']);
+      if (fromResponse !== null && fromResponse >= 100 && fromResponse <= 599) return fromResponse;
+    }
+  }
+  const message = toErrorMessage(error);
+  const httpMatch = /\bHTTP(?:\/[\d.]+)?\s*(\d{3})\b/i.exec(message)
+    ?? /\bstatus(?:\s*code)?\s*[:=]?\s*(\d{3})\b/i.exec(message);
+  if (httpMatch) return Number.parseInt(httpMatch[1]!, 10);
+  const bareMatch = /\b(401|403|404|408|409|422|429|500|502|503|504)\b/.exec(message);
+  return bareMatch ? Number.parseInt(bareMatch[1]!, 10) : null;
+}
+
+const NETWORK_ERROR_PATTERN = /fetch failed|network|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|connection (?:reset|refused|closed|error)|DNS|request timed out|timed?\s*out/i;
+
+/**
+ * AI-33 retry classification (master `update-orchestrator.ts`): only
+ * MODEL-output failures (missing/invalid `<tableEdit>`, SQL parse/apply
+ * errors, retryable response errors) are retried with the previous raw
+ * reply fed back. Infrastructure failures — HTTP errors (401/403/404/5xx…)
+ * and network errors thrown by the gateway — fail IMMEDIATELY instead of
+ * hammering retries. Generic gateway throws without model markers are
+ * infrastructure, matching master's category default.
+ */
+export function classifyTableFillError(error: unknown): TableFillErrorCategory {
+  if (error instanceof Error && error.name === 'AbortError') return 'abort';
+  // HTTP/transport failures are infrastructure at the TABLE layer even when
+  // the gateway flagged them retryable — the gateway already exhausted its
+  // own transport retries before throwing (master category default).
+  if (extractHttpStatusFromError(error) !== null) return 'infrastructure';
+  const message = toErrorMessage(error);
+  if (NETWORK_ERROR_PATTERN.test(message)) return 'infrastructure';
+  if (error instanceof TypeError && /fetch|network/i.test(message)) return 'infrastructure';
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    // Master `RetryableAiResponseError_ACU` / explicitly-flagged retryable
+    // model errors stay retryable, as do errors carrying the raw assistant
+    // reply for repair feedback.
+    if (record['retryable'] === true) return 'model';
+    if (typeof record['rawResponse'] === 'string' && record['rawResponse'].length > 0) return 'model';
+    if (error instanceof Error && /RetryableAiResponse/i.test(error.name)) return 'model';
+  }
+  return 'infrastructure';
+}
+
+/** True when a gateway/transport error must fail the fill without retrying. */
+export function isNonRetryableTableFillError(error: unknown): boolean {
+  return classifyTableFillError(error) === 'infrastructure';
+}
+
+/** Abortable timer used between retryable fill attempts (AI-33). */
+export function defaultTableFillRetrySleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!Number.isFinite(ms) || ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('AbortError: fill retry delay aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error('AbortError: fill retry delay aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 export interface RunFillBatchResult {
   readonly ok: boolean;
@@ -320,6 +441,14 @@ export interface ApplyTemplateCatalogResult {
   readonly updatedSheets: readonly string[];
   readonly preservedRowCount: number;
   readonly commitResult: CommitFrameResult;
+  /** Previous sheets not matched by the new template (kept as dormant snapshots). */
+  readonly dormantSheetKeys: readonly string[];
+  /** Alias of `dormantSheetKeys` (dropped from the live catalog). */
+  readonly droppedSheetKeys: readonly string[];
+  /** Old columns preserved as hidden tail columns on matched sheets. */
+  readonly hiddenTailColumns: readonly { readonly sheetKey: string; readonly columnName: string }[];
+  /** Whether a history archive entry was written to chat meta (`templateArchives`). */
+  readonly archivedPreviousCatalog: boolean;
 }
 
 function toErrorMessage(error: unknown): string {
@@ -684,6 +813,60 @@ export function parseWorldbookReadConfigFromSection(raw: unknown): WorldbookRead
   };
 }
 
+/**
+ * Parses a template JSON text (unwrapping legacy double-encoded JSON strings
+ * up to 3 levels) into a plain object candidate, or `null`.
+ */
+function parseTemplateCatalogText(text: string): Record<string, unknown> | null {
+  let current: unknown = text;
+  for (let depth = 0; depth < 3 && typeof current === 'string'; depth += 1) {
+    const trimmed = current.trim();
+    if (!trimmed) return null;
+    try {
+      current = JSON.parse(trimmed) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  return isPlainObject(current) ? current : null;
+}
+
+/**
+ * Builds a header-only catalog from a parsed template value (P0-02): every
+ * template sheet contributes its definition with only the header row —
+ * seed/live rows are stripped, matching master's fresh-chat initialization.
+ * Returns `null` when the value has no usable sheet entries.
+ */
+function buildHeaderOnlyCatalogFromTemplateValue(value: Record<string, unknown>): TableCatalog | null {
+  const sheetKeys = Object.keys(value).filter(isSheetKey);
+  if (sheetKeys.length === 0) return null;
+  const mateRaw = isPlainObject(value['mate']) ? value['mate'] : null;
+  const catalog: TableCatalog = {
+    mate: mateRaw
+      ? (deepCloneValue(mateRaw) as unknown as TableCatalog['mate'])
+      : createDefaultEmptyCatalog().mate,
+  };
+  let usable = 0;
+  for (const sheetKey of sheetKeys) {
+    const entry = value[sheetKey];
+    if (!isPlainObject(entry) || !Array.isArray(entry['content'])) continue;
+    const cloned = cloneSheetPreservingExtras(deepCloneValue(entry) as unknown as TableSheet);
+    const header = Array.isArray(cloned.content[0]) && cloned.content[0]!.length > 0
+      ? cloned.content[0]!.slice()
+      : ['row_id'];
+    cloned.content = [header];
+    delete cloned.seedRows;
+    catalog[sheetKey] = cloned;
+    usable += 1;
+  }
+  if (usable === 0) return null;
+  try {
+    return repairCatalogIntegrity(catalog).catalog;
+  } catch {
+    return catalog;
+  }
+}
+
 export class TableDomainService implements ITableDomain {
   private readonly host: IHostGateway;
   private readonly persistence: UnifiedChatPersistence;
@@ -786,6 +969,35 @@ export class TableDomainService implements ITableDomain {
   }
 
   /**
+   * P0-02: builds the initial header-only catalog for a chat with no v3
+   * frames / legacy data, from the active template (`getActiveTemplateJson`)
+   * with a default-empty catalog fallback. Master initializes fresh chats
+   * in memory from the template (saved to chat history on first update);
+   * here the result is hydrated into SQLite only — never persisted as a
+   * chat frame at load time, so a 0-message chat cannot fail on commit and
+   * a purged slot's tombstone is respected (legacy data is NOT resurrected;
+   * only the template shell is materialized, exactly like a new chat).
+   */
+  private buildInitialCatalogFromTemplate(): TableCatalog {
+    let raw = '';
+    try {
+      raw = this.settings?.getActiveTemplateJson() ?? '';
+    } catch (error: unknown) {
+      this.logger.warn(
+        `[TableDomainService] Failed reading active template for fresh-chat init: ${toErrorMessage(error)}`,
+      );
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const parsed = parseTemplateCatalogText(raw);
+      if (parsed) {
+        const headerOnly = buildHeaderOnlyCatalogFromTemplateValue(parsed);
+        if (headerOnly) return headerOnly;
+      }
+    }
+    return createDefaultEmptyCatalog();
+  }
+
+  /**
    * Persists flight-mode state to the CURRENT chat's meta only
    * (`chat[0].udb_v3_meta.scopedConfigs[isolationKey]`). Never mirrors into
    * the cross-chat settings profile: a profile mirror combined with a
@@ -808,6 +1020,52 @@ export class TableDomainService implements ITableDomain {
       });
       this.chatMeta = this.metaStore.readChatMeta(chat);
       this.chatMetaFirstMessage = chat[0];
+    }
+  }
+
+  /**
+   * Master lock bookkeeping for the flight big-summary sheet
+   * (`setSpecialIndexLockEnabled_ACU(key, false)` on enable,
+   * `deleteTableLocksForSheet_ACU(key)` on disable): removes any table /
+   * special-index locks registered for the flight sheet so switching
+   * flight mode never leaves phantom locks behind.
+   */
+  private async syncFlightModeSheetLocks(
+    bigSummarySheetKey: string,
+    mode: 'disable-special-on-enable' | 'delete-on-disable',
+  ): Promise<void> {
+    if (!this.settings || !bigSummarySheetKey) return;
+    const scopeKey = getLockScopeKey(this.state.chatId, this.state.isolationKey);
+    try {
+      await this.settings.withWrite(draft => {
+        const profile = draft.profiles[this.settings!.getActiveIsolationCode()];
+        if (!profile) return;
+        if (mode === 'disable-special-on-enable') {
+          const scoped = profile.specialIndexLocks[scopeKey];
+          const scopedRecord = scoped && typeof scoped === 'object' && !Array.isArray(scoped)
+            ? scoped
+            : {};
+          scopedRecord[bigSummarySheetKey] = false;
+          profile.specialIndexLocks[scopeKey] = scopedRecord;
+          return;
+        }
+        const tableScoped = profile.tableUpdateLocks[scopeKey];
+        if (tableScoped && Object.prototype.hasOwnProperty.call(tableScoped, bigSummarySheetKey)) {
+          delete tableScoped[bigSummarySheetKey];
+        }
+        const specialScoped = profile.specialIndexLocks[scopeKey];
+        if (specialScoped && typeof specialScoped === 'object' && !Array.isArray(specialScoped)
+          && Object.prototype.hasOwnProperty.call(specialScoped, bigSummarySheetKey)) {
+          delete specialScoped[bigSummarySheetKey];
+        }
+        if (Object.prototype.hasOwnProperty.call(profile.specialIndexLocks, bigSummarySheetKey)) {
+          delete profile.specialIndexLocks[bigSummarySheetKey];
+        }
+      });
+    } catch (error: unknown) {
+      this.logger.warn(
+        `[TableDomainService] Failed syncing flight-mode sheet locks (${mode}): ${toErrorMessage(error)}`,
+      );
     }
   }
 
@@ -1029,17 +1287,29 @@ export class TableDomainService implements ITableDomain {
             return { ok: false, state: currentState, reason: 'chronicle_not_found' };
           }
 
-          const templateArchive = cloneCatalogPreservingExtras(previousCatalog);
+          // P0-23: a pre-existing NON-flight custom 「大总结」sheet (or a sheet
+          // squatting on the flight key) blocks enabling — refuse instead of
+          // overwriting its definition with the flight_big_summary schema.
+          // (`canEnableFlightMode` already checks this; keep an explicit
+          // guard at the transition boundary for defense in depth.)
+          if (findNonFlightBigSummarySheet(previousCatalog) || hasFlightBigSummaryKeyCollision(previousCatalog)) {
+            return {
+              ok: false,
+              state: currentState,
+              reason: 'big_summary_sheet_key_conflict',
+              visibleCount: check.visibleChronicleRowCount,
+            };
+          }
+
+          // Lightweight template-only shell archive (headers/DDL/configs,
+          // NO live row data) — keeps chat meta lean; disable-time restore
+          // overlays current rows onto these definitions by header.
+          const templateArchive = buildLightweightFlightTemplateArchive(previousCatalog);
           const chronicleExportConfigArchive = deepCloneValue(chronicleSheet.exportConfig);
           const nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
           const bigSummarySheet = buildFlightModeBigSummarySheet(chronicleSheet, nextCatalog);
 
-          const existingByName = getSortedSheets(nextCatalog).find(
-            entry => entry.sheet.name === FLIGHT_MODE_BIG_SUMMARY_SHEET_NAME,
-          );
-          const bigSummarySheetKey = existingByName
-            ? existingByName.sheetKey
-            : FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY;
+          const bigSummarySheetKey = FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY;
           nextCatalog[bigSummarySheetKey] = bigSummarySheet;
 
           // Legacy parity: enabling rewrites the chronicle export to a single
@@ -1077,6 +1347,8 @@ export class TableDomainService implements ITableDomain {
           if (!committed.ok) {
             return { ok: false, state: this.getFlightModeState(), reason: committed.reason ?? 'commit_failed' };
           }
+          // Master: the flight sheet's special-index lock is forced off on enable.
+          await this.syncFlightModeSheetLocks(bigSummarySheetKey, 'disable-special-on-enable');
           return { ok: true, state: nextState, visibleCount: check.visibleChronicleRowCount };
         }
 
@@ -1202,6 +1474,9 @@ export class TableDomainService implements ITableDomain {
         if (!committed.ok) {
           return { ok: false, state: this.getFlightModeState(), reason: committed.reason ?? 'commit_failed' };
         }
+        // Master: delete all table/special-index locks for the flight sheet on disable.
+        await this.syncFlightModeSheetLocks(bigSummaryKey, 'delete-on-disable');
+        await this.syncFlightModeSheetLocks(FLIGHT_MODE_BIG_SUMMARY_SHEET_KEY, 'delete-on-disable');
         return { ok: true, state: nextState };
       },
     );
@@ -1539,14 +1814,41 @@ export class TableDomainService implements ITableDomain {
         warnings: replay.warnings.slice(),
       };
     } else {
-      this.physicalTableNames = new Map();
+      // P0-02: fresh / empty / purged chat — materialize a header-only
+      // catalog from the active template (master parity) so the session is
+      // immediately usable (`ready`, valid `getCatalog()`, SQLite hydrated)
+      // and the first auto/manual fill works instead of failing with
+      // `catalog_missing` / "no table catalog is loaded". The shell lives
+      // in memory + SQLite only; no frame is written to host chat here, so
+      // opening a 0-message chat never attempts an empty-frame persist.
+      let materialized: TableCatalog | null = null;
+      try {
+        materialized = this.buildInitialCatalogFromTemplate();
+        this.sqliteEngine.transaction(() => {
+          hydrateCatalogToSqlite(this.sqliteEngine, materialized!, { logger: this.logger });
+        });
+      } catch (error: unknown) {
+        this.logger.warn(
+          `[TableDomainService] Failed materializing fresh-chat template catalog: ${toErrorMessage(error)}`,
+        );
+        materialized = null;
+      }
+      this.epochGuard.assertCurrent(
+        loadEpoch,
+        `loadChatSession superseded during fresh-chat materialization (epoch ${loadEpoch}).`,
+      );
+      if (materialized) {
+        this.physicalTableNames = resolvePhysicalTableNames(materialized);
+      } else {
+        this.physicalTableNames = new Map();
+      }
       this.state = {
         chatId: nextChatId,
         isolationKey: nextIsolationKey,
         epoch: loadEpoch,
         ready: true,
         origin: replay.source,
-        catalog: null,
+        catalog: materialized ? cloneCatalogPreservingExtras(materialized) : null,
         lastFrameMessageIndex: null,
         warnings: replay.warnings.slice(),
       };
@@ -1661,6 +1963,33 @@ export class TableDomainService implements ITableDomain {
     return { commitResult, changedSheetKeys };
   }
 
+  /**
+   * Fallback-column safety guard for domain-side sequencing: the pure
+   * detector falls back to the LAST column when no 编码/索引 header exists
+   * (master), but a summary sheet whose last column holds free text
+   * (e.g. a minimal `['row_id','事件']` chronicle) must not have that text
+   * renumbered into codes. Sequencing proceeds when an explicit
+   * 编码/索引 header exists, or when every non-blank fallback cell is
+   * code-like (short ASCII token / blank).
+   */
+  private hasSequencibleSummaryIndexColumn(sheet: TableSheet): boolean {
+    const headers = sheet.content[0] ?? [];
+    for (let c = 1; c < headers.length; c += 1) {
+      const text = headers[c] === null || headers[c] === undefined ? '' : String(headers[c]).trim();
+      if (text && /code_index|index_code|编码|索引/i.test(text)) return true;
+    }
+    const indexCol = getSummaryIndexColumnIndex(sheet);
+    if (indexCol < 1) return false;
+    for (let r = 1; r < sheet.content.length; r += 1) {
+      const raw = sheet.content[r]?.[indexCol];
+      if (raw === null || raw === undefined) continue;
+      const text = String(raw).trim();
+      if (text.length === 0) continue;
+      if (text.length > 24 || !/^[A-Za-z0-9_\-\s]+$/.test(text)) return false;
+    }
+    return true;
+  }
+
   private applySummarySequences(
     catalog: TableCatalog,
     changedSheetKeys: ReadonlySet<string>,
@@ -1672,8 +2001,14 @@ export class TableDomainService implements ITableDomain {
     for (const sheetKey of changedSheetKeys) {
       const sheet = getSheetFromCatalog(next, sheetKey);
       if (!sheet || !isSummaryOrChronicleSheet(sheet)) continue;
+      if (!this.hasSequencibleSummaryIndexColumn(sheet)) continue;
+      // P0-09 master semantics: special-index lock ENABLED (default true,
+      // i.e. anything except explicit false) renumbers the whole column
+      // sequentially; disabled leaves codes intact.
+      const lockEnabled = specialIndexLocks[sheetKey] !== false;
       const result = applySummaryIndexSequence(sheet, {
-        locked: specialIndexLocks[sheetKey] !== false,
+        locked: lockEnabled,
+        enabled: lockEnabled,
       });
       if (result.reassignedCount > 0) {
         next[sheetKey] = result.sheet;
@@ -2092,11 +2427,11 @@ export class TableDomainService implements ITableDomain {
     sheetKey: string,
     updates: readonly BatchRowUpdateItem[],
     messageIndex?: number,
-  ): Promise<CommitFrameResult> {
+  ): Promise<BatchUpdateRowsResult> {
     this.assertReady();
     const capturedEpoch = this.epochGuard.current();
 
-    return this.enqueueSessionMutation(capturedEpoch, async () => {
+    return this.enqueueSessionMutation<BatchUpdateRowsResult>(capturedEpoch, async () => {
       const previousCatalog = this.state.catalog
         ? cloneCatalogPreservingExtras(this.state.catalog)
         : null;
@@ -2106,11 +2441,23 @@ export class TableDomainService implements ITableDomain {
 
       const nextCatalog = cloneCatalogPreservingExtras(previousCatalog);
       const sheet = getSheetFromCatalog(nextCatalog, sheetKey);
-      if (!sheet) {
+      const previousSheet = getSheetFromCatalog(previousCatalog, sheetKey);
+      if (!sheet || !previousSheet) {
         throw new TableMutationError(`Sheet not found: "${sheetKey}".`);
       }
 
+      // P0-12: identity locks (row/col/cell) are enforced BEFORE applying —
+      // locked targets are skipped with their original values kept, never
+      // overwritten (chronicle compression must not clobber locked cells).
+      const { locksBySheetKey, specialIndexLocks } = this.getCurrentLockConfig();
+      const bucket = normalizeLockBucket(locksBySheetKey[sheetKey], previousSheet);
+      const hasLocks = !isLockBucketEmpty(bucket);
+      const lockedRowIdSet = new Set<string>(bucket.rowIds);
+      const lockedColNameSet = new Set<string>(bucket.colNames);
+      const lockedCellKeys = new Set<string>(bucket.cells.map(([rowId, colName]) => `${rowId}\u0000${colName}`));
+      const sheetNameForLocks = previousSheet.name;
       const headers = sheet.content[0] ?? ['row_id'];
+      const prevHeaders = previousSheet.content[0] ?? ['row_id'];
       const rowIndexById = new Map<string, number>();
       for (let r = 1; r < sheet.content.length; r += 1) {
         const id = normalizeRowId(sheet.content[r]?.[0]);
@@ -2119,6 +2466,16 @@ export class TableDomainService implements ITableDomain {
         }
       }
 
+      const updatedRowIds: string[] = [];
+      const lockedRowIds: string[] = [];
+      const skippedRowIds: string[] = [];
+      const revertedLockItems: RevertedLockItem[] = [];
+      let lockedViolationsBlocked = 0;
+
+      const noteLockedRow = (targetId: string): void => {
+        if (!lockedRowIds.includes(targetId)) lockedRowIds.push(targetId);
+      };
+
       let updatedCount = 0;
       for (const item of updates) {
         const targetId = String(item.rowId).trim();
@@ -2126,6 +2483,16 @@ export class TableDomainService implements ITableDomain {
         if (foundIdx === undefined) {
           throw new TableMutationError(`Row "${targetId}" not found in sheet "${sheetKey}".`);
         }
+        const originalRow = previousSheet.content[foundIdx] ?? [];
+
+        if (hasLocks && lockedRowIdSet.has(targetId)) {
+          noteLockedRow(targetId);
+          if (!skippedRowIds.includes(targetId)) skippedRowIds.push(targetId);
+          lockedViolationsBlocked += 1;
+          revertedLockItems.push({ sheetKey, sheetName: sheetNameForLocks, kind: 'row', target: targetId });
+          continue;
+        }
+
         const updatedRow = item.values.slice();
         if (normalizeRowId(updatedRow[0]) === null) {
           updatedRow[0] = sheet.content[foundIdx]?.[0] ?? targetId;
@@ -2133,25 +2500,74 @@ export class TableDomainService implements ITableDomain {
         while (updatedRow.length < headers.length) {
           updatedRow.push(null);
         }
+
+        let rowBlockedCells = 0;
+        if (hasLocks) {
+          for (let c = 1; c < headers.length; c += 1) {
+            const headerRaw = headers[c];
+            if (headerRaw === null || headerRaw === undefined) continue;
+            const colName = String(headerRaw);
+            const prevColIdx = prevHeaders.findIndex(h => h !== null && h !== undefined && String(h) === colName);
+            const originalValue = prevColIdx >= 0 ? (originalRow[prevColIdx] ?? null) : (originalRow[c] ?? null);
+            if (lockedColNameSet.has(colName)) {
+              updatedRow[c] = originalValue;
+              rowBlockedCells += 1;
+              lockedViolationsBlocked += 1;
+              revertedLockItems.push({ sheetKey, sheetName: sheetNameForLocks, kind: 'col', target: colName });
+              noteLockedRow(targetId);
+              continue;
+            }
+            if (lockedCellKeys.has(`${targetId}\u0000${colName}`)) {
+              updatedRow[c] = originalValue;
+              rowBlockedCells += 1;
+              lockedViolationsBlocked += 1;
+              revertedLockItems.push({ sheetKey, sheetName: sheetNameForLocks, kind: 'cell', target: `${targetId}:${colName}` });
+              noteLockedRow(targetId);
+            }
+          }
+        }
+
+        const rowUnchanged = updatedRow.every((value, idx) => canonicalEqual(value ?? null, originalRow[idx] ?? null));
+        if (hasLocks && rowBlockedCells > 0 && rowUnchanged) {
+          if (!skippedRowIds.includes(targetId)) skippedRowIds.push(targetId);
+          continue;
+        }
         sheet.content[foundIdx] = updatedRow;
+        updatedRowIds.push(targetId);
         updatedCount += 1;
       }
 
-      if (updatedCount > 0) {
+      // P0-09: summary sequencing on row mutations (master renumbers when
+      // the special-index lock is enabled; untouched when disabled).
+      const sequenced = this.applySummarySequences(
+        nextCatalog,
+        new Set<string>([sheetKey]),
+        specialIndexLocks,
+      );
+      const finalCatalog = sequenced.catalog;
+
+      if (updatedCount > 0 || sequenced.updated) {
         this.sqliteEngine.transaction(() => {
-          hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
+          hydrateCatalogToSqlite(this.sqliteEngine, finalCatalog, { logger: this.logger });
         });
       }
 
       const { commitResult } = await this.commitCatalogAndNotify(
         capturedEpoch,
         previousCatalog,
-        nextCatalog,
+        finalCatalog,
         'manual_crud',
         messageIndex,
         true,
       );
-      return commitResult;
+      return {
+        ...commitResult,
+        updatedRowIds,
+        lockedRowIds,
+        skippedRowIds,
+        lockedViolationsBlocked,
+        revertedLockItems,
+      };
     });
   }
 
@@ -2347,14 +2763,23 @@ export class TableDomainService implements ITableDomain {
       }
       sheet.content[foundIdx] = updatedRow;
 
+      // P0-09: renumber summary index on row mutation when lock-enabled.
+      const { specialIndexLocks: updateSpecialLocks } = this.getCurrentLockConfig();
+      const sequencedUpdate = this.applySummarySequences(
+        nextCatalog,
+        new Set<string>([sheetKey]),
+        updateSpecialLocks,
+      );
+      const finalUpdateCatalog = sequencedUpdate.catalog;
+
       this.sqliteEngine.transaction(() => {
-        hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
+        hydrateCatalogToSqlite(this.sqliteEngine, finalUpdateCatalog, { logger: this.logger });
       });
 
       const { commitResult } = await this.commitCatalogAndNotify(
         capturedEpoch,
         previousCatalog,
-        nextCatalog,
+        finalUpdateCatalog,
         'manual_crud',
         messageIndex,
         true,
@@ -2399,14 +2824,23 @@ export class TableDomainService implements ITableDomain {
 
       sheet.content.splice(foundIdx, 1);
 
+      // P0-09: renumber summary index after deletion when lock-enabled.
+      const { specialIndexLocks: deleteSpecialLocks } = this.getCurrentLockConfig();
+      const sequencedDelete = this.applySummarySequences(
+        nextCatalog,
+        new Set<string>([sheetKey]),
+        deleteSpecialLocks,
+      );
+      const finalDeleteCatalog = sequencedDelete.catalog;
+
       this.sqliteEngine.transaction(() => {
-        hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
+        hydrateCatalogToSqlite(this.sqliteEngine, finalDeleteCatalog, { logger: this.logger });
       });
 
       const { commitResult } = await this.commitCatalogAndNotify(
         capturedEpoch,
         previousCatalog,
-        nextCatalog,
+        finalDeleteCatalog,
         'manual_crud',
         messageIndex,
         true,
@@ -2445,6 +2879,11 @@ export class TableDomainService implements ITableDomain {
         clonedSheet.content = fallback.content;
       }
       nextCatalog[sheetKey] = clonedSheet;
+
+      // NOTE: upsertSheet is a definitions/seed write path — visualizer
+      // "save" applies summary sequencing explicitly on its draft when the
+      // lock is toggled on. Generic upserts (template seeding, dormant
+      // wake) must not renumber here; row mutations/AI updates below do.
 
       this.sqliteEngine.transaction(() => {
         hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
@@ -2966,7 +3405,25 @@ export class TableDomainService implements ITableDomain {
 
         this.sqliteEngine.close();
         await this.sqliteEngine.open();
-        this.physicalTableNames = new Map();
+
+        // P0-02: after purge, reset to a fresh header-only template catalog
+        // (master's post-clear initialization) instead of a null catalog —
+        // memory + SQLite are ready for immediate fill again. The purged
+        // slot tombstone above still suppresses legacy resurrection; only
+        // the template shell is materialized, in memory/SQLite only.
+        let resetCatalog: TableCatalog | null = null;
+        try {
+          resetCatalog = this.buildInitialCatalogFromTemplate();
+          this.sqliteEngine.transaction(() => {
+            hydrateCatalogToSqlite(this.sqliteEngine, resetCatalog!, { logger: this.logger });
+          });
+        } catch (error: unknown) {
+          this.logger.warn(
+            `[TableDomainService] Failed materializing post-purge template catalog: ${toErrorMessage(error)}`,
+          );
+          resetCatalog = null;
+        }
+        this.physicalTableNames = resetCatalog ? resolvePhysicalTableNames(resetCatalog) : new Map();
 
         const changedSheetKeys = previousCatalog
           ? getSortedSheets(previousCatalog).map(s => s.sheetKey)
@@ -2977,7 +3434,7 @@ export class TableDomainService implements ITableDomain {
           this.state = {
             ...this.state,
             origin: 'empty',
-            catalog: null,
+            catalog: resetCatalog ? cloneCatalogPreservingExtras(resetCatalog) : null,
             lastFrameMessageIndex: null,
             warnings: [],
           };
@@ -2988,7 +3445,7 @@ export class TableDomainService implements ITableDomain {
             persisted,
             source: 'system',
             changedSheetKeys,
-            catalog: createDefaultEmptyCatalog(),
+            catalog: resetCatalog ? cloneCatalogPreservingExtras(resetCatalog) : createDefaultEmptyCatalog(),
           });
         }
 
@@ -3017,7 +3474,7 @@ export class TableDomainService implements ITableDomain {
           ? cloneCatalogPreservingExtras(this.state.catalog)
           : null;
 
-        const nextCatalog: TableCatalog = {
+        let nextCatalog: TableCatalog = {
           mate: deepCloneValue(
             templateCatalog.mate ?? previousCatalog?.mate ?? createDefaultEmptyCatalog().mate,
           ),
@@ -3027,6 +3484,7 @@ export class TableDomainService implements ITableDomain {
         const existingSheets = previousCatalog ? getSortedSheets(previousCatalog) : [];
         const addedSheets: string[] = [];
         const updatedSheets: string[] = [];
+        const hiddenTailColumns: { sheetKey: string; columnName: string }[] = [];
         let preservedRowCount = 0;
 
         for (const { sheetKey, sheet: tplSheet } of getSortedSheets(templateCatalog)) {
@@ -3069,7 +3527,57 @@ export class TableDomainService implements ITableDomain {
                   existingRows,
                   targetHeaders,
                 );
-                clonedSheet.content = [targetHeaders.slice(), ...alignedRows];
+                // P0-22: old columns the new template no longer declares are
+                // preserved as hidden TAIL columns (values intact, listed in
+                // `sourceData.hiddenPhysicalColumns` so 休眠数据 can wake
+                // them) instead of being silently dropped with the rows.
+                const targetCanon = new Set<string>();
+                for (let c = 1; c < targetHeaders.length; c += 1) {
+                  const canon = canonicalizeDisplayName(targetHeaders[c]);
+                  if (canon) targetCanon.add(canon);
+                }
+                const takenNames = new Set<string>(
+                  targetHeaders.map(h => (h === null || h === undefined ? '' : String(h).trim())),
+                );
+                const unmatchedCols: { srcIdx: number; name: string }[] = [];
+                for (let c = 1; c < existingHeaders.length; c += 1) {
+                  const rawName = existingHeaders[c];
+                  const name = rawName === null || rawName === undefined ? '' : String(rawName).trim();
+                  if (!name) continue;
+                  const canon = canonicalizeDisplayName(name);
+                  if (!canon || targetCanon.has(canon)) continue;
+                  let finalName = name;
+                  let suffix = 2;
+                  while (takenNames.has(finalName)) {
+                    finalName = `${name}_${suffix}`;
+                    suffix += 1;
+                  }
+                  takenNames.add(finalName);
+                  unmatchedCols.push({ srcIdx: c, name: finalName });
+                }
+                if (unmatchedCols.length > 0) {
+                  for (let r = 0; r < alignedRows.length; r += 1) {
+                    for (const col of unmatchedCols) {
+                      alignedRows[r]!.push(existingRows[r]?.[col.srcIdx] ?? null);
+                    }
+                  }
+                  const extendedHeaders = [
+                    ...targetHeaders.slice(),
+                    ...unmatchedCols.map(col => col.name),
+                  ];
+                  clonedSheet.content = [extendedHeaders, ...alignedRows];
+                  for (const col of unmatchedCols) {
+                    hiddenTailColumns.push({ sheetKey, columnName: col.name });
+                  }
+                  const existingHidden = clonedSheet.sourceData.hiddenPhysicalColumns ?? [];
+                  const mergedHidden = existingHidden.slice();
+                  for (const col of unmatchedCols) {
+                    if (!mergedHidden.includes(col.name)) mergedHidden.push(col.name);
+                  }
+                  clonedSheet.sourceData.hiddenPhysicalColumns = mergedHidden;
+                } else {
+                  clonedSheet.content = [targetHeaders.slice(), ...alignedRows];
+                }
                 preservedRowCount += alignedRows.length;
               } else {
                 clonedSheet.content = [targetHeaders.slice(), ...templateSeedRows];
@@ -3081,6 +3589,24 @@ export class TableDomainService implements ITableDomain {
 
           nextCatalog[sheetKey] = clonedSheet;
         }
+
+        // P0-09: renumber summary index on template-save when lock-enabled.
+        {
+          const { specialIndexLocks: templateSpecialLocks } = this.getCurrentLockConfig();
+          const sequencedTemplate = this.applySummarySequences(
+            nextCatalog,
+            new Set<string>(getSortedSheets(nextCatalog).map(entry => entry.sheetKey)),
+            templateSpecialLocks,
+          );
+          nextCatalog = sequencedTemplate.catalog;
+        }
+
+        // P0-22: previous sheets the new template does not include become
+        // dormant — their last known snapshot is preserved in chat meta
+        // (below) so 休眠数据 can inspect/wake them accurately.
+        const dormantSheetKeys = existingSheets
+          .filter(entry => !claimedExistingKeys.has(entry.sheetKey))
+          .map(entry => entry.sheetKey);
 
         this.sqliteEngine.transaction(() => {
           hydrateCatalogToSqlite(this.sqliteEngine, nextCatalog, { logger: this.logger });
@@ -3107,6 +3633,69 @@ export class TableDomainService implements ITableDomain {
 
         const guide = buildSheetGuideFromCatalog(nextCatalog, this.clock.now());
         this.metaStore.setSheetGuide(chat, isolationKey, guide);
+
+        // P0-22: write the pre-switch history archive (`templateArchives`,
+        // read by "恢复历史模板归档") and dormant snapshots for sheets the new
+        // template excludes, into this chat's scoped config BEFORE the save
+        // below persists them. The archived catalog is the previous live
+        // catalog captured at switch start — an exact, lossless snapshot.
+        let archivedPreviousCatalog = false;
+        if (previousCatalog && existingSheets.length > 0) {
+          try {
+            const archivedAt = this.clock.now();
+            const scoped = this.metaStore.getScopedConfig(chat, isolationKey) ?? {};
+            const prevArchives = Array.isArray(scoped['templateArchives'])
+              ? (scoped['templateArchives'] as unknown[])
+              : [];
+            const entry: Record<string, unknown> = {
+              label: `历史模板归档 ${prevArchives.length + 1}`,
+              presetName: '',
+              archivedAt,
+              createdAt: archivedAt,
+              reason: 'template_switch',
+              catalog: deepCloneValue(previousCatalog),
+              templateJson: JSON.stringify(previousCatalog),
+              previousSheetKeys: existingSheets.map(entry2 => entry2.sheetKey),
+              droppedSheetKeys: dormantSheetKeys.slice(),
+              dormantSheetKeys: dormantSheetKeys.slice(),
+              hiddenTailColumns: hiddenTailColumns.map(col => ({ ...col })),
+            };
+            const nextArchives = [...prevArchives, entry].slice(-20);
+
+            const prevDormantRaw = scoped['dormantSheets'];
+            const nextDormant: Record<string, unknown> = isPlainObject(prevDormantRaw)
+              ? { ...(prevDormantRaw as Record<string, unknown>) }
+              : {};
+            for (const dormantKey of dormantSheetKeys) {
+              const dormantSheet = getSheetFromCatalog(previousCatalog, dormantKey);
+              if (!dormantSheet) continue;
+              nextDormant[dormantKey] = {
+                sheetKey: dormantKey,
+                name: dormantSheet.name,
+                sheet: deepCloneValue(dormantSheet),
+                droppedAt: archivedAt,
+                messageIndex: targetIndex,
+                reason: 'template_switch',
+              };
+            }
+            // Sheets re-included by the new template leave the dormant registry.
+            for (const { sheetKey: liveKey } of getSortedSheets(nextCatalog)) {
+              delete nextDormant[liveKey];
+            }
+
+            this.metaStore.setScopedConfig(chat, isolationKey, {
+              ...scoped,
+              templateArchives: nextArchives,
+              dormantSheets: nextDormant,
+              dormantSheetSnapshots: nextDormant,
+            });
+            archivedPreviousCatalog = true;
+          } catch (error: unknown) {
+            this.logger.warn(
+              `[TableDomainService] Failed writing template history archive: ${toErrorMessage(error)}`,
+            );
+          }
+        }
         this.refreshChatMeta(chat);
 
         this.epochGuard.assertCurrent(
@@ -3143,6 +3732,10 @@ export class TableDomainService implements ITableDomain {
           updatedSheets,
           preservedRowCount,
           commitResult,
+          dormantSheetKeys: dormantSheetKeys.slice(),
+          droppedSheetKeys: dormantSheetKeys.slice(),
+          hiddenTailColumns: hiddenTailColumns.map(col => ({ ...col })),
+          archivedPreviousCatalog,
         };
       },
     );
@@ -3200,6 +3793,15 @@ export class TableDomainService implements ITableDomain {
       Number.isFinite(rawMaxRetries) && rawMaxRetries >= 1
         ? Math.floor(rawMaxRetries)
         : DEFAULT_TABLE_MAX_RETRIES;
+
+    // AI-33: abortable pause between RETRYABLE (model-output) attempts only.
+    // Request option wins, then the profile section, then master's 5000ms.
+    const rawRetryDelay = request.retryDelayMs ?? Number(sections?.['tableFillRetryDelayMs']);
+    const retryDelayMs =
+      Number.isFinite(rawRetryDelay) && rawRetryDelay >= 0
+        ? Math.floor(rawRetryDelay)
+        : DEFAULT_TABLE_FILL_RETRY_DELAY_MS;
+    const retrySleep = request.sleep ?? defaultTableFillRetrySleep;
 
     const minResponseLength = request.minResponseLength !== undefined
       ? (Number.isFinite(request.minResponseLength) && request.minResponseLength > 0
@@ -3636,6 +4238,39 @@ export class TableDomainService implements ITableDomain {
             }
             let waveOk = false;
             let lastErrorFeedback = '';
+            // AI-33: previous raw assistant replies + errors fed back on retry.
+            const retryHistory: { response: string; error: string }[] = [];
+            const recordRetryHistory = (response: string, error: string): void => {
+              retryHistory.push({
+                response: response.length > MAX_RETRY_HISTORY_RESPONSE_CHARS
+                  ? response.slice(0, MAX_RETRY_HISTORY_RESPONSE_CHARS)
+                  : response,
+                error,
+              });
+            };
+            // Abortable pause between retryable attempts; returns false when aborted.
+            const waitBeforeRetry = async (attempt: number): Promise<boolean> => {
+              if (attempt >= maxRetries || retryDelayMs <= 0) return !isAbortLike(undefined, effectiveSignal);
+              try {
+                await retrySleep(retryDelayMs, effectiveSignal);
+              } catch (error: unknown) {
+                if (isAbortLike(error, effectiveSignal)) return false;
+                // A non-abort sleeper failure must not mask the fill error.
+                this.logger.warn(`[TableDomainService] Fill retry delay failed: ${toErrorMessage(error)}`);
+                return !isAbortLike(undefined, effectiveSignal);
+              }
+              if (isAbortLike(undefined, effectiveSignal)) return false;
+              try {
+                this.epochGuard.assertCurrent(
+                  capturedEpoch,
+                  `Fill batch aborted during retry delay of group "${group.groupKey}".`,
+                );
+              } catch (error: unknown) {
+                if (error instanceof StaleEpochError) throw error;
+                return false;
+              }
+              return true;
+            };
             let waveLastResult: TableSqlApplyResult = {
               ok: false,
               statementsExecuted: 0,
@@ -3672,16 +4307,20 @@ export class TableDomainService implements ITableDomain {
                     },
                     worldbookCache,
                   );
-              const messages: AiChatMessage[] = lastErrorFeedback
-                ? [
-                    ...baseMessages,
-                    {
-                      role: 'user',
-                      content: planInfo.toolsEnabled
-                        ? `上一次填表输出存在错误：${lastErrorFeedback}\n请严格修正后重新通过 table_sql 工具提交完整的 SQL 语句，或在确认无修改时调用 table_fill_done。`
-                        : `上一次填表输出存在错误：${lastErrorFeedback}\n请严格修正后重新输出完整的 <tableEdit>...</tableEdit> SQL 语句。`,
-                    },
-                  ]
+              const retryFeedbackMessages: AiChatMessage[] = [];
+              for (const entry of retryHistory) {
+                if (entry.response) {
+                  retryFeedbackMessages.push({ role: 'assistant', content: entry.response });
+                }
+                retryFeedbackMessages.push({
+                  role: 'user',
+                  content: planInfo.toolsEnabled
+                    ? `上一次填表输出存在错误：${entry.error}\n请逐项修正你上一次的输出后，重新通过 table_sql 工具提交完整的 SQL 语句，或在确认无修改时调用 table_fill_done。`
+                    : `上一次填表输出存在错误：${entry.error}\n请逐项修正你上一次的输出后，重新输出完整的 <tableEdit>...</tableEdit> SQL 语句。`,
+                });
+              }
+              const messages: AiChatMessage[] = retryFeedbackMessages.length > 0 || lastErrorFeedback
+                ? [...baseMessages, ...retryFeedbackMessages]
                 : baseMessages.slice();
               const effectivePresetId = request.presetId ?? this.resolveFillPresetId(group, activeCatalog);
 
@@ -3691,6 +4330,7 @@ export class TableDomainService implements ITableDomain {
                   const toolOutcome = await runNativeToolRounds(messages, effectivePresetId);
                   if ('error' in toolOutcome) {
                     lastErrorFeedback = toolOutcome.error;
+                    recordRetryHistory('', toolOutcome.error);
                     waveLastResult = {
                       ok: false,
                       statementsExecuted: 0,
@@ -3699,6 +4339,10 @@ export class TableDomainService implements ITableDomain {
                       lockedViolationsBlocked: 0,
                       error: toolOutcome.error,
                     };
+                    if (!(await waitBeforeRetry(attempt))) {
+                      aborted = true;
+                      break;
+                    }
                     continue;
                   }
                   completionContent = toolOutcome.text;
@@ -3724,6 +4368,12 @@ export class TableDomainService implements ITableDomain {
                 }
                 const errMsg = toErrorMessage(error);
                 lastErrorFeedback = errMsg;
+                // Carry any raw assistant reply attached to a retryable
+                // model error so the next attempt can repair its output.
+                const rawResponse = error && typeof error === 'object'
+                  && typeof (error as Record<string, unknown>)['rawResponse'] === 'string'
+                  ? ((error as Record<string, unknown>)['rawResponse'] as string)
+                  : '';
                 waveLastResult = {
                   ok: false,
                   statementsExecuted: 0,
@@ -3732,6 +4382,16 @@ export class TableDomainService implements ITableDomain {
                   lockedViolationsBlocked: 0,
                   error: errMsg,
                 };
+                // AI-33/master: infrastructure errors (HTTP 401/403/404/5xx,
+                // network failures) fail immediately — no retry hammering.
+                if (classifyTableFillError(error) === 'infrastructure') {
+                  break;
+                }
+                if (rawResponse) recordRetryHistory(rawResponse, errMsg);
+                if (!(await waitBeforeRetry(attempt))) {
+                  aborted = true;
+                  break;
+                }
                 continue;
               }
 
@@ -3747,6 +4407,7 @@ export class TableDomainService implements ITableDomain {
               if (minResponseLength > 0 && completionContent.trim().length < minResponseLength) {
                 const errMsg = `填表 AI 输出长度不足（${completionContent.trim().length} < ${minResponseLength}）`;
                 lastErrorFeedback = errMsg;
+                recordRetryHistory(completionContent, errMsg);
                 waveLastResult = {
                   ok: false,
                   statementsExecuted: 0,
@@ -3755,12 +4416,17 @@ export class TableDomainService implements ITableDomain {
                   lockedViolationsBlocked: 0,
                   error: errMsg,
                 };
+                if (!(await waitBeforeRetry(attempt))) {
+                  aborted = true;
+                  break;
+                }
                 continue;
               }
 
               const extracted = extractTableEditBlocks(completionContent, { lastPairOnly });
               if (extracted.rawBlocks.length === 0) {
                 lastErrorFeedback = MISSING_TABLE_EDIT_ERROR;
+                recordRetryHistory(completionContent, MISSING_TABLE_EDIT_ERROR);
                 waveLastResult = {
                   ok: false,
                   statementsExecuted: 0,
@@ -3769,6 +4435,10 @@ export class TableDomainService implements ITableDomain {
                   lockedViolationsBlocked: 0,
                   error: MISSING_TABLE_EDIT_ERROR,
                 };
+                if (!(await waitBeforeRetry(attempt))) {
+                  aborted = true;
+                  break;
+                }
                 continue;
               }
 
@@ -3802,6 +4472,11 @@ export class TableDomainService implements ITableDomain {
                 break;
               }
               lastErrorFeedback = applyResult.error ?? 'SQL 执行失败';
+              recordRetryHistory(completionContent, lastErrorFeedback);
+              if (attempt < maxRetries && !(await waitBeforeRetry(attempt))) {
+                aborted = true;
+                break;
+              }
             }
 
             if (aborted) {

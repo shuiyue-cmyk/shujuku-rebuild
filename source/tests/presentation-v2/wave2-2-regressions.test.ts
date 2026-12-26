@@ -7,6 +7,7 @@ import { createUdbAppRuntime } from '@app/runtime';
 import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP } from '@domain/optimization';
 import {
   bindUiBridge,
+  buildTableCheckpoint,
   getUiLogBuffer,
   replaceChronicleContentsIfUnchanged,
   unbindUiBridge,
@@ -352,12 +353,19 @@ describe('Wave 2-2 regressions', () => {
   it('useDataManagement fills checkpoint source.storageMode and dual-writes retainRecentLayers', async () => {
     const runtime = await setupRuntime('dm-chat');
     const dm = useDataManagement();
-    const file = new File(
+    // P0-16: bare sheet JSON without valid checkpoint format/integrity must be rejected.
+    const bareFile = new File(
       [JSON.stringify({ sheet_a: { uid: 'sheet_a', name: 'A', content: [['row_id', 'x']] } })],
-      'cp.json',
+      'bare.json',
       { type: 'application/json' },
     );
-    const parsed = await dm.parseTableCheckpoint(file);
+    expect(await dm.parseTableCheckpoint(bareFile)).toBeNull();
+
+    // A properly built & signed checkpoint parses cleanly with storageMode='sqlite'.
+    const built = buildTableCheckpoint();
+    expect(built).not.toBeNull();
+    const signedFile = new File([JSON.stringify(built)], 'cp.json', { type: 'application/json' });
+    const parsed = await dm.parseTableCheckpoint(signedFile);
     expect(parsed?.source.storageMode).toBe('sqlite');
 
     dm.setRetainRecentLayers(42);

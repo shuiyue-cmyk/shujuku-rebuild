@@ -13,6 +13,7 @@ import {
   buildTableCheckpoint,
   clearVectorTempCacheLive,
   collectRecentSupportOfflineErrors,
+  computeCheckpointPayloadHash,
   deleteVectorIndexLive,
   getCurrentDecisionRecallWorldbookConfig,
   getContinuationMaterialSnapshotLive,
@@ -610,18 +611,35 @@ describe('W3-C checkpoint facades', () => {
     unbindUiBridge();
   });
 
-  it('parses legacy acu-table-checkpoint files and bare catalogs; rejects dangerous keys', () => {
-    const sheet = createSheet();
-    const legacy = parseTableCheckpointFile({
+  function makeSignedLegacyCheckpoint(
+    tableSnapshot: Record<string, unknown>,
+    templateSnapshot: { data: Record<string, unknown>; presetName: string },
+    guideSnapshot: { data: Record<string, unknown> },
+    createdAt = 1700000000000,
+  ): Record<string, unknown> {
+    const payload = {
       format: 'acu-table-checkpoint',
       version: 1,
-      createdAt: 1700000000000,
+      createdAt,
       source: { storageMode: 'sqlite' },
-      tableSnapshot: { sheet_test: sheet },
-      templateSnapshot: { data: { sheet_test: sheet }, presetName: 'LegacyPreset' },
-      guideSnapshot: { data: { sheet_test: sheet } },
-      integrity: { algorithm: 'fnv1a', payloadHash: 'x' },
-    });
+      tableSnapshot,
+      templateSnapshot,
+      guideSnapshot,
+    };
+    return {
+      ...payload,
+      integrity: { algorithm: 'fnv1a', payloadHash: computeCheckpointPayloadHash(payload) },
+    };
+  }
+
+  it('parses signed legacy acu-table-checkpoint files; rejects bare catalogs, tampered hashes, and dangerous keys', () => {
+    const sheet = createSheet();
+    const blankSheet = createSheet({ content: [['row_id', 'Name']] });
+    const legacy = parseTableCheckpointFile(makeSignedLegacyCheckpoint(
+      { mate: { type: 'chatSheets', version: 1 }, sheet_test: sheet },
+      { data: { mate: { type: 'chatSheets', version: 1 }, sheet_test: blankSheet }, presetName: 'LegacyPreset' },
+      { data: { mate: { type: 'chatSheets', version: 1 }, sheet_test: blankSheet } },
+    ));
     expect(legacy.format).toBe('udb_v3_checkpoint');
     expect(legacy.templateSnapshot.presetName).toBe('LegacyPreset');
     expect(Object.keys(legacy.catalog)).toContain('sheet_test');
@@ -639,8 +657,8 @@ describe('W3-C checkpoint facades', () => {
     expect(guideSheet?.ddl).toContain('CREATE TABLE test_sheet');
     expect(guideSheet?.seedRows).toBeUndefined();
 
-    const bare = parseTableCheckpointFile({ sheet_test: sheet });
-    expect(Object.keys(bare.catalog)).toContain('sheet_test');
+    // P0-16: bare catalogs and tampered hashes must be rejected before any purge/restore.
+    expect(() => parseTableCheckpointFile({ sheet_test: sheet })).toThrow();
 
     const dangerous: unknown = JSON.parse('{"catalog":{"sheet_test":{}},"__proto__":{"polluted":true}}');
     expect(() => parseTableCheckpointFile(dangerous)).toThrow(/危险键/);
@@ -648,58 +666,31 @@ describe('W3-C checkpoint facades', () => {
     expect(() => parseTableCheckpointFile('not-an-object')).toThrow();
   });
 
-  it('converts legacy guide variants: explicit _seedRows kept, internalSheetGuide accepted, v3 guide wins', () => {
+  it('converts legacy guide variants: explicit _seedRows kept, missing/malformed integrity or guide rejected', () => {
     const sheet = createSheet();
+    const blankSheet = createSheet({ content: [['row_id', 'Name']] });
 
     // Explicit legacy _seedRows survive as v3 seedRows; plain data rows do not.
-    const withSeed = parseTableCheckpointFile({
-      format: 'acu-table-checkpoint',
-      version: 1,
-      createdAt: 1700000000000,
-      tableSnapshot: { sheet_test: sheet },
-      templateSnapshot: { data: { sheet_test: sheet }, presetName: 'P' },
-      guideSnapshot: {
+    const withSeed = parseTableCheckpointFile(makeSignedLegacyCheckpoint(
+      { mate: { type: 'chatSheets', version: 1 }, sheet_test: sheet },
+      { data: { mate: { type: 'chatSheets', version: 1 }, sheet_test: blankSheet }, presetName: 'P' },
+      {
         data: {
           mate: { type: 'chatSheets', version: 1 },
-          sheet_test: { ...sheet, _seedRows: [['seed-1', 'SeedRow']] },
+          sheet_test: { ...blankSheet, _seedRows: [['seed-1', 'SeedRow']] },
         },
       },
-    });
+    ));
     expect(withSeed.guideSnapshot.guide?.sheets[0]?.seedRows).toEqual([['seed-1', 'SeedRow']]);
     expect(withSeed.guideSnapshot.guide?.mate).toMatchObject({ type: 'chatSheets' });
 
-    // Top-level catalog-shaped internalSheetGuide converts the same way.
-    const internalCatalog = parseTableCheckpointFile({
+    // Missing source/integrity or malformed guide data fails loudly.
+    expect(() => parseTableCheckpointFile({
       format: 'acu-table-checkpoint',
       version: 1,
       createdAt: 1700000000000,
       tableSnapshot: { sheet_test: sheet },
-      internalSheetGuide: { sheet_test: sheet },
-    });
-    expect(internalCatalog.guideSnapshot.guide?.sheets[0]?.headers).toEqual(['row_id', 'Name']);
-    expect(internalCatalog.guideSnapshot.guide?.sheets[0]?.seedRows).toBeUndefined();
-
-    // Top-level v3-shaped internalSheetGuide is taken as-is.
-    const v3Guide = {
-      version: 2,
-      updatedAt: 999,
-      sheets: [{ sheetKey: 'sheet_test', uid: 'sheet_test', name: 'T', headers: ['row_id'] }],
-    };
-    const internalV3 = parseTableCheckpointFile({
-      catalog: { sheet_test: sheet },
-      internalSheetGuide: v3Guide,
-    });
-    expect(internalV3.guideSnapshot.guide?.version).toBe(2);
-    expect(internalV3.guideSnapshot.guide?.updatedAt).toBe(999);
-
-    // An explicit v3 guideSnapshot.guide wins over legacy guideSnapshot.data.
-    const explicitWins = parseTableCheckpointFile({
-      catalog: { sheet_test: sheet },
-      guideSnapshot: { guide: v3Guide, data: { sheet_test: sheet } },
-    });
-    expect(explicitWins.guideSnapshot.guide?.version).toBe(2);
-
-    // Malformed legacy guide data still fails loudly instead of dropping.
+    })).toThrow();
     expect(() => parseTableCheckpointFile({
       catalog: { sheet_test: sheet },
       guideSnapshot: { data: { sheet_test: { name: 'NoContent' } } },
@@ -714,14 +705,12 @@ describe('W3-C checkpoint facades', () => {
     const harness = await createBoundRuntime('ckpt-legacy-guide', 'char-A.png');
     try {
       const sheet = createSheet();
-      const legacy = parseTableCheckpointFile({
-        format: 'acu-table-checkpoint',
-        version: 1,
-        createdAt: 1700000000000,
-        tableSnapshot: { sheet_test: sheet },
-        templateSnapshot: { data: { sheet_test: sheet }, presetName: 'LegacyPreset' },
-        guideSnapshot: { data: { sheet_test: sheet } },
-      });
+      const blankSheet = createSheet({ content: [['row_id', 'Name']] });
+      const legacy = parseTableCheckpointFile(makeSignedLegacyCheckpoint(
+        { mate: { type: 'chatSheets', version: 1 }, sheet_test: sheet },
+        { data: { mate: { type: 'chatSheets', version: 1 }, sheet_test: blankSheet }, presetName: 'LegacyPreset' },
+        { data: { mate: { type: 'chatSheets', version: 1 }, sheet_test: blankSheet } },
+      ));
       const result = await restoreTableCheckpointFile(legacy);
       expect(result.guideRestored).toBe(true);
       expect(result.restoredSheets).toBe(1);
@@ -745,7 +734,11 @@ describe('W3-C checkpoint facades', () => {
     const harness = await createBoundRuntime('ckpt-chat', 'char-A.png');
     try {
       const table = harness.runtime.services.table;
-      await table.upsertSheet('sheet_test', createSheet());
+      // Establish a single-sheet catalog (fresh chats auto-materialize default sheets per P0-02).
+      await (table as unknown as { applyTemplateCatalog(c: unknown): Promise<unknown> }).applyTemplateCatalog({
+        mate: { type: 'chatSheets', version: 1 },
+        sheet_test: createSheet(),
+      });
 
       const metaStore = new UdbChatMetaStore();
       const guide = {

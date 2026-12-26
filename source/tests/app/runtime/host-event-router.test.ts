@@ -84,6 +84,34 @@ function createSampleCatalog(): TableCatalog {
   };
 }
 
+function createChronicleCatalog(fields?: {
+  rows?: readonly (readonly [string, string, string])[];
+}): TableCatalog {
+  const base = createSampleCatalog();
+  const sheet = createEmptySheet({
+    uid: 'sheet_chronicle',
+    name: '纪要表',
+    headers: [null, '标题', '正文'],
+    orderNo: 1,
+  });
+  const rows = fields?.rows ?? [
+    ['AM0001', '第一章', '原始纪要正文内容需要压缩处理以节省token。'],
+    ['AM0002', '第二章', '第二条纪要的原始正文同样需要压缩处理。'],
+  ] as const;
+  for (const [rowId, title, text] of rows) {
+    sheet.content.push([rowId, title, text]);
+  }
+  return { ...base, sheet_chronicle: sheet };
+}
+
+function setChronicleText(catalog: TableCatalog, rowId: string, text: string): void {
+  const entry = catalog['sheet_chronicle'];
+  if (!entry || !('content' in entry)) return;
+  for (const row of entry.content) {
+    if (String(row[0] ?? '') === rowId) row[2] = text;
+  }
+}
+
 function createHarness(options?: {
   chat?: ChatMessageRecord[];
   chatId?: string | null;
@@ -99,6 +127,9 @@ function createHarness(options?: {
   sleep?: (ms: number) => Promise<void>;
   getWindow?: () => Record<string, unknown> | null;
   tableReady?: boolean;
+  catalog?: TableCatalog;
+  tokenSavingsEnabled?: boolean;
+  tokenSavingsAutoChronicle?: boolean;
   endedDebounceMs?: number;
   onNotice?: (level: 'info' | 'success' | 'warning' | 'error', message: string, title: string, options?: unknown) => void;
   onManualOptimizationReview?: (event: never) => unknown;
@@ -174,7 +205,8 @@ function createHarness(options?: {
     dispose: vi.fn(),
   };
 
-  const catalog = createSampleCatalog();
+  const catalog = options?.catalog ?? createSampleCatalog();
+  const fillRunEndedListeners = new Set<() => void>();
   const tableReady = options?.tableReady ?? true;
   const loadChatSession = vi.fn(async (): Promise<TableSessionState> => ({
     chatId,
@@ -217,6 +249,12 @@ function createHarness(options?: {
     applyAiFillResponse: vi.fn(),
     onTableUpdated: () => () => {},
     onFillStart: () => () => {},
+    onFillRunEnded: (listener: () => void) => {
+      fillRunEndedListeners.add(listener);
+      return () => {
+        fillRunEndedListeners.delete(listener);
+      };
+    },
     runFillBatch,
     batchUpdateRows: vi.fn(async () => true),
     dispose: vi.fn(),
@@ -349,7 +387,13 @@ function createHarness(options?: {
         directive: '',
       },
     })),
-    getTokenSavingsSettings: vi.fn(),
+    getTokenSavingsSettings: vi.fn(() => ({
+      enabled: options?.tokenSavingsEnabled ?? false,
+      autoChronicle: options?.tokenSavingsAutoChronicle ?? false,
+      concurrency: 1,
+      compressionPreset: '',
+      auditPreset: '',
+    })),
     optimizeContent: vi.fn(async () => ({
       status: 'ok' as const,
       originalContent: '',
@@ -432,6 +476,12 @@ function createHarness(options?: {
     advanceClock: (ms: number) => {
       currentTime += ms;
     },
+    emitFillRunEnded: () => {
+      for (const listener of Array.from(fillRunEndedListeners)) {
+        listener();
+      }
+    },
+    fillRunEndedListenerCount: () => fillRunEndedListeners.size,
     totalListenerCount: () => {
       let total = 0;
       for (const set of listeners.values()) {
@@ -2645,5 +2695,345 @@ describe('HostEventRouter W6-G fixes', () => {
     expect(completionCompat.setTurnBlockedWorldbookKeys).toHaveBeenCalledWith(
       new Set(['main_wb\u00002']),
     );
+  });
+});
+
+// ─── Wave 9-F regression tests (P0-13 / TB-01 / P0-12) ───────────────────────
+
+describe('HostEventRouter Wave9-F fixes', () => {
+  const MUTATED_AM0002 = '手动填表改写后的第二条纪要正文内容。';
+
+  function mockCompressionOk(h: ReturnType<typeof createHarness>, rowId = 'AM0002'): void {
+    vi.mocked(h.optimization.compressChronicleEntries).mockResolvedValue({
+      status: 'ok',
+      compressedCount: 1,
+      auditedCount: 1,
+      savedChars: 10,
+      outputs: [{ rowId, compressedText: '压缩后的第二条纪要。', auditPassed: true }],
+    });
+  }
+
+  it('P0-13: deleted sole-snap floor grafts a materialized snap onto the latest surviving AI floor before reload', async () => {
+    const iso = createDefaultSettingsSnapshot().activeIsolationCode;
+    const h = createHarness({
+      chat: [
+        { name: 'User', is_user: true, mes: '你好' },
+        {
+          name: 'AI',
+          is_user: false,
+          mes: '幸存楼层回复',
+          udb_v3: {
+            [iso]: {
+              v: 3,
+              kind: 'delta',
+              seq: 5,
+              createdAt: 1,
+              source: 'auto_fill',
+              delta: { sheets: [{ sheetKey: 'sheet_chars', upsertRows: [[2, '苏晴', '闭关']] }] },
+            },
+          },
+        },
+      ],
+    });
+    h.router.start();
+    await h.router.handleChatMutated('deleted');
+
+    const setCalls = vi.mocked(h.host.setChatMessages).mock.calls;
+    expect(setCalls).toHaveLength(1);
+    const messages = setCalls[0]?.[0] as readonly ChatMessageRecord[];
+    const envelope = messages[1]?.['udb_v3'] as Record<string, Record<string, unknown>> | undefined;
+    const frame = envelope?.[iso];
+    expect(frame?.['kind']).toBe('snap');
+    expect(frame?.['seq']).toBe(6);
+    const compact = frame?.['catalog'] as { sheets: { sheetKey: string; rows: unknown[][] }[] } | undefined;
+    const chars = compact?.sheets.find(s => s.sheetKey === 'sheet_chars');
+    expect(chars?.rows.flat()).toContain('林风');
+
+    // The graft must land before the reload so replay sees the snap.
+    const graftOrder = vi.mocked(h.host.setChatMessages).mock.invocationCallOrder[0] ?? 0;
+    const loadOrder = vi.mocked(h.table.loadChatSession).mock.invocationCallOrder[0] ?? 0;
+    expect(graftOrder).toBeLessThan(loadOrder);
+    expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
+
+    const span = h.tracer.getRecentSpans().find(s => s.name === 'event.chat_mutated');
+    expect(span?.meta?.['checkpointGrafted']).toBe(true);
+    expect(span?.meta?.['checkpointGraftFloor']).toBe(1);
+  });
+
+  it('P0-13: intact surviving snap needs no graft on swipe', async () => {
+    const iso = createDefaultSettingsSnapshot().activeIsolationCode;
+    const snapFrame = {
+      v: 3,
+      kind: 'snap',
+      seq: 3,
+      createdAt: 1,
+      source: 'auto_fill',
+      catalog: {
+        mate: { type: 'chatSheets', version: 1 },
+        sheets: [{
+          sheetKey: 'sheet_chars',
+          uid: 'sheet_chars',
+          name: '角色表',
+          headers: [null, '姓名', '状态'],
+          rows: [[1, '林风', '正常']],
+        }],
+      },
+    };
+    const h = createHarness({
+      chat: [
+        { name: 'User', is_user: true, mes: '你好' },
+        { name: 'AI', is_user: false, mes: '快照楼层', udb_v3: { [iso]: snapFrame } },
+        {
+          name: 'AI',
+          is_user: false,
+          mes: '增量楼层',
+          udb_v3: { [iso]: { v: 3, kind: 'delta', seq: 4, createdAt: 2, source: 'auto_fill', delta: { sheets: [] } } },
+        },
+      ],
+    });
+    h.router.start();
+    await h.router.handleChatMutated('swiped');
+
+    expect(h.host.setChatMessages).not.toHaveBeenCalled();
+    expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
+    const span = h.tracer.getRecentSpans().find(s => s.name === 'event.chat_mutated');
+    expect(span?.meta?.['checkpointGrafted']).toBeUndefined();
+  });
+
+  it('P0-13: chats without v3 frames are left untouched on deletion', async () => {
+    const h = createHarness({
+      chat: [
+        { name: 'User', is_user: true, mes: '你好' },
+        { name: 'AI', is_user: false, mes: '普通回复没有表格帧。' },
+      ],
+    });
+    h.router.start();
+    await h.router.handleChatMutated('deleted');
+
+    expect(h.host.setChatMessages).not.toHaveBeenCalled();
+    expect(h.table.loadChatSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('TB-01: manual fill end queues background chronicle compression for changed entries only', async () => {
+    const catalog = createChronicleCatalog();
+    const h = createHarness({
+      catalog,
+      tokenSavingsEnabled: true,
+      tokenSavingsAutoChronicle: true,
+      chat: [
+        { name: 'User', is_user: true, mes: '继续推进剧情。' },
+        { name: 'AI', is_user: false, mes: '林风踏入藏经阁，开始参悟剑意。' },
+      ],
+    });
+    mockCompressionOk(h);
+    h.router.start();
+    expect(h.fillRunEndedListenerCount()).toBe(1);
+
+    // Simulate a manual fill rewriting one chronicle entry, then fill-end.
+    setChronicleText(catalog, 'AM0002', MUTATED_AM0002);
+    h.emitFillRunEnded();
+    await flushMicrotasks(30);
+
+    expect(h.optimization.compressChronicleEntries).toHaveBeenCalledTimes(1);
+    const req = vi.mocked(h.optimization.compressChronicleEntries).mock.calls[0]?.[0] as
+      | { entries: readonly { rowId: string; text: string }[] }
+      | undefined;
+    expect(req?.entries).toEqual([{ rowId: 'AM0002', text: MUTATED_AM0002 }]);
+    expect(h.table.batchUpdateRows).toHaveBeenCalledTimes(1);
+    const batchArgs = (h.table.batchUpdateRows as ReturnType<typeof vi.fn>).mock.calls[0] as
+      | readonly [string, readonly { rowId: string; values: readonly unknown[] }[], number | undefined]
+      | undefined;
+    expect(batchArgs?.[0]).toBe('sheet_chronicle');
+    expect(batchArgs?.[1]).toEqual([{ rowId: 'AM0002', values: ['AM0002', '第二章', '压缩后的第二条纪要。'] }]);
+  });
+
+  it('TB-01: fill end without token-savings auto chronicle queues nothing', async () => {
+    const catalog = createChronicleCatalog();
+    const h = createHarness({
+      catalog,
+      chat: [
+        { name: 'User', is_user: true, mes: '继续推进剧情。' },
+        { name: 'AI', is_user: false, mes: '林风踏入藏经阁，开始参悟剑意。' },
+      ],
+    });
+    mockCompressionOk(h);
+    h.router.start();
+
+    setChronicleText(catalog, 'AM0002', MUTATED_AM0002);
+    h.emitFillRunEnded();
+    await flushMicrotasks(30);
+
+    expect(h.optimization.compressChronicleEntries).not.toHaveBeenCalled();
+    expect(h.table.batchUpdateRows).not.toHaveBeenCalled();
+  });
+
+  it('TB-01: fill-end notification during auto-fill does not duplicate the runAutoFill compression', async () => {
+    const catalog = createChronicleCatalog();
+    let hRef: ReturnType<typeof createHarness> | null = null;
+    const h = createHarness({
+      catalog,
+      tokenSavingsEnabled: true,
+      tokenSavingsAutoChronicle: true,
+      endedDebounceMs: 0,
+      chat: AI_CHAT,
+      settingsMutator: autoFillSettingsMutator,
+    });
+    hRef = h;
+    mockCompressionOk(h);
+    vi.mocked(h.table.runFillBatch).mockImplementationOnce(async () => {
+      setChronicleText(catalog, 'AM0002', '自动填表写入的第二条纪要正文。');
+      // The concrete domain fires fill-end listeners synchronously inside
+      // runFillBatch; the router must defer to runAutoFill's own queueing.
+      hRef?.emitFillRunEnded();
+      return { ok: true, epoch: 1, groupsProcessed: 1, results: [] };
+    });
+    h.router.start();
+
+    await h.router.handleGenerationEnded();
+    await flushMicrotasks(30);
+
+    expect(h.table.runFillBatch).toHaveBeenCalledTimes(1);
+    expect(h.optimization.compressChronicleEntries).toHaveBeenCalledTimes(1);
+  });
+
+  it('TB-01: dispose unsubscribes the fill-end hook', async () => {
+    const catalog = createChronicleCatalog();
+    const h = createHarness({
+      catalog,
+      tokenSavingsEnabled: true,
+      tokenSavingsAutoChronicle: true,
+      chat: [
+        { name: 'User', is_user: true, mes: '继续推进剧情。' },
+        { name: 'AI', is_user: false, mes: '林风踏入藏经阁，开始参悟剑意。' },
+      ],
+    });
+    mockCompressionOk(h);
+    h.router.start();
+    expect(h.fillRunEndedListenerCount()).toBe(1);
+
+    h.router.dispose();
+    expect(h.fillRunEndedListenerCount()).toBe(0);
+
+    setChronicleText(catalog, 'AM0002', MUTATED_AM0002);
+    h.emitFillRunEnded();
+    await flushMicrotasks(30);
+    expect(h.optimization.compressChronicleEntries).not.toHaveBeenCalled();
+  });
+
+  it('P0-12: row-locked chronicle entries are excluded before queueing', async () => {
+    const catalog = createChronicleCatalog();
+    const h = createHarness({
+      catalog,
+      tokenSavingsEnabled: true,
+      tokenSavingsAutoChronicle: true,
+      chat: [
+        { name: 'User', is_user: true, mes: '继续推进剧情。' },
+        { name: 'AI', is_user: false, mes: '林风踏入藏经阁，开始参悟剑意。' },
+      ],
+      settingsMutator: snap => ({
+        ...snap,
+        profile: {
+          ...snap.profile,
+          tableUpdateLocks: {
+            [`chat_001::${snap.activeIsolationCode}`]: {
+              sheet_chronicle: { v: 2, rowIds: ['AM0001'], colNames: [], cells: [] },
+            },
+          },
+        },
+      }),
+    });
+    mockCompressionOk(h);
+    h.router.start();
+
+    setChronicleText(catalog, 'AM0001', '被手动改写的第一条纪要正文（锁定行）。');
+    setChronicleText(catalog, 'AM0002', MUTATED_AM0002);
+    h.emitFillRunEnded();
+    await flushMicrotasks(30);
+
+    expect(h.optimization.compressChronicleEntries).toHaveBeenCalledTimes(1);
+    const req = vi.mocked(h.optimization.compressChronicleEntries).mock.calls[0]?.[0] as
+      | { entries: readonly { rowId: string; text: string }[] }
+      | undefined;
+    expect(req?.entries).toEqual([{ rowId: 'AM0002', text: MUTATED_AM0002 }]);
+    const batchArgs = (h.table.batchUpdateRows as ReturnType<typeof vi.fn>).mock.calls[0] as
+      | readonly [string, readonly { rowId: string; values: readonly unknown[] }[], number | undefined]
+      | undefined;
+    expect(batchArgs?.[1]?.map(u => u.rowId)).toEqual(['AM0002']);
+  });
+
+  it('P0-12: column-locked chronicle body column blocks compression entirely', async () => {
+    const catalog = createChronicleCatalog();
+    const h = createHarness({
+      catalog,
+      tokenSavingsEnabled: true,
+      tokenSavingsAutoChronicle: true,
+      chat: [
+        { name: 'User', is_user: true, mes: '继续推进剧情。' },
+        { name: 'AI', is_user: false, mes: '林风踏入藏经阁，开始参悟剑意。' },
+      ],
+      settingsMutator: snap => ({
+        ...snap,
+        profile: {
+          ...snap.profile,
+          tableUpdateLocks: {
+            [`chat_001::${snap.activeIsolationCode}`]: {
+              sheet_chronicle: { v: 2, rowIds: [], colNames: ['正文'], cells: [] },
+            },
+          },
+        },
+      }),
+    });
+    mockCompressionOk(h);
+    h.router.start();
+
+    setChronicleText(catalog, 'AM0002', MUTATED_AM0002);
+    h.emitFillRunEnded();
+    await flushMicrotasks(30);
+
+    expect(h.optimization.compressChronicleEntries).not.toHaveBeenCalled();
+    expect(h.table.batchUpdateRows).not.toHaveBeenCalled();
+  });
+
+  it('P0-12: a lock taken while compression is in flight blocks the write-back', async () => {
+    const catalog = createChronicleCatalog();
+    const h = createHarness({
+      catalog,
+      tokenSavingsEnabled: true,
+      tokenSavingsAutoChronicle: true,
+      chat: [
+        { name: 'User', is_user: true, mes: '继续推进剧情。' },
+        { name: 'AI', is_user: false, mes: '林风踏入藏经阁，开始参悟剑意。' },
+      ],
+    });
+    vi.mocked(h.optimization.compressChronicleEntries).mockImplementationOnce(async () => {
+      const snap = h.settings.getSnapshot() as unknown as {
+        profile: {
+          tableUpdateLocks: Record<string, Record<string, {
+            v: 2;
+            rowIds: string[];
+            colNames: string[];
+            cells: [string, string][];
+          }>>;
+        };
+      };
+      snap.profile.tableUpdateLocks[`chat_001::${h.settings.getActiveIsolationCode()}`] = {
+        sheet_chronicle: { v: 2, rowIds: ['AM0002'], colNames: [], cells: [] },
+      };
+      return {
+        status: 'ok' as const,
+        compressedCount: 1,
+        auditedCount: 1,
+        savedChars: 10,
+        outputs: [{ rowId: 'AM0002', compressedText: '不应写入的压缩文本。', auditPassed: true }],
+      };
+    });
+    h.router.start();
+
+    setChronicleText(catalog, 'AM0002', MUTATED_AM0002);
+    h.emitFillRunEnded();
+    await flushMicrotasks(30);
+
+    expect(h.optimization.compressChronicleEntries).toHaveBeenCalledTimes(1);
+    expect(h.table.batchUpdateRows).not.toHaveBeenCalled();
   });
 });

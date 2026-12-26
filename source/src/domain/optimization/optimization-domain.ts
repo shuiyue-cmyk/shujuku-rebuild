@@ -34,12 +34,18 @@ import {
 import { createLinkedAbortController } from './decision-gate';
 import {
   ChronicleCompressor,
+  collectChronicleLockedRowIds,
+  findChronicleCompressionColumnIndex,
   normalizeTokenSavingsSettings,
+  resolveChronicleCompressionLocks,
   selectChangedChronicleEntries,
-  selectVerifiedCompressionOutputs,
+  selectChronicleCompressionSheetFromCatalog,
+  selectVerifiedCompressionOutputsAsync,
   type ChronicleCompressionOutput,
   type ChronicleEntryInput,
   type ExtendedChronicleCompressionBatchResult,
+  type TokenCountFn,
+  type TokenCounterHostLike,
   type TokenSavingsSource,
 } from './token-savings';
 
@@ -153,6 +159,10 @@ export type ChronicleCompressedHook = (
 export interface OptimizationDomainOptions {
   readonly aiGateway: IAiGateway;
   readonly settings?: ISettingsDomain;
+  /** Real host token counter for token-based saving validation (manual + auto). */
+  readonly host?: TokenCounterHostLike;
+  readonly countTokens?: TokenCountFn;
+  readonly getTokenCountAsync?: TokenCountFn;
   readonly decisionClient?: DecisionApiClient;
   readonly fetchFn?: typeof fetch;
   readonly placeholderContextProvider?: () => OptimizationPlaceholderContext | undefined;
@@ -239,6 +249,9 @@ export class OptimizationDomainService implements IOptimizationDomain {
       aiGateway: this.aiGateway,
       logger: this.logger,
       resolvePresetId: ref => this.canonicalPresetRef(ref),
+      ...(options.countTokens ? { countTokens: options.countTokens } : {}),
+      ...(options.getTokenCountAsync ? { getTokenCountAsync: options.getTokenCountAsync } : {}),
+      ...(options.host ? { host: options.host } : {}),
     });
   }
 
@@ -849,6 +862,23 @@ export class OptimizationDomainService implements IOptimizationDomain {
     currentTextByRowId?: Readonly<Record<string, string>>;
     /** Per-call post-compression hook (e.g. vector index re-sync). */
     onCompressed?: ChronicleCompressedHook;
+    /** Chat scope used to resolve persisted table locks from settings. */
+    chatId?: string;
+    sheetKey?: string;
+    columnName?: string;
+    column?: string;
+    lockedRowIds?: ReadonlySet<string> | readonly string[];
+    blockedRowIds?: ReadonlySet<string> | readonly string[];
+    lockBucket?: unknown;
+    tableLockBucket?: unknown;
+    locks?: unknown;
+    locksBySheetKey?: Readonly<Record<string, unknown>>;
+    sheet?: unknown;
+    chronicleColumnLocked?: boolean;
+    /** Per-call real token counter (wins over the constructor counter). */
+    countTokens?: TokenCountFn;
+    getTokenCountAsync?: TokenCountFn;
+    host?: TokenCounterHostLike;
   }): Promise<ExtendedChronicleCompressionBatchResult> {
     if (this.disposed) {
       return {
@@ -878,19 +908,115 @@ export class OptimizationDomainService implements IOptimizationDomain {
         : rawSettings.auditPreset,
     };
 
+    // P0-12: resolve persisted table locks for the chronicle sheet from the
+    // active settings profile (scope = chatId::isolationKey, exactly like
+    // table-domain's getLockScopeKey). Explicit request lock inputs merge on
+    // top. Locked rows are refused by the compressor and again at verified
+    // write-back below — never written, even when the caller (router) does
+    // not itself know about locks.
+    const catalogForLocks = request.sheet ?? this.constructorTemplateEval.catalog ?? this.constructorTemplateEval.tableData;
+    const selectedSheet = request.sheetKey
+      ? { sheetKey: request.sheetKey, sheetName: '' }
+      : (catalogForLocks ? selectChronicleCompressionSheetFromCatalog(catalogForLocks as Readonly<Record<string, { readonly name?: unknown }>>) : null);
+    const resolvedSheetKey = selectedSheet?.sheetKey;
+    const resolvedSheet = resolvedSheetKey && catalogForLocks
+      ? (catalogForLocks as Record<string, unknown>)[resolvedSheetKey]
+      : request.sheet;
+    const resolvedSheetContent = Array.isArray(resolvedSheet)
+      ? resolvedSheet
+      : (resolvedSheet && typeof resolvedSheet === 'object' && Array.isArray((resolvedSheet as { content?: unknown }).content)
+        ? (resolvedSheet as { content: unknown }).content
+        : undefined);
+    const headersForColumn: readonly unknown[] = Array.isArray(resolvedSheetContent) && Array.isArray(resolvedSheetContent[0])
+      ? (resolvedSheetContent[0] as readonly unknown[])
+      : [];
+    const columnIndexForLocks = headersForColumn.length > 0
+      ? findChronicleCompressionColumnIndex(headersForColumn, resolvedSheet && typeof resolvedSheet === 'object' && 'name' in resolvedSheet ? String((resolvedSheet as { name?: unknown }).name ?? '') : undefined)
+      : -1;
+    const resolvedColumn = request.columnName ?? request.column
+      ?? (columnIndexForLocks > 0 ? String(headersForColumn[columnIndexForLocks] ?? '') : '');
+
+    const settingsBuckets: unknown[] = [];
+    try {
+      const profile = this.settings?.getActiveProfile();
+      if (profile) {
+        const chatForLocks = request.chatId?.trim() || this.currentChatId || 'default';
+        const isolationForLocks = this.settings?.getActiveIsolationCode() ?? '';
+        const scopeKey = `${chatForLocks}::${isolationForLocks}`;
+        const scoped = profile.tableUpdateLocks?.[scopeKey];
+        if (scoped) {
+          if (resolvedSheetKey && resolvedSheetKey in scoped) {
+            settingsBuckets.push(scoped[resolvedSheetKey]);
+          } else if (!resolvedSheetKey) {
+            settingsBuckets.push(...Object.values(scoped));
+          }
+        }
+        const sectionLocks = profile.sections['tableUpdateLocks'];
+        if (sectionLocks && typeof sectionLocks === 'object' && !Array.isArray(sectionLocks)) {
+          const scopedSection = (sectionLocks as Record<string, unknown>)[scopeKey];
+          if (scopedSection && typeof scopedSection === 'object' && !Array.isArray(scopedSection)) {
+            const sectionRecord = scopedSection as Record<string, unknown>;
+            if (resolvedSheetKey && resolvedSheetKey in sectionRecord) {
+              settingsBuckets.push(sectionRecord[resolvedSheetKey]);
+            } else if (!resolvedSheetKey) {
+              settingsBuckets.push(...Object.values(sectionRecord));
+            }
+          }
+        }
+      }
+    } catch {
+      // Lock resolution is best-effort here; explicit request locks still apply.
+    }
+    const settingsLockedRowIds = collectChronicleLockedRowIds({
+      locksBySheetKey: resolvedSheetKey
+        ? Object.fromEntries(settingsBuckets.map((bucket, i) => [`__settings_${i}`, bucket]))
+        : undefined,
+      lockBucket: settingsBuckets.length === 1 ? settingsBuckets[0] : undefined,
+      locks: settingsBuckets.length > 1 ? settingsBuckets : undefined,
+      sheet: resolvedSheet,
+      columnName: resolvedColumn,
+      sheetKey: resolvedSheetKey,
+    });
+    const settingsColumnLocked = settingsBuckets.some(bucket =>
+      resolveChronicleCompressionLocks(bucket, resolvedColumn, resolvedSheet).columnLocked);
+    const lockedRowIds = new Set<string>([
+      ...settingsLockedRowIds,
+      ...collectChronicleLockedRowIds(request),
+    ]);
+    const chronicleColumnLocked: boolean = request.chronicleColumnLocked === true || settingsColumnLocked;
+
     const rawResult = await this.compressor.compressEntries(
       effectiveEntries,
       settings,
       request.signal,
       source,
+      {
+        lockedRowIds,
+        ...(request.lockBucket !== undefined ? { lockBucket: request.lockBucket } : {}),
+        ...(request.tableLockBucket !== undefined ? { tableLockBucket: request.tableLockBucket } : {}),
+        ...(request.locks !== undefined ? { locks: request.locks } : {}),
+        ...(request.locksBySheetKey ? { locksBySheetKey: request.locksBySheetKey } : {}),
+        ...(resolvedSheetKey ? { sheetKey: resolvedSheetKey } : {}),
+        ...(resolvedSheet !== undefined ? { sheet: resolvedSheet } : {}),
+        ...(resolvedColumn ? { columnName: resolvedColumn } : {}),
+        ...(chronicleColumnLocked ? { chronicleColumnLocked: true } : {}),
+        ...(request.countTokens ? { countTokens: request.countTokens } : {}),
+        ...(request.getTokenCountAsync ? { getTokenCountAsync: request.getTokenCountAsync } : {}),
+        ...(request.host ? { host: request.host } : {}),
+      },
     );
 
     let result = rawResult;
     if (rawResult.status === 'ok' && request.currentTextByRowId) {
-      const verified = selectVerifiedCompressionOutputs({
+      const verified = await selectVerifiedCompressionOutputsAsync({
         entries: effectiveEntries,
         outputs: rawResult.outputs,
         currentTextByRowId: request.currentTextByRowId,
+        lockedRowIds,
+        ...(chronicleColumnLocked ? { chronicleColumnLocked: true } : {}),
+        ...(request.countTokens ? { countTokens: request.countTokens } : {}),
+        ...(request.getTokenCountAsync ? { getTokenCountAsync: request.getTokenCountAsync } : {}),
+        ...(request.host ? { host: request.host } : {}),
       });
       const originalByRowId = new Map(effectiveEntries.map(entry => [entry.rowId, entry.text]));
       const savedChars = verified.reduce(

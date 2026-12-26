@@ -57,17 +57,52 @@ export interface BuildFillGroupPlansOptions {
 const DEFAULT_GROUP_BATCH_SIZE = 1;
 const DEFAULT_GROUP_CONTEXT_DEPTH = 3;
 
+/**
+ * PR-07 legacy sentinel compatibility (master `settings-service.ts`
+ * `migrateTemplateUpdateConfigSentinel_ACU`): pre-migration sheets carry no
+ * `updateConfig.uiSentinel === -1` marker, where `0` meant "inherit UI/global"
+ * — NOT "explicitly disabled". Unmigrated `0` values therefore resolve
+ * exactly like the modern `-1` sentinel. Sheets WITH the `-1` marker keep
+ * the new semantics (`0` = explicit disable / literal zero).
+ */
+export function hasLegacyUpdateConfigSentinel(sheet: TableSheet): boolean {
+  const raw: unknown = sheet.updateConfig?.uiSentinel;
+  return raw !== -1;
+}
+
+/** Alias kept for readability at call sites. */
+export const isLegacyUpdateConfigSheet = hasLegacyUpdateConfigSentinel;
+
 export function resolveSheetUpdateFrequency(sheet: TableSheet, settings: AutoFillSettings): number {
   const perSheet = sheet.updateConfig.updateFrequency;
-  if (perSheet === 0) return 0; // Explicitly disabled for this sheet
   if (perSheet > 0) return Math.floor(perSheet);
+  if (perSheet === 0 && !hasLegacyUpdateConfigSentinel(sheet)) return 0; // Explicitly disabled for this sheet
+  // Legacy `0` (unmigrated) and `-1` both mean "inherit UI/global".
   return Math.max(1, Math.floor(settings.updateFrequency) || 1);
 }
 
 export function resolveSheetSkipFloors(sheet: TableSheet, settings: AutoFillSettings): number {
   const perSheet = sheet.updateConfig.skipFloors;
-  if (perSheet >= 0) return Math.floor(perSheet);
+  if (perSheet > 0) return Math.floor(perSheet);
+  if (perSheet === 0 && !hasLegacyUpdateConfigSentinel(sheet)) return 0;
+  // Legacy `0` (unmigrated) and `-1` both inherit the global skipFloors.
   return Math.max(0, Math.floor(settings.skipFloors) || 0);
+}
+
+/**
+ * Effective per-sheet context depth: a positive value wins; legacy `0` and
+ * `-1` both inherit the supplied fallback (global/floor-threshold depth).
+ */
+export function resolveSheetContextDepth(sheet: TableSheet, fallbackDepth: number): number {
+  const fallback = Number.isFinite(fallbackDepth) && fallbackDepth > 0
+    ? Math.floor(fallbackDepth)
+    : DEFAULT_GROUP_CONTEXT_DEPTH;
+  const perSheet = sheet.updateConfig.contextDepth;
+  if (perSheet > 0) return Math.floor(perSheet);
+  if (perSheet === 0 && !hasLegacyUpdateConfigSentinel(sheet)) {
+    return fallback;
+  }
+  return fallback;
 }
 
 function readSheetGroupId(sheet: TableSheet): string | undefined {
@@ -370,15 +405,13 @@ export function buildFillGroupPlans(
     if (targetSet && !targetSet.has(sheetKey)) continue;
 
     const rawBatch = sheet.updateConfig.batchSize;
-    const rawDepth = sheet.updateConfig.contextDepth;
     const batchSize =
       Number.isFinite(rawBatch) && rawBatch > 0
         ? Math.floor(rawBatch)
         : defaultBatch;
-    const contextDepth =
-      Number.isFinite(rawDepth) && rawDepth > 0
-        ? Math.floor(rawDepth)
-        : defaultDepth;
+    // Legacy `contextDepth: 0` (no uiSentinel:-1 marker) means "inherit
+    // UI/global", identical to the modern `-1` sentinel (PR-07).
+    const contextDepth = resolveSheetContextDepth(sheet, defaultDepth);
 
     const groupId = readSheetGroupId(sheet);
     const overridePreset = options.presetIdBySheetName?.[sheet.name]?.trim();

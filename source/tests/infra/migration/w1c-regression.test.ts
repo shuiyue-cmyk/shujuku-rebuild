@@ -370,7 +370,7 @@ describe('W1-C loader: tombstones, no-resurrection, chatMetadata passthrough (P0
     expect(loaded.meta!.sheetGuides['']?.sheets.map(s => s.sheetKey)).toEqual(['sheet_chars']);
   });
 
-  it('does not fall back to legacy when in-range v3 frames exist but none replay (P2-3)', async () => {
+  it('recovers from legacy when only orphan v3 deltas exist without a base snap (P0-13)', async () => {
     const persistence = new UnifiedChatPersistence({ clock: fixedClock });
     const chat = legacyChat();
     chat[1]!['udb_v3'] = {
@@ -383,10 +383,12 @@ describe('W1-C loader: tombstones, no-resurrection, chatMetadata passthrough (P0
         delta: { sheets: [{ sheetKey: 'sheet_chars', upsertRows: [['1', '幽灵', 'x']] }] },
       },
     };
+    // P0-13: when the sole snapshot floor was deleted leaving orphan v3 deltas,
+    // recover from legacy frames rather than wiping the table to null.
     const loaded = await persistence.loadSlot(chat, '');
-    expect(loaded.found).toBe(false);
-    expect(loaded.catalog).toBeNull();
-    expect(loaded.warnings.some(w => w.includes('refusing legacy fallback'))).toBe(true);
+    expect(loaded.found).toBe(true);
+    expect(loaded.catalog).not.toBeNull();
+    expect(loaded.warnings.some(w => w.includes('orphan') || w.includes('snapshot') || w.includes('legacy'))).toBe(true);
   });
 });
 

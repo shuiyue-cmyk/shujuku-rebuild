@@ -66,6 +66,44 @@ export interface CommitFrameOptions {
   readonly activeChatId?: string | null;
 }
 
+/**
+ * Dedicated `chat[0]` field holding the latest snapshot-frame backup per
+ * isolation slot. Mirrors the baseline (`d681465c`) delete-guard vault:
+ * when the floor carrying the sole `snap` frame is deleted/swiped away, the
+ * surviving orphan `delta` frames replay from this backup instead of
+ * failing with an empty catalog. An in-memory copy (keyed by chat array
+ * identity) covers the case where the deleted floor was `chat[0]` itself.
+ */
+export const UDB_V3_CHECKPOINT_BACKUP_FIELD = 'udb_v3_checkpoint_backup' as const;
+
+export interface CheckpointBackupEntry {
+  readonly seq: number;
+  readonly createdAt: number;
+  readonly catalog: UdbV3CompactCatalog;
+  readonly vectorMirror?: UdbV3VectorMirrorRef;
+}
+
+export interface EnsureSurvivingCheckpointOptions {
+  /** Floors about to be (or already) lost; their frames are ignored when looking for a surviving snapshot. */
+  readonly lostMessageIndices?: readonly number[];
+  /**
+   * Caller-materialized latest catalog used as the recovery base when neither
+   * a surviving snapshot nor a stored backup exists. When supplied, surviving
+   * deltas are NOT re-applied (the catalog is assumed to already include them).
+   */
+  readonly fallbackCatalog?: TableCatalog | null;
+  readonly vectorMirror?: UdbV3VectorMirrorRef | null;
+  readonly source?: UdbV3MutationSource;
+}
+
+export interface EnsureSurvivingCheckpointResult {
+  readonly ensured: boolean;
+  readonly recovered: boolean;
+  readonly messageIndex: number | null;
+  readonly seq: number;
+  readonly warnings: readonly string[];
+}
+
 function normalizeIsolationKey(code?: string | null): string {
   if (code === undefined || code === null) {
     return '';
@@ -212,10 +250,32 @@ function writeTombstoneSlots(chat: ChatMessageRecord[], slots: readonly string[]
   }
 }
 
+function isValidCheckpointBackupEntry(value: unknown): value is CheckpointBackupEntry {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.seq !== 'number' || !Number.isFinite(value.seq) || value.seq <= 0) return false;
+  if (typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt)) return false;
+  if (!isValidCompactCatalog(value.catalog)) return false;
+  if (value.vectorMirror !== undefined && !isPlainObject(value.vectorMirror)) return false;
+  return true;
+}
+
+function cloneBackupEntry(entry: CheckpointBackupEntry): CheckpointBackupEntry {
+  return {
+    seq: entry.seq,
+    createdAt: entry.createdAt,
+    catalog: deepCloneValue(entry.catalog),
+    ...(entry.vectorMirror !== undefined
+      ? { vectorMirror: deepCloneValue(entry.vectorMirror) }
+      : {}),
+  };
+}
+
 export class UdbV3JournalStore {
   private readonly snapshotInterval: number;
   private readonly clock: Clock;
   private readonly logger: Logger;
+  /** In-memory checkpoint vault keyed by chat array identity (baseline delete-guard analogue). */
+  private readonly memoryBackups = new WeakMap<object, Map<string, CheckpointBackupEntry>>();
 
   constructor(options: UdbV3JournalStoreOptions = {}) {
     const rawInterval = options.snapshotInterval ?? DEFAULT_UDB_V3_SNAPSHOT_INTERVAL;
@@ -269,6 +329,138 @@ export class UdbV3JournalStore {
 
   isLegacySuppressed(chat: readonly ChatMessageRecord[], isolationKey?: string | null): boolean {
     return readTombstoneSlots(chat).includes(normalizeIsolationKey(isolationKey));
+  }
+
+  // ── Checkpoint backup (P0-13 snapshot-floor-loss recovery) ──────────────────
+
+  private readPersistentCheckpointBackup(
+    chat: readonly ChatMessageRecord[],
+    key: string,
+  ): CheckpointBackupEntry | null {
+    if (!Array.isArray(chat) || chat.length === 0) return null;
+    const anchor = chat[0];
+    if (!anchor || typeof anchor !== 'object') return null;
+    const rawMap = anchor[UDB_V3_CHECKPOINT_BACKUP_FIELD];
+    if (!isPlainObject(rawMap)) return null;
+    if (!Object.prototype.hasOwnProperty.call(rawMap, key)) return null;
+    const raw = rawMap[key];
+    if (!isValidCheckpointBackupEntry(raw)) {
+      this.logger.warn(`[UdbV3JournalStore] Corrupt checkpoint backup for slot "${key}".`);
+      return null;
+    }
+    return cloneBackupEntry(raw);
+  }
+
+  private writePersistentCheckpointBackup(
+    chat: ChatMessageRecord[],
+    key: string,
+    entry: CheckpointBackupEntry,
+  ): void {
+    if (!Array.isArray(chat) || chat.length === 0) return;
+    const anchor = chat[0];
+    if (!anchor || typeof anchor !== 'object') return;
+    const existing = anchor[UDB_V3_CHECKPOINT_BACKUP_FIELD];
+    const map: Record<string, unknown> = isPlainObject(existing) ? { ...existing } : {};
+    Object.defineProperty(map, key, {
+      value: cloneBackupEntry(entry),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    anchor[UDB_V3_CHECKPOINT_BACKUP_FIELD] = map;
+  }
+
+  private deletePersistentCheckpointBackup(chat: ChatMessageRecord[], key: string): void {
+    if (!Array.isArray(chat) || chat.length === 0) return;
+    const anchor = chat[0];
+    if (!anchor || typeof anchor !== 'object') return;
+    const existing = anchor[UDB_V3_CHECKPOINT_BACKUP_FIELD];
+    if (!isPlainObject(existing) || !Object.prototype.hasOwnProperty.call(existing, key)) return;
+    const map: Record<string, unknown> = { ...existing };
+    delete map[key];
+    if (Object.keys(map).length === 0) {
+      delete anchor[UDB_V3_CHECKPOINT_BACKUP_FIELD];
+    } else {
+      anchor[UDB_V3_CHECKPOINT_BACKUP_FIELD] = map;
+    }
+  }
+
+  private readMemoryCheckpointBackup(
+    chat: readonly ChatMessageRecord[],
+    key: string,
+  ): CheckpointBackupEntry | null {
+    if (!Array.isArray(chat)) return null;
+    const entry = this.memoryBackups.get(chat)?.get(key);
+    return entry ? cloneBackupEntry(entry) : null;
+  }
+
+  private writeMemoryCheckpointBackup(
+    chat: ChatMessageRecord[],
+    key: string,
+    entry: CheckpointBackupEntry,
+  ): void {
+    if (!Array.isArray(chat)) return;
+    let bySlot = this.memoryBackups.get(chat);
+    if (!bySlot) {
+      bySlot = new Map<string, CheckpointBackupEntry>();
+      this.memoryBackups.set(chat, bySlot);
+    }
+    bySlot.set(key, cloneBackupEntry(entry));
+  }
+
+  private recordCheckpointBackup(
+    chat: ChatMessageRecord[],
+    key: string,
+    frame: UdbV3SnapshotFrame,
+  ): void {
+    const entry: CheckpointBackupEntry = {
+      seq: frame.seq,
+      createdAt: frame.createdAt,
+      catalog: deepCloneValue(frame.catalog),
+      ...(frame.vectorMirror !== undefined
+        ? { vectorMirror: deepCloneValue(frame.vectorMirror) }
+        : {}),
+    };
+    const persistent = this.readPersistentCheckpointBackup(chat, key);
+    if (!persistent || frame.seq >= persistent.seq) {
+      this.writePersistentCheckpointBackup(chat, key, entry);
+    }
+    const memory = this.readMemoryCheckpointBackup(chat, key);
+    if (!memory || frame.seq >= memory.seq) {
+      this.writeMemoryCheckpointBackup(chat, key, entry);
+    }
+  }
+
+  /**
+   * Best backup whose snapshot precedes the first orphan delta (`seq` strictly
+   * below it): such a backup is the true pre-delta base, so re-applying the
+   * surviving absolute row patches reproduces the lost timeline exactly.
+   */
+  private pickOrphanBaseBackup(
+    chat: readonly ChatMessageRecord[],
+    key: string,
+    firstOrphanSeq: number,
+  ): CheckpointBackupEntry | null {
+    const candidates = [
+      this.readPersistentCheckpointBackup(chat, key),
+      this.readMemoryCheckpointBackup(chat, key),
+    ].filter((entry): entry is CheckpointBackupEntry => entry !== null && entry.seq < firstOrphanSeq);
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => b.seq - a.seq);
+    return candidates[0] ?? null;
+  }
+
+  /** Latest stored checkpoint backup for a slot (persistent or in-memory), cloned. */
+  readCheckpointBackup(
+    chat: readonly ChatMessageRecord[],
+    isolationKey: string,
+  ): CheckpointBackupEntry | null {
+    const key = normalizeIsolationKey(isolationKey);
+    const persistent = this.readPersistentCheckpointBackup(chat, key);
+    const memory = this.readMemoryCheckpointBackup(chat, key);
+    if (!persistent) return memory;
+    if (!memory) return persistent;
+    return memory.seq > persistent.seq ? memory : persistent;
   }
 
   listIsolationKeys(chat: readonly ChatMessageRecord[]): string[] {
@@ -346,6 +538,79 @@ export class UdbV3JournalStore {
     return null;
   }
 
+  private replayFromCheckpointBackup(
+    chat: readonly ChatMessageRecord[],
+    key: string,
+    maxIndex: number,
+    warnings: string[],
+  ): ReplayChatResult | null {
+    const orphanDeltas: Array<{ index: number; frame: UdbV3DeltaFrame }> = [];
+    for (let i = 0; i <= maxIndex; i += 1) {
+      const frame = this.readSlotFrame(chat[i], key);
+      if (frame?.kind === 'delta') {
+        orphanDeltas.push({ index: i, frame });
+      }
+    }
+    if (orphanDeltas.length === 0) return null;
+    const firstOrphan = orphanDeltas[0];
+    if (!firstOrphan) return null;
+    const backup = this.pickOrphanBaseBackup(chat, key, firstOrphan.frame.seq);
+    if (!backup) return null;
+
+    let catalog: TableCatalog;
+    try {
+      catalog = decodeCatalogCompact(backup.catalog);
+    } catch (err: unknown) {
+      const messageText = err instanceof Error ? err.message : String(err);
+      warnings.push(
+        `Failed to decode udb_v3 checkpoint backup for slot "${key}": ${messageText}`,
+      );
+      return null;
+    }
+
+    let lastFrameMessageIndex: number | null = null;
+    let lastSeq = backup.seq;
+    let applied = 0;
+    let vectorMirror: UdbV3VectorMirrorRef | null = backup.vectorMirror
+      ? deepCloneValue(backup.vectorMirror)
+      : null;
+
+    for (const { index, frame } of orphanDeltas) {
+      try {
+        catalog = applyDeltaToCatalog(catalog, frame.delta);
+        lastFrameMessageIndex = index;
+        if (frame.seq > lastSeq) {
+          lastSeq = frame.seq;
+        }
+        applied += 1;
+        if (frame.vectorMirror) {
+          vectorMirror = deepCloneValue(frame.vectorMirror);
+        }
+      } catch (err: unknown) {
+        const messageText = err instanceof Error ? err.message : String(err);
+        warnings.push(
+          `Failed to apply udb_v3 delta at floor ${index} for slot "${key}" during checkpoint-backup recovery: ${messageText}`,
+        );
+      }
+    }
+
+    warnings.push(
+      `Recovered udb_v3 replay for slot "${key}" from checkpoint backup seq ${backup.seq} after snapshot floor loss; applied ${applied} orphan delta(s).`,
+    );
+    return {
+      found: true,
+      source: 'udb_v3',
+      catalog,
+      lastFrameMessageIndex,
+      lastSnapshotMessageIndex: null,
+      lastSeq,
+      deltasSinceSnapshot: applied,
+      framesReplayed: applied + 1,
+      vectorMirror,
+      warnings: warnings.slice(),
+    };
+  }
+
   replayUpTo(
     chat: readonly ChatMessageRecord[],
     isolationKey: string,
@@ -419,6 +684,14 @@ export class UdbV3JournalStore {
     }
 
     if (snapIndex === -1 || !snapFrame || !snapCatalog) {
+      // P0-13: the floor carrying the sole snapshot may have been deleted or
+      // swiped away, orphaning the surviving deltas. Replay them from the
+      // stored checkpoint backup (persistent and/or in-memory vault) instead
+      // of failing with an empty catalog.
+      const recovered = this.replayFromCheckpointBackup(chat, key, maxIndex, warnings);
+      if (recovered !== null) {
+        return recovered;
+      }
       if (orphanDeltaCount > 0) {
         warnings.push(
           `Found ${orphanDeltaCount} orphan udb_v3 delta frame(s) without a preceding snapshot for slot "${key}".`,
@@ -507,6 +780,188 @@ export class UdbV3JournalStore {
       hydrateCatalogToSqlite(engine, result.catalog, { logger: this.logger });
     }
     return result;
+  }
+
+  /**
+   * P0-13 (baseline `checkpoint-delete-guard` analogue): guarantee a
+   * surviving snapshot base for a slot whose snapshot-carrying floor is about
+   * to be (or already was) deleted/swiped away.
+   *
+   * - Surviving snapshot present: refresh the checkpoint backup from it
+   *   (pre-loss vault capture) and report ensured without recovery writes.
+   * - No surviving snapshot: materialize the latest state from the stored
+   *   backup plus surviving orphan deltas (or `fallbackCatalog`) and promote
+   *   it as a fresh snapshot onto the latest surviving non-user floor, so
+   *   subsequent replay and writes never start from an empty catalog. The
+   *   pre-promotion backup (true pre-delta base) is restored afterwards so
+   *   historical floor replay stays exact.
+   */
+  ensureSurvivingCheckpointBeforeFloorLoss(
+    chat: ChatMessageRecord[],
+    isolationKey: string,
+    options: EnsureSurvivingCheckpointOptions = {},
+  ): EnsureSurvivingCheckpointResult {
+    const warnings: string[] = [];
+    const key = normalizeIsolationKey(isolationKey);
+    if (!Array.isArray(chat) || chat.length === 0) {
+      return {
+        ensured: false,
+        recovered: false,
+        messageIndex: null,
+        seq: 0,
+        warnings: [`No chat floors available to ensure a surviving checkpoint for slot "${key}".`],
+      };
+    }
+
+    const lost = new Set<number>();
+    for (const idx of options.lostMessageIndices ?? []) {
+      if (Number.isInteger(idx) && idx >= 0 && idx < chat.length) {
+        lost.add(idx);
+      }
+    }
+
+    const surviving: Array<{ index: number; frame: UdbV3SlotFrame }> = [];
+    for (let i = 0; i < chat.length; i += 1) {
+      if (lost.has(i)) continue;
+      const frame = this.readSlotFrame(chat[i], key);
+      if (frame) {
+        surviving.push({ index: i, frame });
+      }
+    }
+
+    const survivingSnaps = surviving.filter(entry => entry.frame.kind === 'snap');
+    const latestSnap = survivingSnaps[survivingSnaps.length - 1];
+    if (latestSnap && latestSnap.frame.kind === 'snap') {
+      this.recordCheckpointBackup(chat, key, latestSnap.frame);
+      return {
+        ensured: true,
+        recovered: false,
+        messageIndex: latestSnap.index,
+        seq: latestSnap.frame.seq,
+        warnings,
+      };
+    }
+
+    const survivingDeltas = surviving.filter(entry => entry.frame.kind === 'delta');
+    const fallbackCatalog = options.fallbackCatalog ?? null;
+    const priorBackup = this.readCheckpointBackup(chat, key);
+    let materialized: TableCatalog | null = null;
+    let vectorMirror: UdbV3VectorMirrorRef | null = options.vectorMirror
+      ? deepCloneValue(options.vectorMirror)
+      : null;
+
+    if (fallbackCatalog !== null) {
+      materialized = deepCloneValue(fallbackCatalog);
+    } else {
+      const firstDelta = survivingDeltas[0];
+      const firstDeltaSeq = firstDelta && firstDelta.frame.kind === 'delta' ? firstDelta.frame.seq : null;
+      const base = firstDeltaSeq !== null
+        ? this.pickOrphanBaseBackup(chat, key, firstDeltaSeq)
+        : priorBackup;
+      if (base !== null) {
+        try {
+          materialized = decodeCatalogCompact(base.catalog);
+          if (vectorMirror === null && base.vectorMirror) {
+            vectorMirror = deepCloneValue(base.vectorMirror);
+          }
+          for (const { index, frame } of survivingDeltas) {
+            if (frame.kind !== 'delta') continue;
+            try {
+              materialized = applyDeltaToCatalog(materialized, frame.delta);
+              if (frame.vectorMirror) {
+                vectorMirror = deepCloneValue(frame.vectorMirror);
+              }
+            } catch (err: unknown) {
+              const messageText = err instanceof Error ? err.message : String(err);
+              warnings.push(
+                `Failed to apply udb_v3 delta at floor ${index} for slot "${key}" during checkpoint promotion: ${messageText}`,
+              );
+            }
+          }
+        } catch (err: unknown) {
+          const messageText = err instanceof Error ? err.message : String(err);
+          warnings.push(
+            `Failed to decode udb_v3 checkpoint backup for slot "${key}" during checkpoint promotion: ${messageText}`,
+          );
+          materialized = null;
+        }
+      }
+    }
+
+    if (materialized === null) {
+      warnings.push(
+        `No surviving udb_v3 snapshot or checkpoint backup for slot "${key}"; cannot ensure a surviving checkpoint.`,
+      );
+      return { ensured: false, recovered: false, messageIndex: null, seq: 0, warnings };
+    }
+
+    // Latest surviving non-user (AI) floor hosts the promoted snapshot,
+    // mirroring the baseline graft target selection.
+    let targetIndex: number | null = null;
+    for (let i = chat.length - 1; i >= 0; i -= 1) {
+      if (lost.has(i)) continue;
+      const message = chat[i];
+      if (message && message.is_user !== true) {
+        targetIndex = i;
+        break;
+      }
+    }
+    if (targetIndex === null) {
+      for (let i = chat.length - 1; i >= 0; i -= 1) {
+        if (!lost.has(i)) {
+          targetIndex = i;
+          break;
+        }
+      }
+    }
+    if (targetIndex === null) {
+      warnings.push(
+        `No surviving floor can host the recovered udb_v3 snapshot for slot "${key}"; backup-based replay remains available.`,
+      );
+      return { ensured: false, recovered: false, messageIndex: null, seq: 0, warnings };
+    }
+
+    try {
+      const commitOptions: CommitFrameOptions = {
+        source: options.source ?? 'system',
+        forceSnapshot: true,
+        previousCatalog: materialized,
+        ...(vectorMirror !== null ? { vectorMirror } : {}),
+      };
+      const result = this.commitCatalogAtFloor(chat, targetIndex, key, materialized, commitOptions);
+      if (fallbackCatalog === null && priorBackup !== null) {
+        // The promotion commit recorded the materialized catalog as the new
+        // backup; restore the true pre-delta base so historical replay
+        // (backup + orphan deltas up to any floor) stays exact.
+        this.writePersistentCheckpointBackup(chat, key, priorBackup);
+        this.writeMemoryCheckpointBackup(chat, key, priorBackup);
+      }
+      const note = `Promoted recovered udb_v3 checkpoint for slot "${key}" onto floor ${targetIndex} after snapshot floor loss.`;
+      warnings.push(note);
+      this.logger.warn(`[UdbV3JournalStore] ${note}`);
+      return {
+        ensured: true,
+        recovered: true,
+        messageIndex: targetIndex,
+        seq: result.seq,
+        warnings,
+      };
+    } catch (err: unknown) {
+      const messageText = err instanceof Error ? err.message : String(err);
+      warnings.push(
+        `Failed to promote recovered udb_v3 checkpoint for slot "${key}" onto floor ${targetIndex}: ${messageText}`,
+      );
+      return { ensured: false, recovered: false, messageIndex: null, seq: 0, warnings };
+    }
+  }
+
+  /** Alias for {@link ensureSurvivingCheckpointBeforeFloorLoss} (post-loss promotion entry point). */
+  promoteOrRecoverCheckpoint(
+    chat: ChatMessageRecord[],
+    isolationKey: string,
+    options: EnsureSurvivingCheckpointOptions = {},
+  ): EnsureSurvivingCheckpointResult {
+    return this.ensureSurvivingCheckpointBeforeFloorLoss(chat, isolationKey, options);
   }
 
   commitCatalogAtFloor(
@@ -649,6 +1104,21 @@ export class UdbV3JournalStore {
     });
     targetMessage[UDB_V3_MESSAGE_FIELD] = envelope;
 
+    // P0-13: every snapshot write refreshes the checkpoint backup; a delta
+    // write backfills it from the replayed base snapshot when missing, so a
+    // later deletion of the snapshot floor can still replay orphan deltas.
+    if (frame.kind === 'snap') {
+      this.recordCheckpointBackup(chat, key, frame);
+    } else if (
+      priorReplay.lastSnapshotMessageIndex !== null &&
+      this.readCheckpointBackup(chat, key) === null
+    ) {
+      const baseFrame = this.readSlotFrame(chat[priorReplay.lastSnapshotMessageIndex], key);
+      if (baseFrame?.kind === 'snap') {
+        this.recordCheckpointBackup(chat, key, baseFrame);
+      }
+    }
+
     // A fresh v3 write supersedes any cleared-slot tombstone for this slot.
     const tombstones = readTombstoneSlots(chat);
     if (tombstones.includes(key)) {
@@ -694,6 +1164,11 @@ export class UdbV3JournalStore {
       }
       modified += 1;
     }
+
+    // A cleared slot must not resurrect its catalog from the checkpoint
+    // backup either: drop the backup alongside the frames.
+    this.deletePersistentCheckpointBackup(chat, key);
+    this.memoryBackups.get(chat)?.delete(key);
 
     // Clearing a slot is an explicit user intent: tombstone it so legacy
     // `TavernDB_ACU_*` data cannot resurrect on the next load. A later v3
