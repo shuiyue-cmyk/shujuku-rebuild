@@ -44,12 +44,14 @@ import {
   setDefaultApiPresetInProfile,
   upsertApiPresetInProfile,
 } from './api-preset-manager';
+import { DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP } from '../optimization/content-optimizer';
 import {
   GLOBAL_META_VERSION,
   MAX_ISOLATION_CODE_HISTORY,
   PROFILE_SETTINGS_VERSION,
   SETTINGS_SNAPSHOT_VERSION,
   createDefaultAutoFillSettings,
+  createDefaultCharCardPromptSegments,
   createDefaultGlobalMeta,
   createDefaultProfileSettings,
   createDefaultSettingsSnapshot,
@@ -188,6 +190,66 @@ function normalizeAutoFill(raw: unknown, fallback?: AutoFillSettings): AutoFillS
       toFiniteNonNegativeInt(raw['batchSize'] ?? raw['updateBatchSize'], base.batchSize),
     ),
   };
+}
+
+/**
+ * Baseline rollout gate (`d681465c` settings load): the V2 summary-index
+ * writer defaults on — a legacy vector config that is missing the flag or
+ * still carries `false` from before the rollout is normalized to `true`,
+ * without touching any other vector parameter.
+ */
+function forceSummaryIndexV2WriteEnabled(cfg: Record<string, unknown>): void {
+  if (cfg['summaryIndexV2WriteEnabled'] !== true) {
+    cfg['summaryIndexV2WriteEnabled'] = true;
+  }
+}
+
+/** Legacy jailbreak fill prompt still carrying the `Absolute zero` tail/system segment. */
+function isLegacyAbsoluteZeroFillPrompt(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes('Absolute zero');
+  if (!Array.isArray(value)) return false;
+  return value.some(segment =>
+    isPlainRecord(segment) && String(segment['content'] ?? '').includes('Absolute zero'),
+  );
+}
+
+function promptGroupSignature(group: readonly unknown[]): string {
+  return JSON.stringify(group.map(item => {
+    if (!isPlainRecord(item)) return ['', String(item ?? '')];
+    return [String(item['role'] ?? '').toUpperCase(), String(item['content'] ?? '')];
+  }));
+}
+
+/**
+ * Baseline `upgradeContentOptimizationDefaultPrompt_ACU`: the old default
+ * carried a trailing SYSTEM review-requirement segment that has since been
+ * removed. Strip that tail only when the remaining prefix is still the
+ * pristine current default (customized prompts are preserved verbatim); a
+ * short prefix with a review tail is a simplified legacy default and is
+ * stripped the same way.
+ */
+function stripLegacyReviewRequirementSegment(promptGroup: unknown[]): unknown[] | null {
+  if (promptGroup.length < 2) return null;
+  const tail = promptGroup[promptGroup.length - 1];
+  if (!isPlainRecord(tail)) return null;
+  if (String(tail['role'] ?? '').toUpperCase() !== 'SYSTEM') return null;
+  const tailContent = String(tail['content'] ?? '');
+  if (!tailContent.includes('审核要求')) return null;
+  const prefix = promptGroup.slice(0, -1);
+  const defaultGroup: readonly unknown[] = DEFAULT_CONTENT_OPTIMIZATION_PROMPT_GROUP;
+  if (prefix.length <= 2 || promptGroupSignature(prefix) === promptGroupSignature(defaultGroup)) {
+    return prefix.map(item => deepCloneValue(item));
+  }
+  return null;
+}
+
+function parseFiniteNonNegative(value: unknown): number | null {
+  const num = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim() !== ''
+      ? Number(value)
+      : NaN;
+  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : null;
 }
 
 function normalizeTableLockBucket(raw: unknown): TableLockBucket | null {
@@ -351,6 +413,9 @@ function normalizeGlobalMeta(raw: unknown, warnings?: string[]): GlobalMetaState
   const vectorCfg = isPlainRecord(raw['vectorMemoryConfigGlobal'])
     ? deepCloneValue(raw['vectorMemoryConfigGlobal'])
     : null;
+  if (vectorCfg) {
+    forceSummaryIndexV2WriteEnabled(vectorCfg);
+  }
 
   return {
     version,
@@ -486,16 +551,71 @@ function normalizeProfileState(raw: unknown, preserveUnknownAsSections: boolean)
     const autoFillExplicit =
       isPlainRecord(autoFillSource) &&
       ('minResponseLength' in autoFillSource || 'tableFillMinResponseLength' in autoFillSource);
-    const parsedSectionMin =
-      typeof sectionMinResponseRaw === 'number'
-        ? sectionMinResponseRaw
-        : typeof sectionMinResponseRaw === 'string' && sectionMinResponseRaw.trim() !== ''
-          ? Number(sectionMinResponseRaw)
-          : NaN;
-    if (!autoFillExplicit && Number.isFinite(parsedSectionMin) && parsedSectionMin >= 0) {
-      autoFill = { ...autoFill, minResponseLength: Math.trunc(parsedSectionMin) };
+    const parsedSectionMin = parseFiniteNonNegative(sectionMinResponseRaw);
+    if (!autoFillExplicit && parsedSectionMin !== null) {
+      autoFill = { ...autoFill, minResponseLength: parsedSectionMin };
     }
     delete sections['tableFillMinResponseLength'];
+  }
+
+  // Legacy one-time threshold carry-over (baseline settings-service load):
+  // whichever of `tableFillMinResponseLength` / `autoUpdateTokenThreshold`
+  // an old profile actually saved seeds the other when that one is unset,
+  // instead of silently falling back to the fresh-profile default (500).
+  {
+    const sourceRecord = isPlainRecord(autoFillSource) ? autoFillSource : null;
+    const explicitTokenThreshold =
+      (sourceRecord !== null && ('tokenThreshold' in sourceRecord || 'autoUpdateTokenThreshold' in sourceRecord))
+      || 'autoUpdateTokenThreshold' in sections
+      || 'tokenThreshold' in sections;
+    const explicitMinResponse =
+      (sourceRecord !== null && ('minResponseLength' in sourceRecord || 'tableFillMinResponseLength' in sourceRecord))
+      || sectionMinResponseRaw !== undefined;
+    const legacyTableFill = parseFiniteNonNegative(
+      sectionMinResponseRaw ?? sourceRecord?.['tableFillMinResponseLength'] ?? sourceRecord?.['minResponseLength'],
+    );
+    const legacyAutoToken = parseFiniteNonNegative(
+      sections['autoUpdateTokenThreshold'] ?? sections['tokenThreshold']
+      ?? sourceRecord?.['autoUpdateTokenThreshold'] ?? sourceRecord?.['tokenThreshold'],
+    );
+    if (!explicitTokenThreshold && legacyTableFill !== null) {
+      autoFill = { ...autoFill, tokenThreshold: legacyTableFill };
+    }
+    if (!explicitMinResponse && legacyAutoToken !== null) {
+      autoFill = { ...autoFill, minResponseLength: legacyAutoToken };
+    }
+  }
+
+  // Baseline load normalization (`d681465c` settings-service): the prompt
+  // template switch was removed from the UI and conditional templates are
+  // always on; a legacy persisted `enabled: false` must not disable
+  // `$` variables / `<if>` / `<random>` expansion after upgrade.
+  if (!isPlainRecord(sections['promptTemplateSettings'])) {
+    sections['promptTemplateSettings'] = {};
+  }
+  (sections['promptTemplateSettings'] as Record<string, unknown>)['enabled'] = true;
+
+  // Legacy one-time default refreshes: an untouched jailbreak-era fill
+  // prompt (`Absolute zero ...`) is replaced by the current Chinese SQL
+  // default, and the old default content-optimization prompt loses its
+  // trailing review-requirement segment. Customized prompts are preserved
+  // (the review strip only fires on the pristine default prefix).
+  if (isLegacyAbsoluteZeroFillPrompt(sections['charCardPrompt'])) {
+    sections['charCardPrompt'] = createDefaultCharCardPromptSegments();
+  }
+  for (const sectionKey of ['contentOptimizationSettings', 'contentOptimization'] as const) {
+    const contentOpt = sections[sectionKey];
+    if (!isPlainRecord(contentOpt) || !Array.isArray(contentOpt['promptGroup'])) continue;
+    const stripped = stripLegacyReviewRequirementSegment(contentOpt['promptGroup']);
+    if (stripped !== null) {
+      contentOpt['promptGroup'] = stripped;
+    }
+  }
+  for (const sectionKey of ['vectorMemoryConfig', 'vectorMemoryConfigGlobal'] as const) {
+    const vectorSection = sections[sectionKey];
+    if (isPlainRecord(vectorSection)) {
+      forceSummaryIndexV2WriteEnabled(vectorSection);
+    }
   }
   const topRetainLayers = sections['retainRecentLayers'];
   const dataManagementRaw = sections['dataManagement'];

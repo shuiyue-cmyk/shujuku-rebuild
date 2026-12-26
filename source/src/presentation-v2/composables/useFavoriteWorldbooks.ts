@@ -20,7 +20,10 @@ import {
 } from '../../ui-bridge/runtime-context';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
-import { parseUiSkillMetaFromComment } from './worldbook-entry-display';
+import {
+  readAgentSnapshotFromSettings,
+  resolveUiSkillMetaForEntry,
+} from './worldbook-entry-display';
 
 export interface FavoriteWorldbookSkillStatus_ACU {
   bookName: string;
@@ -67,10 +70,113 @@ function buildLegacyReversedMountedName(sourceName: string, characterName: strin
   return `${characterName} - ${sourceName}`;
 }
 
+/** Character-first naming (`${character}-${source}`) used by older master builds (PW-37). */
+export function buildCharacterFirstFavoriteWorldbookName(sourceName: string, characterName: string): string {
+  const source = sanitizeFavoriteWorldbookNamePart(sourceName) || 'worldbook';
+  const character = sanitizeFavoriteWorldbookNamePart(characterName) || 'character';
+  return `${character}-${source}`;
+}
+
+/**
+ * Finds an already-created mount copy for `(source, character)` under any
+ * historic naming (PW-37): `${book}-${char}` and `${char}-${book}`, each
+ * sanitised, raw, and spaced — so upgraded users are offered
+ * keep/overwrite instead of being given a duplicate copy.
+ */
+export function findExistingFavoriteCopyName(
+  availableNames: Iterable<string>,
+  sourceName: string,
+  characterName: string,
+): string | undefined {
+  const available = [...availableNames].map(name => String(name));
+  const exact = new Set(available);
+  const candidates = [
+    buildMountedFavoriteWorldbookName(sourceName, characterName),
+    buildCharacterFirstFavoriteWorldbookName(sourceName, characterName),
+    `${sourceName}-${characterName}`,
+    `${characterName}-${sourceName}`,
+    buildLegacyReversedMountedName(sourceName, characterName),
+    `${sourceName} - ${characterName}`,
+    `${sanitizeFavoriteWorldbookNamePart(sourceName)} - ${sanitizeFavoriteWorldbookNamePart(characterName)}`,
+    `${sanitizeFavoriteWorldbookNamePart(characterName)} - ${sanitizeFavoriteWorldbookNamePart(sourceName)}`,
+  ];
+  for (const candidate of candidates) {
+    if (exact.has(candidate)) return candidate;
+  }
+  const trimmedAvailable = new Map(available.map(name => [name.trim(), name]));
+  for (const candidate of candidates) {
+    const hit = trimmedAvailable.get(candidate.trim());
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
+/** Alias kept for call-site readability. */
+export const resolveExistingFavoriteCopyName = findExistingFavoriteCopyName;
+/** Alias kept for call-site readability. */
+export const findMountedFavoriteCopyName = findExistingFavoriteCopyName;
+
 function isRuntimeStateEntryForFavoriteCopy(entry: WorldbookEntryRecord): boolean {
   if (isDatabaseGeneratedEntry(entry) || isProtectedAgentEntry(entry)) return true;
   const { baseComment } = stripIsolationPrefix(String(entry.comment ?? '').trim());
   return baseComment.startsWith('TavernDB-ACU-');
+}
+
+/** Minimal snapshot record shape needed to restore a copy (PW-37). */
+export interface FavoriteCopySnapshotEntry_ACU {
+  readonly uid: number | string;
+  readonly previousEnabled?: boolean;
+  readonly previousType?: string;
+  readonly previousKeys?: readonly string[];
+  readonly takeoverStatus?: string;
+  readonly [key: string]: unknown;
+}
+
+/**
+ * Snapshot input for `buildFavoriteCopyEntries`: the source book's snapshot
+ * entry list, a `{book: entries[]}` snapshot-books map, a
+ * `{snapshotEntries}`/`{books}` wrapper, or a uid-keyed map.
+ */
+export type FavoriteCopySnapshotInput_ACU =
+  | readonly FavoriteCopySnapshotEntry_ACU[]
+  | Readonly<Record<string, readonly FavoriteCopySnapshotEntry_ACU[]>>
+  | { readonly snapshotEntries?: readonly FavoriteCopySnapshotEntry_ACU[] }
+  | { readonly books?: Readonly<Record<string, readonly FavoriteCopySnapshotEntry_ACU[]>> }
+  | ReadonlyMap<string, FavoriteCopySnapshotEntry_ACU>;
+
+function favoriteSnapshotByUid(
+  input: FavoriteCopySnapshotInput_ACU | undefined,
+): Map<string, FavoriteCopySnapshotEntry_ACU> {
+  const byUid = new Map<string, FavoriteCopySnapshotEntry_ACU>();
+  if (!input) return byUid;
+  const addAll = (entries: readonly FavoriteCopySnapshotEntry_ACU[]): void => {
+    for (const entry of entries) {
+      if (entry && (typeof entry.uid === 'number' || typeof entry.uid === 'string')) {
+        byUid.set(String(entry.uid), entry);
+      }
+    }
+  };
+  if (input instanceof Map) {
+    for (const entry of input.values()) addAll([entry]);
+    return byUid;
+  }
+  if (Array.isArray(input)) {
+    addAll(input);
+    return byUid;
+  }
+  const record = input as unknown as Record<string, unknown>;
+  if (Array.isArray(record['snapshotEntries'])) {
+    addAll(record['snapshotEntries'] as FavoriteCopySnapshotEntry_ACU[]);
+    return byUid;
+  }
+  const booksRaw = record['books'];
+  const booksRecord = booksRaw && typeof booksRaw === 'object' && !Array.isArray(booksRaw)
+    ? booksRaw as Record<string, unknown>
+    : record;
+  for (const entriesRaw of Object.values(booksRecord)) {
+    if (Array.isArray(entriesRaw)) addAll(entriesRaw as FavoriteCopySnapshotEntry_ACU[]);
+  }
+  return byUid;
 }
 
 /**
@@ -79,10 +185,17 @@ function isRuntimeStateEntryForFavoriteCopy(entry: WorldbookEntryRecord): boolea
  * their pre-takeover baseline (enabled/constant/type/keys) with the
  * takeover meta stripped — so a copy made from a book under takeover is a
  * live book, not a permanently disabled residue.
+ *
+ * PW-37: baseline restoration consults the settings sidecar snapshot
+ * (`agentWorldbookControlSnapshot`) in addition to legacy comment-embedded
+ * takeover meta — new takeovers clean the comment, so the snapshot is the
+ * only remaining record of the pre-takeover state.
  */
 export function buildFavoriteCopyEntries(
   sourceEntries: readonly WorldbookEntryRecord[],
+  snapshotInput?: FavoriteCopySnapshotInput_ACU,
 ): WorldbookEntryRecord[] {
+  const snapshotByUid = favoriteSnapshotByUid(snapshotInput);
   const out: WorldbookEntryRecord[] = [];
   for (const entry of sourceEntries) {
     if (isRuntimeStateEntryForFavoriteCopy(entry)) continue;
@@ -108,8 +221,32 @@ export function buildFavoriteCopyEntries(
       } else {
         copy.constant = meta.originalConstant;
       }
-    } else if (parsed.unsupportedVersion) {
-      copy.comment = stripTakeoverMetaLoose(copy.comment);
+    } else {
+      if (parsed.unsupportedVersion) {
+        copy.comment = stripTakeoverMetaLoose(copy.comment);
+      }
+      // Sidecar snapshot restore (PW-37): only while the live entry still
+      // looks taken over (disabled, or greenlit enabled+constant) and the
+      // record is not a never-applied pending one.
+      const snap = snapshotByUid.get(String(copy.uid));
+      if (
+        snap
+        && snap.takeoverStatus !== 'pending'
+        && (copy.enabled === false || copy.constant === true)
+      ) {
+        copy.enabled = snap.previousEnabled !== false;
+        if (Array.isArray(snap.previousKeys)) {
+          copy.keys = snap.previousKeys.map(key => String(key));
+        }
+        const previousType = typeof snap.previousType === 'string' ? snap.previousType.trim().toLowerCase() : '';
+        if (previousType) {
+          copy.constant = previousType === 'constant';
+          copy.selective = previousType === 'selective';
+          if (previousType === 'vectorized') {
+            copy.raw = { ...(copy.raw ?? {}), type: 'vectorized' };
+          }
+        }
+      }
     }
     out.push(copy);
   }
@@ -194,7 +331,13 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
         if (isRuntimeStateEntryForFavoriteCopy(entry)) continue;
         if (!String(entry.content ?? '').trim()) continue;
         candidateCount += 1;
-        if (parseUiSkillMetaFromComment(entry.comment)) {
+        // PW-34: Skill meta lives in the settings sidecar
+        // (`agentWorldbookSkillMetas`) for new entries — counting only
+        // comment-embedded blocks made skilledCount permanently 0.
+        if (
+          resolveUiSkillMetaForEntry(resolved, entry)
+          ?? resolveUiSkillMetaForEntry(bookName, entry)
+        ) {
           skilledCount += 1;
         }
       }
@@ -326,13 +469,10 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
       for (const sourceName of ordered) {
         // Baseline naming: `${sanitize(source)}-${sanitize(character)}`.
         const targetName = buildMountedFavoriteWorldbookName(sourceName, character.name);
-        // Copies made by an earlier rewrite build used the reversed,
-        // unsanitised `${character} - ${source}` name — recognise them so
-        // upgrading users are offered keep/overwrite instead of a duplicate.
-        const legacyTargetName = buildLegacyReversedMountedName(sourceName, character.name);
-        const existingName = available.has(targetName)
-          ? targetName
-          : (available.has(legacyTargetName) ? legacyTargetName : undefined);
+        // PW-37: recognise copies under BOTH historic orders
+        // (`${char}-${book}` master naming and `${book}-${char}`), raw and
+        // spaced variants — upgrading users must never get a duplicate.
+        const existingName = findExistingFavoriteCopyName(available, sourceName, character.name);
         let effectiveTargetName = targetName;
         let copy: FavoriteMountItemResult_ACU['copy'] = 'created';
         let binding: FavoriteMountItemResult_ACU['binding'] = 'unavailable';
@@ -341,7 +481,13 @@ export function useFavoriteWorldbooks(options: { skillifyBooks: (bookNames: stri
           const resolvedSource = await host.resolveRawWorldbookName(sourceName);
           if (!resolvedSource) return null;
           const sourceEntries = await host.getWorldbookEntries(resolvedSource);
-          return buildFavoriteCopyEntries(sourceEntries);
+          // PW-37: restore pre-takeover state from the sidecar snapshot too
+          // (new takeovers leave clean comments, so legacy meta alone is
+          // not enough — the copy would otherwise stay all-disabled).
+          const snapshot = readAgentSnapshotFromSettings();
+          const snapshotEntries = snapshot.books[resolvedSource] ?? snapshot.books[sourceName]
+            ?? snapshot.books[resolvedSource.trim()] ?? snapshot.books[sourceName.trim()] ?? [];
+          return buildFavoriteCopyEntries(sourceEntries, snapshotEntries);
         };
 
         if (existingName) {

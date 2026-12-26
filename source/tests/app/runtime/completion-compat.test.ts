@@ -582,8 +582,10 @@ describe('CompletionCompatController', () => {
       ],
     };
     bus.emit('ccsr', disabledReq);
-    // Template NOT expanded because disabled, but turn injection STILL applied!
-    expect(disabledReq.messages[1]?.content).toBe('<random min="5" max="5" />');
+    // P0-21 master parity: promptTemplateSettings.enabled is always normalized
+    // to true on load/runtime so upgraded users with stale `false` still get
+    // template expansion alongside turn injection.
+    expect(disabledReq.messages[1]?.content).toBe('5');
     expect(disabledReq.messages[0]?.content).toBe('RecallText');
 
     // Enable template and verify multimodal text part expansion

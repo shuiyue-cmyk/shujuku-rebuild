@@ -547,7 +547,9 @@ describe('per-task worldbook $1 vs $9 (P0-F2)', () => {
     expect(seenConfigs[0]?.excludeOutlineAndSummaryIndex).toBe(false);
     expect(seenConfigs[0]?.excludeDatabaseGenerated).toBe(false);
     expect(seenConfigs[1]?.excludeDatabaseGenerated).toBe(true);
-    expect(capturedPrompt).toContain('ONE:FULL-TEXT|NINE:NODB-TEXT');
+    // PW-06: `$1`/`$9` injections are wrapped in `<worldbook_context>` (master).
+    expect(capturedPrompt).toContain('ONE:\n<worldbook_context>\nFULL-TEXT\n</worldbook_context>\n|NINE:');
+    expect(capturedPrompt).toContain('<worldbook_context>\nNODB-TEXT\n</worldbook_context>');
     expect(capturedPrompt).not.toContain('HOST-GLOBAL-FORCED');
   });
 });

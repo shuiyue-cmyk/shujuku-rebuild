@@ -129,6 +129,41 @@ export function buildDecisionRecallFinalMessage(
 }
 
 /**
+ * Builds the safe empty recall block for a delegated plot recall task that
+ * failed (non-abort). Unlike the normal no-hit path this always emits the
+ * empty tag block (using the task's own tag casing, default `recall`) so
+ * plot progression can continue with no recalled rows instead of failing
+ * the whole task/stage.
+ */
+export function buildEmptyRecallPlotTaskResponse(task: PlotTaskLike): string {
+  const tagName = splitCsvTags(task.extractTags)[0] ?? RECALL_PLOT_TASK_TAG;
+  const resolvedTag = tagName.trim() || RECALL_PLOT_TASK_TAG;
+  return `<${resolvedTag}></${resolvedTag}>`;
+}
+
+/** Result fields a delegated plot recall task surfaces as a user-facing warning. */
+export interface RecallPlotTaskWarningSource {
+  readonly warning?: string;
+  readonly error?: string;
+  readonly status?: string;
+}
+
+/**
+ * Extracts the warning text to forward for a delegated plot recall task:
+ * the rich run's `warning` (missing endpoint/key, partial batch failure,
+ * timeout, …) wins, then a bare `error`. Aborted runs carry no warning.
+ */
+export function resolveRecallPlotTaskWarning(
+  source: RecallPlotTaskWarningSource | null | undefined,
+): string | undefined {
+  if (!source || source.status === 'aborted') return undefined;
+  const warning = typeof source.warning === 'string' ? source.warning.trim() : '';
+  if (warning) return warning;
+  const error = typeof source.error === 'string' ? source.error.trim() : '';
+  return error ? error : undefined;
+}
+
+/**
  * Builds the synthetic raw response for a delegated plot recall task,
  * honoring `task.allowEmptyTags` and preserving the task's exact `extractTags`
  * casing.

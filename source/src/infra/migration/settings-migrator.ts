@@ -7,6 +7,7 @@
 
 import type { Logger } from '../../core/contracts';
 import { NOOP_LOGGER } from '../../core/contracts';
+import { createDefaultCharCardPromptSegments } from '../../domain/settings/defaults';
 import {
   LEGACY_STORAGE_KEY_ALL_SETTINGS,
   LEGACY_STORAGE_KEY_CUSTOM_TEMPLATE,
@@ -84,6 +85,92 @@ function deepCloneValue<T>(value: T): T {
       copy[k] = deepCloneValue(v);
     }
     return copy as T;
+  }
+}
+
+/** Baseline rollout gate: the V2 summary-index writer defaults on. */
+function forceSummaryIndexV2WriteEnabled(cfg: Record<string, unknown>): void {
+  if (cfg['summaryIndexV2WriteEnabled'] !== true) {
+    cfg['summaryIndexV2WriteEnabled'] = true;
+  }
+}
+
+function isLegacyAbsoluteZeroFillPrompt(value: unknown): boolean {
+  if (typeof value === 'string') return value.includes('Absolute zero');
+  if (!Array.isArray(value)) return false;
+  return value.some(segment =>
+    isRecord(segment) && String(segment['content'] ?? '').includes('Absolute zero'),
+  );
+}
+
+/**
+ * Strip the legacy trailing SYSTEM review-requirement segment from an old
+ * default content-optimization prompt. The exact pristine-default signature
+ * check lives in the settings domain (which can import the current default);
+ * migration applies the same tail rule to short/default-shaped prefixes and
+ * leaves longer customized groups untouched.
+ */
+function stripLegacyReviewRequirementSegment(promptGroup: unknown[]): unknown[] | null {
+  if (promptGroup.length < 2) return null;
+  const tail = promptGroup[promptGroup.length - 1];
+  if (!isRecord(tail)) return null;
+  if (String(tail['role'] ?? '').toUpperCase() !== 'SYSTEM') return null;
+  if (!String(tail['content'] ?? '').includes('审核要求')) return null;
+  const prefix = promptGroup.slice(0, -1);
+  // Only short legacy defaults are stripped here; full-length groups are
+  // left for the settings domain's exact pristine-default signature check,
+  // so a customized default-length prompt is never stripped by migration.
+  return prefix.length <= 2 ? prefix.map(item => deepCloneValue(item)) : null;
+}
+
+/**
+ * Legacy one-time profile refreshes from baseline settings load
+ * (`d681465c` settings-service): threshold carry-over between
+ * `tableFillMinResponseLength` and `autoUpdateTokenThreshold`, jailbreak
+ * fill-prompt refresh, content-optimization review-segment strip, vector
+ * V2-writer force-enable, and prompt-template force-enable. Applied to both
+ * the flat legacy record and its `sections` mirror when present; the
+ * settings domain re-applies the same rules with exact signatures.
+ */
+function applyLegacyProfileRefreshes(settings: Record<string, unknown>): void {
+  const hasAutoToken = hasOwn(settings, 'autoUpdateTokenThreshold') && settings['autoUpdateTokenThreshold'] !== undefined;
+  const hasTableFillMin = hasOwn(settings, 'tableFillMinResponseLength') && settings['tableFillMinResponseLength'] !== undefined;
+  if (hasTableFillMin && !hasAutoToken) {
+    settings['autoUpdateTokenThreshold'] = deepCloneValue(settings['tableFillMinResponseLength']);
+  } else if (hasAutoToken && !hasTableFillMin) {
+    settings['tableFillMinResponseLength'] = deepCloneValue(settings['autoUpdateTokenThreshold']);
+  }
+
+  const locations: Record<string, unknown>[] = [settings];
+  if (isRecord(settings['sections'])) {
+    locations.push(settings['sections'] as Record<string, unknown>);
+  }
+
+  for (const location of locations) {
+    if (isLegacyAbsoluteZeroFillPrompt(location['charCardPrompt'])) {
+      location['charCardPrompt'] = createDefaultCharCardPromptSegments();
+    }
+
+    const promptTemplateSettings = location['promptTemplateSettings'];
+    if (isRecord(promptTemplateSettings)) {
+      promptTemplateSettings['enabled'] = true;
+    }
+
+    for (const sectionKey of ['contentOptimizationSettings', 'contentOptimization'] as const) {
+      const contentOpt = location[sectionKey];
+      if (!isRecord(contentOpt) || !Array.isArray(contentOpt['promptGroup'])) continue;
+      const stripped = stripLegacyReviewRequirementSegment(contentOpt['promptGroup']);
+      if (stripped !== null) {
+        contentOpt['promptGroup'] = stripped;
+      }
+    }
+
+    for (const vectorKey of ['vectorMemoryConfig', 'vectorMemoryConfigGlobal'] as const) {
+      const vectorCfg = location[vectorKey];
+      if (isRecord(vectorCfg)) {
+        forceSummaryIndexV2WriteEnabled(vectorCfg);
+      }
+    }
   }
 }
 
@@ -214,6 +301,9 @@ function extractGlobalMeta(
     if (parsedVec.ok && parsedVec.value) {
       normalizedVectorCfg = parsedVec.value;
     }
+  }
+  if (normalizedVectorCfg) {
+    forceSummaryIndexV2WriteEnabled(normalizedVectorCfg as Record<string, unknown>);
   }
 
   const extra: Record<string, unknown> = {};
@@ -1050,7 +1140,47 @@ export class LegacySettingsMigrator {
       anyLegacyKeyFound = true;
       for (const key of agentSourceKeys) recordSourceKey(key);
     }
-    const globalMeta = globalMetaResult.meta;
+    let globalMeta = globalMetaResult.meta;
+
+    // Era1 single-store (`shujuku_v120_allSettings_v2`) carried its own
+    // `dataIsolationCode`; baseline load treated that code as the target
+    // isolation profile (and active code) when no globalMeta existed.
+    // Propagate it so the migrated profile lands under that isolation key
+    // instead of the default slot. Reserved slot names are not propagated.
+    let singleStoreSlot = '';
+    if (
+      (!globalMetaResult.found || !globalMeta.activeIsolationCode)
+      && hasOwn(rawNamespace, LEGACY_STORAGE_KEY_ALL_SETTINGS)
+    ) {
+      const parsedSingle = parseLegacyJsonRecord(rawNamespace[LEGACY_STORAGE_KEY_ALL_SETTINGS]);
+      if (parsedSingle.ok && parsedSingle.value) {
+        const era1Code = normalizeLegacyIsolationCode(parsedSingle.value['dataIsolationCode']);
+        const era1Lower = era1Code.toLowerCase();
+        if (era1Code && era1Lower !== 'default' && era1Lower !== '__default__') {
+          singleStoreSlot = era1Code;
+          const isolationCodeList: string[] = [];
+          const pushCode = (code: string): void => {
+            if (code && !isolationCodeList.includes(code)) isolationCodeList.push(code);
+          };
+          pushCode(era1Code);
+          for (const code of globalMeta.isolationCodeList) pushCode(code);
+          const history = parsedSingle.value['dataIsolationHistory'];
+          if (Array.isArray(history)) {
+            for (const item of history) {
+              const historyCode = normalizeLegacyIsolationCode(item);
+              const historyLower = historyCode.toLowerCase();
+              if (!historyCode || historyLower === 'default' || historyLower === '__default__') continue;
+              pushCode(historyCode);
+            }
+          }
+          globalMeta = {
+            ...globalMeta,
+            activeIsolationCode: era1Code,
+            isolationCodeList,
+          };
+        }
+      }
+    }
 
     // 2. Standalone plotSettings
     let standalonePlotSettings: Record<string, unknown> | null = null;
@@ -1159,8 +1289,9 @@ export class LegacySettingsMigrator {
         }
       }
 
-      // Default slot fallback to pre-profile single-store settings key
-      if (isolationKey === '' && settings === null && hasAllSettingsV2) {
+      // Single-store slot fallback to pre-profile single-store settings key
+      // (the Era1 isolation slot when propagated, otherwise the default slot)
+      if (isolationKey === singleStoreSlot && settings === null && hasAllSettingsV2) {
         entrySourceKeys.push(LEGACY_STORAGE_KEY_ALL_SETTINGS);
         recordSourceKey(LEGACY_STORAGE_KEY_ALL_SETTINGS);
         const parsedLegacy = parseLegacyJsonRecord(rawNamespace[LEGACY_STORAGE_KEY_ALL_SETTINGS]);
@@ -1182,7 +1313,7 @@ export class LegacySettingsMigrator {
               entrySourceKeys.push(LEGACY_STORAGE_KEY_PLOT_SETTINGS);
             }
           }
-        } else if (isolationKey === '') {
+        } else if (isolationKey === singleStoreSlot) {
           settings = { plotSettings: deepCloneValue(standalonePlotSettings) };
           mergedStandalonePlotSettings = true;
           usedSingleStoreFallback = true;
@@ -1216,8 +1347,8 @@ export class LegacySettingsMigrator {
         }
       }
 
-      // Default slot fallback to pre-profile single-store template key
-      if (isolationKey === '' && template === null && hasCustomTemplate) {
+      // Single-store slot fallback to pre-profile single-store template key
+      if (isolationKey === singleStoreSlot && template === null && hasCustomTemplate) {
         entrySourceKeys.push(LEGACY_STORAGE_KEY_CUSTOM_TEMPLATE);
         recordSourceKey(LEGACY_STORAGE_KEY_CUSTOM_TEMPLATE);
         const parsedLegacyTpl = parseLegacyTemplateString(rawNamespace[LEGACY_STORAGE_KEY_CUSTOM_TEMPLATE]);
@@ -1237,7 +1368,7 @@ export class LegacySettingsMigrator {
         || extractedAgentState.snapshot !== null
         || extractedAgentState.finalGenerationGreenlights.length > 0
       );
-      if (settings === null && isolationKey === '' && agentStateHasData) {
+      if (settings === null && isolationKey === singleStoreSlot && agentStateHasData) {
         settings = {};
         usedSingleStoreFallback = true;
         for (const key of agentSourceKeys) {
@@ -1247,6 +1378,7 @@ export class LegacySettingsMigrator {
 
       // Deterministic collision-free preset ids + legacy Agent state migration.
       if (settings !== null) {
+        applyLegacyProfileRefreshes(settings);
         applyLegacyGlobalPresetFallbacks(settings);
         const assignment = assignLegacyPresetIds(settings);
         if (assignment.changedCount > 0) {

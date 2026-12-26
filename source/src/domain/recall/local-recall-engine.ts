@@ -222,14 +222,18 @@ const ENTITY_ALIAS_HEADER_PATTERN =
   /^(别名|别称|昵称|称呼|称号|绰号|外号|alias|aliases)$/;
 const PLACEHOLDER_ENTITY_PATTERN = /^(未知|暂无|不详|无名|none|null|不明|n\/a)$/;
 
+/** Legacy `d681465c` local-recall field weights (`local-recall.ts` `fields()`). */
 const FIELD_WEIGHTS = {
-  recallTags: 2.6,
+  recallTags: 2.3,
   summary: 2.0,
   location: 1.8,
   dialogue: 1.4,
   timeSpan: 1.2,
   chronicle: 1.0,
 } as const;
+
+/** Flat entity-name hit weight (legacy `hits.set('@' + name, 2)`), independent of the matched field. */
+const ENTITY_HIT_WEIGHT = 2;
 
 const INDEX_CODE_HEADERS = ['编码索引', '索引编码', '纪要编码', 'index_code', 'code_index', '事件编码'] as const;
 const SUMMARY_HEADERS = ['概要', '概览', '概述', '摘要', 'summary'] as const;
@@ -347,10 +351,28 @@ function hasContentColumn(layout: ColumnLayout): boolean {
   return Math.max(layout.summary, layout.chronicle, layout.dialogue, layout.recallTags) >= 0;
 }
 
+/** Strict chronicle-sheet priority (legacy `pickSummarySheetKeyByPriority_ACU`). */
+const CHRONICLE_SHEET_PRIORITY: readonly string[] = ['纪要表', '总结表', '总体大纲'];
+
 function findChronicleSheet(
   catalog: TableCatalog,
 ): { readonly sheetKey: string; readonly sheet: TableSheet } | null {
   const sheets = getSortedSheets(catalog);
+
+  // Pass 0: exact-name priority 纪要表 > 总结表 > 总体大纲 (same-priority
+  // keeps sorted order). A valid higher-priority sheet always wins, even
+  // when orderNo would otherwise surface an outline/summary sheet first.
+  for (const priorityName of CHRONICLE_SHEET_PRIORITY) {
+    for (const entry of sheets) {
+      if (entry.sheet.name.trim() !== priorityName) continue;
+      const headerRow = entry.sheet.content[0];
+      if (!Array.isArray(headerRow)) continue;
+      const layout = detectColumns(headerRow);
+      if (layout.code >= 0 && hasContentColumn(layout)) {
+        return entry;
+      }
+    }
+  }
 
   // Pass 1: sheet whose name matches chronicle/summary convention AND has valid columns.
   for (const entry of sheets) {
@@ -780,14 +802,9 @@ export function runLocalChronicleRecall(
     }
 
     for (const [name] of entities) {
-      let bestFieldWeight = 0;
-      for (const [fieldText, fieldWeight] of fields) {
-        if (fieldText && fieldText.includes(name) && fieldWeight > bestFieldWeight) {
-          bestFieldWeight = fieldWeight;
-        }
-      }
-      if (bestFieldWeight > 0) {
-        termHits.set(`@${name}`, bestFieldWeight);
+      // Legacy flat entity-hit weight (2), regardless of which field matched.
+      if (fields.some(([fieldText]) => fieldText && fieldText.includes(name))) {
+        termHits.set(`@${name}`, ENTITY_HIT_WEIGHT);
       }
     }
 
@@ -998,14 +1015,9 @@ export async function runLocalChronicleRecallAsync(
     }
 
     for (const [name] of entities) {
-      let bestFieldWeight = 0;
-      for (const [fieldText, fieldWeight] of fields) {
-        if (fieldText && fieldText.includes(name) && fieldWeight > bestFieldWeight) {
-          bestFieldWeight = fieldWeight;
-        }
-      }
-      if (bestFieldWeight > 0) {
-        termHits.set(`@${name}`, bestFieldWeight);
+      // Legacy flat entity-hit weight (2), regardless of which field matched.
+      if (fields.some(([fieldText]) => fieldText && fieldText.includes(name))) {
+        termHits.set(`@${name}`, ENTITY_HIT_WEIGHT);
       }
     }
 

@@ -352,6 +352,62 @@ function redactApiPreset(preset: ApiPresetConfig, includeApiKeys: boolean): ApiP
   };
 }
 
+const LEGACY_UPDATE_CONFIG_SENTINEL_FIELDS: readonly string[] = [
+  'contextDepth',
+  'updateFrequency',
+  'batchSize',
+  'skipFloors',
+];
+
+/**
+ * Baseline `migrateTemplateUpdateConfigSentinel_ACU` (`d681465c`
+ * settings-service): legacy templates used `0` for "inherit UI", the current
+ * sentinel is `-1` (a literal `0` under the new marker means explicit
+ * disable). When the template was not already migrated (no
+ * `mate.updateConfigUiSentinel === -1` marker), convert each sheet's `0`
+ * sentinel fields to `-1` and stamp `uiSentinel: -1`. Templates needing no
+ * change are returned byte-for-byte so untouched presets round-trip exactly.
+ */
+function migrateLegacyTemplateUpdateConfigSentinels(templateJson: string): string {
+  if (!templateJson.trim()) return templateJson;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(templateJson) as unknown;
+  } catch {
+    return templateJson;
+  }
+  if (!isPlainRecord(parsed)) return templateJson;
+  const mate = isPlainRecord(parsed['mate']) ? parsed['mate'] : null;
+  if (mate && mate['updateConfigUiSentinel'] === -1) return templateJson;
+
+  let changed = false;
+  for (const key of Object.keys(parsed)) {
+    if (!key.startsWith('sheet_')) continue;
+    const sheet = parsed[key];
+    if (!isPlainRecord(sheet)) continue;
+    const uc = sheet['updateConfig'];
+    if (!isPlainRecord(uc)) continue;
+    if (uc['uiSentinel'] !== -1) {
+      uc['uiSentinel'] = -1;
+      changed = true;
+    }
+    for (const field of LEGACY_UPDATE_CONFIG_SENTINEL_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(uc, field) && uc[field] === 0) {
+        uc[field] = -1;
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return templateJson;
+
+  if (mate) {
+    mate['updateConfigUiSentinel'] = -1;
+  } else {
+    parsed['mate'] = { type: 'chatSheets', version: 1, updateConfigUiSentinel: -1 };
+  }
+  return JSON.stringify(parsed);
+}
+
 /**
  * Normalizes a template preset from either a `TemplatePresetRecord` object,
  * a legacy template preset object, or a raw template JSON string paired with
@@ -370,7 +426,7 @@ export function normalizeTemplatePreset(
     }
     return {
       name: trimmedFallback,
-      templateJson: unwrapped,
+      templateJson: migrateLegacyTemplateUpdateConfigSentinels(unwrapped),
       updatedAt: 0,
     };
   }
@@ -403,6 +459,8 @@ export function normalizeTemplatePreset(
   } else if (isPlainRecord(raw['templateStr'])) {
     templateJson = JSON.stringify(raw['templateStr']);
   }
+
+  templateJson = migrateLegacyTemplateUpdateConfigSentinels(templateJson);
 
   if (!templateJson.trim()) {
     return null;
@@ -515,6 +573,72 @@ export function exportCombinedSettingsBundle(
   };
 }
 
+function isBlankSecretValue(value: unknown): boolean {
+  return value === undefined || value === null || value === '';
+}
+
+function hasRestorableSecretValue(value: unknown): boolean {
+  return (typeof value === 'string' && value !== '') || (typeof value === 'number' && Number.isFinite(value) && value !== 0);
+}
+
+/**
+ * Restores existing local secrets into a redacted imported value, mirroring
+ * baseline combined-import semantics (master only ever wrote prompt/template
+ * fields, so section secrets could never be blanked by an import). Used when
+ * a bundle does not carry keys (`apiKeysIncluded !== true`): credential
+ * fields blanked to `''`/stripped, credential headers blanked, and request
+ * bodies scrubbed by the exporter are all restored from the current draft,
+ * while every non-secret imported value wins.
+ */
+function restoreSecretsFromExisting(existing: unknown, imported: unknown, keyHint: string): unknown {
+  if (isPlainRecord(existing) && isPlainRecord(imported)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(imported)) {
+      out[key] = Object.prototype.hasOwnProperty.call(existing, key)
+        ? restoreSecretsFromExisting(existing[key], value, key)
+        : deepCloneValue(value);
+    }
+    for (const [key, value] of Object.entries(existing)) {
+      if (Object.prototype.hasOwnProperty.call(imported, key)) continue;
+      const parentIsHeaders = isHeaderFieldKey(keyHint);
+      if (
+        isCredentialFieldKey(key)
+        || isBodyFieldKey(key)
+        || (parentIsHeaders && isCredentialHeaderName(key))
+      ) {
+        out[key] = deepCloneValue(value);
+      }
+    }
+    return out;
+  }
+
+  if (Array.isArray(existing) && Array.isArray(imported)) {
+    return imported.map((value, index) =>
+      index < existing.length
+        ? restoreSecretsFromExisting(existing[index], value, keyHint)
+        : deepCloneValue(value),
+    );
+  }
+
+  if (isBodyFieldKey(keyHint) && typeof existing === 'string' && typeof imported === 'string') {
+    return scrubBodyText(existing) === imported ? existing : imported;
+  }
+
+  if (isHeaderFieldKey(keyHint) && typeof existing === 'string' && typeof imported === 'string') {
+    return scrubHeaderText(existing) === imported ? existing : imported;
+  }
+
+  if (
+    (isCredentialFieldKey(keyHint) || isCredentialHeaderName(keyHint))
+    && isBlankSecretValue(imported)
+    && hasRestorableSecretValue(existing)
+  ) {
+    return deepCloneValue(existing);
+  }
+
+  return deepCloneValue(imported);
+}
+
 function importProfilePresetsAndFields(
   target: MutableSettingsDraft['profiles'][string],
   rawProfile: Readonly<Record<string, unknown>>,
@@ -562,15 +686,31 @@ function importProfilePresetsAndFields(
               mergedHeaders[headerKey] = headerValue;
             }
           }
+          const restoredRequestHeadersRaw =
+            normalized.requestHeadersRaw !== undefined
+            && existing.requestHeadersRaw !== undefined
+            && scrubHeaderText(existing.requestHeadersRaw) === normalized.requestHeadersRaw
+              ? existing.requestHeadersRaw
+              : normalized.requestHeadersRaw;
+          const restoredBodyParams =
+            normalized.bodyParams !== undefined
+            && existing.bodyParams !== undefined
+            && scrubBodyText(existing.bodyParams) === normalized.bodyParams
+              ? existing.bodyParams
+              : normalized.bodyParams;
           normalized = {
             ...normalized,
             apiKey: normalized.apiKey || existing.apiKey,
             customHeaders: mergedHeaders,
-            ...(normalized.requestHeadersRaw?.trim()
-              ? {}
+            ...(restoredRequestHeadersRaw !== undefined
+              ? { requestHeadersRaw: restoredRequestHeadersRaw }
               : existing.requestHeadersRaw !== undefined
                 ? { requestHeadersRaw: existing.requestHeadersRaw }
                 : {}),
+            ...(restoredBodyParams !== undefined ? { bodyParams: restoredBodyParams } : {}),
+            ...(normalized.topP !== undefined || existing.topP === undefined
+              ? {}
+              : { topP: existing.topP }),
           };
         }
       }
@@ -651,7 +791,13 @@ function importProfilePresetsAndFields(
 
   if (isPlainRecord(rawProfile['sections'])) {
     for (const [key, value] of Object.entries(rawProfile['sections'])) {
-      target.sections[key] = deepCloneValue(value);
+      // A redacted bundle must never blank secrets stored inside sections
+      // (decision-recall keys, support-assistant key, decision-gate key,
+      // legacy `apiConfig.apiKey`, ...): restore them from the current draft.
+      target.sections[key] =
+        preserveExistingKeys && Object.prototype.hasOwnProperty.call(target.sections, key)
+          ? restoreSecretsFromExisting(target.sections[key], value, key)
+          : deepCloneValue(value);
     }
   }
 
@@ -988,22 +1134,11 @@ export function importCombinedSettingsBundle(
     if (gm['vectorMemoryConfigGlobal'] === null) {
       draft.globalMeta.vectorMemoryConfigGlobal = null;
     } else if (isPlainRecord(gm['vectorMemoryConfigGlobal'])) {
-      const importedVector = deepCloneValue(gm['vectorMemoryConfigGlobal']) as Record<string, unknown>;
       const existingVector = draft.globalMeta.vectorMemoryConfigGlobal;
-      if (preserveExistingKeys && isPlainRecord(existingVector)) {
-        for (const [key, value] of Object.entries(existingVector)) {
-          const importedValue = importedVector[key];
-          if (
-            isCredentialFieldKey(key) &&
-            (importedValue === undefined || importedValue === '' || importedValue === null) &&
-            typeof value === 'string' &&
-            value !== ''
-          ) {
-            importedVector[key] = value;
-          }
-        }
-      }
-      draft.globalMeta.vectorMemoryConfigGlobal = importedVector;
+      draft.globalMeta.vectorMemoryConfigGlobal =
+        preserveExistingKeys && isPlainRecord(existingVector)
+          ? restoreSecretsFromExisting(existingVector, gm['vectorMemoryConfigGlobal'], 'vectorMemoryConfigGlobal') as Record<string, unknown>
+          : deepCloneValue(gm['vectorMemoryConfigGlobal']) as Record<string, unknown>;
     }
     if (Array.isArray(gm['isolationCodeList'])) {
       const merged = new Set<string>(draft.globalMeta.isolationCodeList);

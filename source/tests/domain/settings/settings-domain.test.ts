@@ -128,7 +128,10 @@ describe('SettingsDomainService', () => {
     expect(snapshot.globalMeta.plotEnabledGlobal).toBe(false);
     expect(snapshot.globalMeta.summaryVectorIndexModeGlobal).toBe(true);
     expect(snapshot.globalMeta.isolationCodeList).toEqual(['story-a', 'story-b']);
-    expect(snapshot.globalMeta.vectorMemoryConfigGlobal).toEqual({ provider: 'local' });
+    expect(snapshot.globalMeta.vectorMemoryConfigGlobal).toEqual({
+      provider: 'local',
+      summaryIndexV2WriteEnabled: true,
+    });
 
     // Migrated API presets & locks & autoFill
     expect(snapshot.profile.apiPresets).toHaveLength(1);
@@ -598,6 +601,7 @@ describe('SettingsDomainService', () => {
     expect(snapshot.globalMeta.vectorMemoryConfigGlobal).toEqual({
       embeddingEndpoint: 'https://embed.example.com/v1',
       embeddingModel: 'text-embedding-3-small',
+      summaryIndexV2WriteEnabled: true,
     });
     expect(snapshot.profiles['']?.sections['legacyGlobalMetaExtra']).toEqual({
       customGlobalFlag: 'kept',

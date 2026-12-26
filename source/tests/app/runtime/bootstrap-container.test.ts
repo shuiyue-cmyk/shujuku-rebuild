@@ -11,7 +11,13 @@ import type { AiCompletionRequest, IAiGateway, ISettingsDomain, ITableDomain, Se
 import type { IWorldbookDomain, WorldbookReadConfig } from '@domain/m4-contracts';
 import { createDefaultSettingsSnapshot } from '@domain/settings/defaults';
 import type { AutoCardUpdaterPublicApi, UdbAppRuntime, UdbAppServices, UiLauncherHooks } from '@app/contracts';
-import { createUdbAppRuntime } from '@app/runtime/bootstrap-container';
+import {
+  createBootstrapVectorStores,
+  createUdbAppRuntime,
+  detectStFilesVectorStoreEnvironment,
+  findCrossfireIndexEntryContent,
+} from '@app/runtime/bootstrap-container';
+import { createInMemoryVectorFileStore } from '@domain/vector/vector-index-store';
 import { COMPLETION_INTERCEPTOR_NAME } from '@app/runtime/completion-compat';
 import type { HostEventRouter } from '@app/runtime/host-event-router';
 import { OptimizationDomainService } from '@domain/optimization/optimization-domain';
@@ -905,7 +911,9 @@ describe('createUdbAppRuntime Wave5-A wiring', () => {
       .map(msg => msg.content)
       .join('\n---\n');
     expect(allMessageText).toContain('WB-TEXT-1');
-    expect(allMessageText).toContain('纪要正文一');
+    // PW-01 (plot $5 master parity): the summary index is the compact
+    // 概要+编码索引 two-column index, so the 概要 value appears, not the body.
+    expect(allMessageText).toContain('概要一');
     expect(allMessageText).not.toContain('$1');
     expect(allMessageText).not.toContain('$5');
   });
@@ -1136,6 +1144,186 @@ function createW8b2Fetch(): { fetchFn: typeof fetch; calls: W8b2RecordedCall[] }
   };
   return { fetchFn, calls };
 }
+
+describe('createUdbAppRuntime Wave10-F vector/bootstrap wiring', () => {
+  const runtimes: UdbAppRuntime[] = [];
+
+  afterEach(async () => {
+    while (runtimes.length > 0) {
+      await runtimes.pop()?.dispose();
+    }
+    vi.unstubAllGlobals();
+  });
+
+  it('PW-24: ST/TT browser detection uses the ST files store with host CSRF headers', async () => {
+    expect(detectStFilesVectorStoreEnvironment({ SillyTavern: { getContext: () => ({}) } })).toBe(true);
+    expect(detectStFilesVectorStoreEnvironment({ TavernHelper: {} })).toBe(true);
+    expect(detectStFilesVectorStoreEnvironment({})).toBe(false);
+    expect(detectStFilesVectorStoreEnvironment(null)).toBe(false);
+
+    const uploads: Array<{ path: string; headers: Record<string, string> }> = [];
+    const fetchFn = vi.fn(async (_input: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { name: string; data: string };
+      uploads.push({ path: body.name, headers: (init?.headers ?? {}) as Record<string, string> });
+      return new Response('{}', { status: 200 });
+    });
+    const stores = createBootstrapVectorStores({
+      getWindow: () => ({ SillyTavern: { getContext: () => ({}) } }),
+      fetchFn: fetchFn as unknown as typeof fetch,
+      host: { getRequestHeaders: () => ({ 'X-CSRF-Token': 'tok-1' }) },
+      indexedDb: null,
+    });
+    expect(stores.usesStFilesVectorStore).toBe(true);
+    expect(stores.hotCacheStore).toBeDefined();
+    const written = await stores.externalStore.writeJson('udb_vectors/packs/x.json', { hello: '世界' });
+    expect(written.ok).toBe(true);
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]?.path).toBe('udb_vectors/packs/x.json');
+    expect(uploads[0]?.headers['X-CSRF-Token']).toBe('tok-1');
+  });
+
+  it('PW-24: headless/test environments fall back cleanly to the local store; explicit override wins', async () => {
+    const headless = createBootstrapVectorStores({ getWindow: () => ({}), indexedDb: null });
+    expect(headless.usesStFilesVectorStore).toBe(false);
+    expect(headless.hotCacheStore).toBeUndefined();
+    const written = await headless.externalStore.writeJson('udb_vectors/packs/y.json', { a: 1 });
+    expect(written.ok).toBe(true);
+    await expect(headless.externalStore.readJson('udb_vectors/packs/y.json')).resolves.toEqual({ a: 1 });
+
+    const custom = createInMemoryVectorFileStore();
+    const overridden = createBootstrapVectorStores({
+      getWindow: () => ({ SillyTavern: { getContext: () => ({}) } }),
+      vectorExternalStore: custom,
+      indexedDb: null,
+    });
+    expect(overridden.externalStore).toBe(custom);
+  });
+
+  it('PW-21: crossfire index lookup requires the exact isolation-prefixed comment', () => {
+    const entries = [
+      { comment: '随便聊聊纪要索引条目', content: 'WRONG' },
+      { comment: 'ACU-[other]-TavernDB-ACU-CustomExport-纪要索引', content: 'OTHER' },
+      { comment: 'ACU-[branch_a]-TavernDB-ACU-CustomExport-纪要索引', content: 'RIGHT' },
+      { comment: 'TavernDB-ACU-CustomExport-纪要索引', content: 'UNPREFIXED' },
+    ];
+    expect(findCrossfireIndexEntryContent(entries, 'branch_a')).toBe('RIGHT');
+    expect(findCrossfireIndexEntryContent(entries, '')).toBe('UNPREFIXED');
+    expect(findCrossfireIndexEntryContent(entries, 'missing_iso')).toBeNull();
+  });
+
+  it('PW-35/PW-36: startup invokes pending-greenlight recovery and legacy hidden-entry migration best-effort', async () => {
+    const wb = createW5FakeWorldbook();
+    const recoverPendingGreenlights = vi.fn(async () => 2);
+    const migrateLegacyHiddenAgentEntriesIfNeeded = vi.fn(async () => undefined);
+    const wbRecord = wb.domain as unknown as Record<string, unknown>;
+    wbRecord['recoverPendingGreenlights'] = recoverPendingGreenlights;
+    wbRecord['migrateLegacyHiddenAgentEntriesIfNeeded'] = migrateLegacyHiddenAgentEntriesIfNeeded;
+
+    const runtime = createUdbAppRuntime({
+      getWindow: () => ({}),
+      mountGlobalApi: false,
+      overrides: {
+        host: createW5FakeHost().host,
+        settings: createW5FakeSettings({}),
+        table: createW5FakeTable(null),
+        worldbook: wb.domain,
+        ai: createW5FakeAi().gateway,
+      },
+    });
+    runtimes.push(runtime);
+
+    await runtime.start();
+    expect(recoverPendingGreenlights).toHaveBeenCalledTimes(1);
+    expect(migrateLegacyHiddenAgentEntriesIfNeeded).toHaveBeenCalledTimes(1);
+    expect(runtime.getStatus()).toBe('running');
+  });
+
+  it('PW-35/PW-36: a throwing startup recovery never breaks startup', async () => {
+    const wb = createW5FakeWorldbook();
+    const wbRecord = wb.domain as unknown as Record<string, unknown>;
+    wbRecord['recoverPendingGreenlights'] = vi.fn(async () => { throw new Error('recovery exploded'); });
+    wbRecord['migrateLegacyHiddenAgentEntriesIfNeeded'] = vi.fn(async () => { throw new Error('migration exploded'); });
+
+    const runtime = createUdbAppRuntime({
+      getWindow: () => ({}),
+      mountGlobalApi: false,
+      overrides: {
+        host: createW5FakeHost().host,
+        settings: createW5FakeSettings({}),
+        table: createW5FakeTable(null),
+        worldbook: wb.domain,
+        ai: createW5FakeAi().gateway,
+      },
+    });
+    runtimes.push(runtime);
+
+    await runtime.start();
+    expect(runtime.getStatus()).toBe('running');
+  });
+
+  it('PW-31: embedding calls from the wired vector domain are forwarded to the runtime API call log', async () => {
+    const starts: Array<Record<string, unknown>> = [];
+    const finishes: Array<Record<string, unknown>> = [];
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/files/upload')) {
+        return new Response('{}', { status: 200 });
+      }
+      if (url.includes('embed.example')) {
+        const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+        return new Response(JSON.stringify({
+          data: parsed.input.map((_, index) => ({ index, embedding: [1, 0] })),
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    const catalog = createW5ChronicleCatalog([
+      ['row_id', '时间跨度', '地点', '概要', '编码索引', '纪要'],
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表'],
+    ]);
+    const settings = createW5FakeSettings({}, snap => ({
+      ...snap,
+      globalMeta: {
+        ...snap.globalMeta,
+        summaryVectorIndexModeGlobal: true,
+        vectorMemoryConfigGlobal: {
+          enabled: true,
+          embeddingEndpoint: 'https://embed.example/v1',
+          embeddingModel: 'embed-v1',
+          summaryIndexKeywordMinRows: 1,
+          topK: 5,
+          minScore: 0,
+        },
+      },
+    }));
+    const runtime = createUdbAppRuntime({
+      getWindow: () => ({}),
+      mountGlobalApi: false,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      onAiCallLog: {
+        onStart: event => { starts.push(event as unknown as Record<string, unknown>); },
+        onFinish: event => { finishes.push(event as unknown as Record<string, unknown>); },
+      },
+      overrides: {
+        host: createW5FakeHost().host,
+        settings,
+        table: createW5FakeTable(catalog),
+        worldbook: createW5FakeWorldbook().domain,
+        ai: createW5FakeAi().gateway,
+      },
+    });
+    runtimes.push(runtime);
+
+    const sync = await runtime.services.vector.syncChronicleIndex({
+      chatId: 'chat-1',
+      isolationKey: '',
+      catalog,
+    });
+    expect(sync.ok).toBe(true);
+    expect(starts.some(entry => entry['kind'] === 'embedding')).toBe(true);
+    expect(finishes.some(entry => entry['status'] === 'success' && entry['httpStatus'] === 200)).toBe(true);
+  });
+});
 
 describe('createUdbAppRuntime W8B-2 webResearchProvider wiring (#17)', () => {
   const runtimes: UdbAppRuntime[] = [];

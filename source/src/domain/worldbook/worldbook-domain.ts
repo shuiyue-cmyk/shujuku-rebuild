@@ -26,6 +26,7 @@ import {
   AgentWorldbookEngine,
   type AgentWorldbookRollbackPatch,
   type AgentWorldbookSkippedEntryReason,
+  type LegacyHiddenAgentMigrationResult,
   type SkillifyEntriesOptions,
   type SkillifyEntriesResult,
   type TemporaryGreenlightSnapshot,
@@ -154,7 +155,29 @@ export class WorldbookDomainService implements IWorldbookDomain {
     config: WorldbookReadConfig,
     matchText?: string,
   ): Promise<{ entries: readonly CollectedWorldbookEntry[]; formattedText: string }> {
-    return collectWorldbookEntries(this.host, config, matchText);
+    // PW-38: while Agent takeover is active, host entries are disabled (or
+    // greenlit constant) — but non-Agent readers (table fill / plot /
+    // recall) must read them through the pre-takeover snapshot view, or
+    // managed entries silently vanish from every regular prompt. The
+    // engine's `applyPreTakeoverSnapshotView` is the identity for entries
+    // that are not effectively taken over, so wrapping the host here is
+    // behaviour-preserving when no takeover is active. Host entries
+    // themselves are never mutated by a read.
+    const engine = this.agentEngine;
+    const host = this.host;
+    const virtualHost = new Proxy(host, {
+      get(target, prop) {
+        if (prop === 'getWorldbookEntries') {
+          return async (bookName: string): Promise<WorldbookEntryRecord[]> => {
+            const entries = await target.getWorldbookEntries(bookName);
+            return entries.map(entry => engine.applyPreTakeoverSnapshotView(bookName, entry));
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as IHostGateway;
+    return collectWorldbookEntries(virtualHost, config, matchText);
   }
 
   private readOutlineEntryEnabled(): boolean {
@@ -472,6 +495,40 @@ export class WorldbookDomainService implements IWorldbookDomain {
   /** Crash/refresh recovery for temporary greenlights (call at startup/chat-open). */
   recoverPendingGreenlights(): Promise<number> {
     return this.agentEngine.recoverPendingGreenlights();
+  }
+
+  /**
+   * PW-35: migrates hidden legacy Agent config/snapshot/greenlight entries
+   * (master `d681465c` in-worldbook state entries) into the settings
+   * sidecar, once, when the sidecar pieces are empty/missing. After a
+   * successful migration the cached control mode is refreshed so the
+   * upgraded user's Agent mode takes effect immediately.
+   */
+  async migrateLegacyHiddenAgentEntriesIfNeeded(
+    bookNames?: readonly string[],
+  ): Promise<LegacyHiddenAgentMigrationResult> {
+    const result = await this.agentEngine.migrateLegacyHiddenAgentEntriesIfNeeded(bookNames);
+    if (result.controlMigrated) {
+      this.controlMode = readControlModeFromSettings(this.settings);
+    }
+    return result;
+  }
+
+  /**
+   * PW-38: restores native pre-takeover state after an Agent decision
+   * failure so managed entries are not left permanently disabled.
+   */
+  restoreNativeStateAfterAgentDecisionFailure(
+    bookNames?: readonly string[],
+  ): Promise<AgentTakeoverResult> {
+    return this.agentEngine.restoreNativeStateAfterAgentDecisionFailure(bookNames);
+  }
+
+  /** Alias mirroring the master `recoverAgentWorldbookAfterFailure_ACU` name. */
+  recoverAgentWorldbookAfterDecisionFailure(
+    bookNames?: readonly string[],
+  ): Promise<AgentTakeoverResult> {
+    return this.agentEngine.recoverAgentWorldbookAfterDecisionFailure(bookNames);
   }
 
   saveSkillMeta(bookName: string, uid: number | string, meta: AgentSkillMeta): Promise<boolean> {

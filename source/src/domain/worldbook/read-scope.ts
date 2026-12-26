@@ -3,10 +3,13 @@
  * entry collection for read/context assembly.
  *
  * Restored legacy (`d681465c`) semantics:
- * - `enabledEntriesByBook` empty/missing list means "untouched panel = send
- *   all" in every mode (never an empty whitelist that wipes context); only a
- *   non-empty list acts as an allowlist, and the `active` (story-receivable)
- *   source ignores the list for selection entirely.
+ * - A book with no entry in `enabledEntriesByBook` (or a `null`/`undefined`
+ *   list) means "not configured = send all enabled entries in that book";
+ *   an explicitly configured empty list `[]` means the user unchecked every
+ *   entry in that book and sends ZERO entries from it (P0-18 — previously
+ *   `size > 0` flipped "uncheck all" into "allow all"). The `active`
+ *   (story-receivable) source ignores the list for selection entirely
+ *   (explicit selections only force-include), matching legacy fill.
  * - Entries blocked by the legacy block words (rules/prompts/status bars…)
  *   are excluded by default unless the user explicitly selected that uid.
  * - Protected Agent-internal entries (`TavernDB-ACU-Agent*`) and, when
@@ -39,10 +42,69 @@ export function normalizeWorldbookSourceMode(raw: unknown): WorldbookReadSourceM
   return 'character';
 }
 
+type HostActiveWorldbooksMethod = (this: unknown) => unknown;
+
 type HostWithActiveWorldbooks = IHostGateway & {
-  readonly getActiveWorldbookNames?: () => Promise<readonly string[]>;
-  readonly getActiveWorldbookNamesForFill?: () => Promise<readonly string[]>;
+  readonly getActiveWorldbooks?: HostActiveWorldbooksMethod;
+  readonly getGlobalWorldbooks?: HostActiveWorldbooksMethod;
+  readonly getActiveWorldbookNames?: HostActiveWorldbooksMethod;
+  readonly getActiveWorldbookNamesForFill?: HostActiveWorldbooksMethod;
 };
+
+/**
+ * Normalises a host active/global worldbook listing: plain names, a single
+ * name, or (defensively) objects carrying a `name`/`bookName`/`title`.
+ */
+function normalizeActiveWorldbookNames(value: unknown): string[] {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed) out.push(trimmed);
+    } else if (item !== null && typeof item === 'object') {
+      const record = item as Record<string, unknown>;
+      for (const key of ['name', 'bookName', 'title'] as const) {
+        const candidate = record[key];
+        if (typeof candidate === 'string' && candidate.trim()) {
+          out.push(candidate.trim());
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Collects global/story-receivable worldbook names from whichever optional
+ * host methods are present (`getActiveWorldbooks` / `getGlobalWorldbooks` /
+ * `getActiveWorldbookNames` / `getActiveWorldbookNamesForFill`). Each source
+ * is best-effort: a throwing host method never blocks the others or the
+ * character-binding fallback (P0-18, legacy `getActiveWorldbookNamesForFill`).
+ */
+async function collectHostActiveWorldbookNames(host: IHostGateway): Promise<string[]> {
+  const hostWithActive = host as HostWithActiveWorldbooks;
+  const methods: readonly HostActiveWorldbooksMethod[] = [
+    hostWithActive.getActiveWorldbooks,
+    hostWithActive.getGlobalWorldbooks,
+    hostWithActive.getActiveWorldbookNames,
+    hostWithActive.getActiveWorldbookNamesForFill,
+  ].filter((method): method is HostActiveWorldbooksMethod => typeof method === 'function');
+  const names: string[] = [];
+  for (const method of methods) {
+    try {
+      names.push(...normalizeActiveWorldbookNames(await method.call(host)));
+    } catch {
+      // Best-effort per source; remaining sources and binding still apply.
+    }
+  }
+  return names;
+}
 
 function isOutlineOrSummaryIndexEntry(entry: WorldbookEntryRecord): boolean {
   return isOutlineTableEntry(entry) || isSummaryIndexEntry(entry);
@@ -98,19 +160,11 @@ export async function resolveTargetWorldbooks(
   const seen = new Set<string>();
 
   if (mode === 'active') {
-    // Story-receivable books: host-reported active/global selection first
-    // (bare TT without such a host method falls back to the character
-    // binding, never to an empty list when a binding exists).
-    const hostWithActive = host as HostWithActiveWorldbooks;
-    const activeNames: string[] = [];
-    try {
-      const names =
-        (await hostWithActive.getActiveWorldbookNames?.()) ??
-        (await hostWithActive.getActiveWorldbookNamesForFill?.());
-      if (names) activeNames.push(...names);
-    } catch {
-      // Host active-book reporting is best-effort; binding fallback below.
-    }
+    // Story-receivable books (P0-18): global active books reported by the
+    // host gateway first, merged with the character-card binding (legacy
+    // `getActiveWorldbookNamesForFill` = global active + binding). Bare TT
+    // without such a host method falls back to the binding alone.
+    const activeNames = await collectHostActiveWorldbookNames(host);
     for (const name of activeNames) {
       await pushResolved(host, resolved, seen, name);
     }
@@ -226,9 +280,11 @@ export async function collectWorldbookEntries(
   for (const bookName of targetBooks) {
     const bookEntries = await host.getWorldbookEntries(bookName);
     const allowedUidSet = allowedByRawBook.get(bookName) ?? null;
-    // Empty/missing list = untouched panel = select all (never an empty
-    // whitelist). Only a non-empty list filters, and `active` never filters.
-    const hasAllowlist = allowedUidSet !== null && allowedUidSet.size > 0;
+    // P0-18: presence of a (resolved) list for this book is what counts, not
+    // its size. Missing/`null` = not configured = select all; an explicit
+    // empty list `[]` = user unchecked every entry in this book = ZERO.
+    // (`active` still never filters; see `isSelected` below.)
+    const hasAllowlist = allowedUidSet !== null;
     // The resolved allowlist only contains uids the user listed under a key
     // for this (raw) book, so membership is exactly an explicit selection.
     const isExplicitlySelected = (uid: number | string): boolean =>

@@ -38,6 +38,8 @@ import type {
   IVectorDomain,
   TokenSavingsSettings,
   VectorSearchHit,
+  VectorSearchResult,
+  VectorSyncResult,
 } from '../../domain/m5-contracts';
 import type { ContinuationHostGenerationBridge } from '../../domain/continuation/host-generation-bridge';
 import { evaluateAutoFillEligibility } from '../../domain/table/fill-planner';
@@ -73,6 +75,7 @@ import {
   UDB_V3_FORMAT_VERSION,
   UDB_V3_MESSAGE_FIELD,
   type UdbV3SnapshotFrame,
+  type UdbV3VectorMirrorRef,
 } from '../../infra/persistence/types';
 import { filterRecentMessagesForContext } from '../../domain/plot/plot-task-scheduler';
 import type { MvuAnalysisGate } from './mvu-analysis-gate';
@@ -182,7 +185,44 @@ interface VectorCrossfireWriter {
     readonly recentFixedRows?: readonly { readonly rowKey: string; readonly text: string }[];
     readonly totalRowCount?: number;
     readonly force?: boolean;
+    readonly isolationKey?: string;
   }): Promise<{ readonly ok: boolean; readonly skippedReason?: string }>;
+}
+
+/** Search result extended with the domain's graceful-skip fields (PW-25/PW-26). */
+interface VectorSearchExtendedResult extends VectorSearchResult {
+  readonly skipped?: boolean;
+  readonly skippedReason?: string;
+}
+
+/** Vector search with Wave-10 options the shared contract does not declare. */
+interface VectorSearchWithW10Options {
+  search(options: {
+    readonly chatId: string;
+    readonly isolationKey: string;
+    readonly query: string;
+    readonly topK?: number;
+    readonly signal?: AbortSignal;
+    readonly excludeRowKeys?: readonly string[];
+    readonly vectorMirror?: UdbV3VectorMirrorRef | null;
+  }): Promise<VectorSearchExtendedResult>;
+}
+
+/** Vector sync with the migrated-frame mirror recovery option (PW-24). */
+interface VectorSyncWithW10Options {
+  syncChronicleIndex(options: {
+    readonly chatId: string;
+    readonly isolationKey: string;
+    readonly catalog: TableCatalog;
+    readonly forceRebuild?: boolean;
+    readonly signal?: AbortSignal;
+    readonly vectorMirror?: UdbV3VectorMirrorRef | null;
+  }): Promise<VectorSyncResult>;
+}
+
+/** Chat-wide vector deletion across all isolation slots (PR-13). */
+interface VectorChatIndexDeleter {
+  deleteChatIndexEverywhere(chatId: string, isolationKeys?: readonly string[]): Promise<boolean>;
 }
 
 interface WorldbookAgentGreenlightHost {
@@ -257,6 +297,69 @@ function hasRunFillBatch(table: ITableDomain): table is ITableDomain & FillBatch
 
 function hasCrossfireWriter(vector: IVectorDomain): vector is IVectorDomain & VectorCrossfireWriter {
   return typeof (vector as Partial<VectorCrossfireWriter>).writeCrossfireSummaryIndexToWorldbook === 'function';
+}
+
+/**
+ * Normalizes a deleted-chat identifier for vector GC (PR-13, baseline
+ * `cleanChatName_ACU`): strips any path prefix and trailing `.jsonl`/`.json`.
+ */
+export function normalizeVectorDeletedChatKey(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const parts = raw.split(/[\\/]/);
+  const base = parts[parts.length - 1] ?? '';
+  return base.replace(/\.jsonl$/i, '').replace(/\.json$/i, '');
+}
+
+/** All known isolation keys for chat-deletion GC: active first, then the settings list and profile keys. */
+function collectKnownIsolationKeys(snapshot: {
+  readonly activeIsolationCode: string;
+  readonly globalMeta: { readonly isolationCodeList?: readonly string[] };
+  readonly profiles?: Readonly<Record<string, unknown>>;
+}): string[] {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const add = (key: string | undefined): void => {
+    const trimmed = String(key ?? '');
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      ordered.push(trimmed);
+    }
+  };
+  add(snapshot.activeIsolationCode);
+  for (const code of snapshot.globalMeta.isolationCodeList ?? []) add(code);
+  for (const code of Object.keys(snapshot.profiles ?? {})) add(code);
+  return ordered;
+}
+
+/** Validates an unknown frame payload as a `UdbV3VectorMirrorRef` (manifest path and/or pack refs). */
+function readVectorMirrorRef(value: unknown): UdbV3VectorMirrorRef | null {
+  if (!isRecord(value)) return null;
+  const manifestPath = typeof value['manifestPath'] === 'string' ? value['manifestPath'] : undefined;
+  const packRefsRaw = value['packRefs'];
+  const packRefs: Array<{ packHash: string; path: string; chunkCount: number; byteLength: number }> = [];
+  if (Array.isArray(packRefsRaw)) {
+    for (const item of packRefsRaw) {
+      if (!isRecord(item)) continue;
+      const path = typeof item['path'] === 'string' ? item['path'] : '';
+      const packHash = typeof item['packHash'] === 'string' ? item['packHash'] : '';
+      if (!path || !packHash) continue;
+      packRefs.push({
+        packHash,
+        path,
+        chunkCount: typeof item['chunkCount'] === 'number' ? item['chunkCount'] : 0,
+        byteLength: typeof item['byteLength'] === 'number' ? item['byteLength'] : 0,
+      });
+    }
+  }
+  if (!manifestPath && packRefs.length === 0) return null;
+  return {
+    sourceTableKey: typeof value['sourceTableKey'] === 'string' ? value['sourceTableKey'] : '',
+    ...(typeof value['manifestHash'] === 'string' ? { manifestHash: value['manifestHash'] } : {}),
+    ...(manifestPath ? { manifestPath } : {}),
+    ...(typeof value['vectorRevision'] === 'string' ? { vectorRevision: value['vectorRevision'] } : {}),
+    packRefs,
+  };
 }
 
 function hasAgentGreenlightHost(
@@ -1666,11 +1769,21 @@ export class HostEventRouter implements IHostEventRouter {
           extraMeta['vectorSkipped'] = 'below_min_rows';
         } else {
           try {
-            const vecResult = await this.vector.search({
+            // PW-27: recent fixed rows are computed BEFORE the search and
+            // excluded from ranking, so they never consume TopK scopes or
+            // rerank slots (baseline runtime parity).
+            const catalogForVector = this.table.getCatalog();
+            const recentFixedCount = this.vector.getConfig().recentFixedInjectCount ?? 0;
+            const recentFixedRows = extractRecentFixedChronicleRows(catalogForVector, recentFixedCount);
+            const excludeRowKeys = recentFixedRows.map(row => row.rowKey);
+            const vectorMirror = this.findLatestVectorMirrorRef(capturedIsolation);
+            const vecResult = await (this.vector as IVectorDomain & VectorSearchWithW10Options).search({
               chatId: capturedChatId,
               isolationKey: capturedIsolation,
               query: vectorQuery,
               signal: preGenAbort.signal,
+              excludeRowKeys,
+              vectorMirror,
             });
             extraMeta['vectorHitCount'] = vecResult.hits.length;
             if (!isScopeActive()) {
@@ -1678,7 +1791,7 @@ export class HostEventRouter implements IHostEventRouter {
               return;
             }
 
-            if (!vecResult.ok && !vecResult.pausedByRecall) {
+            if (!vecResult.ok && !vecResult.pausedByRecall && vecResult.skipped !== true) {
               this.stopHostGenerationInternally();
               this.markStoppedSendForRetry();
               this.notify('error', SUMMARY_RECALL_FAILED_STOP_NOTICE, '交火召回失败');
@@ -1686,7 +1799,16 @@ export class HostEventRouter implements IHostEventRouter {
               return;
             }
 
-            if (vecResult.ok && hasCrossfireWriter(this.vector)) {
+            // PW-25/PW-26: a graceful skip (unconfigured / empty index /
+            // below min rows / paused) proceeds with the send and must NOT
+            // overwrite/truncate the worldbook 纪要索引 entry.
+            const vectorSkipped = vecResult.skipped === true || vecResult.pausedByRecall === true;
+            if (vectorSkipped) {
+              extraMeta['vectorSkipped'] = vecResult.skippedReason
+                ?? (vecResult.pausedByRecall === true ? 'paused_by_recall' : 'skipped');
+            }
+
+            if (vecResult.ok && !vectorSkipped && hasCrossfireWriter(this.vector)) {
               const targetBook = await this.resolveWorldbookAutoSyncTarget();
               if (!isScopeActive()) {
                 abortSendForLostScope();
@@ -1694,13 +1816,12 @@ export class HostEventRouter implements IHostEventRouter {
               }
               if (targetBook) {
                 const catalog = this.table.getCatalog();
-                const recentFixedCount = this.vector.getConfig().recentFixedInjectCount ?? 0;
-                const recentFixedRows = extractRecentFixedChronicleRows(catalog, recentFixedCount);
                 const writeRes = await this.vector.writeCrossfireSummaryIndexToWorldbook({
                   targetBook,
                   hits: vecResult.hits,
                   recentFixedRows,
                   totalRowCount: countChronicleRows(catalog),
+                  isolationKey: capturedIsolation,
                 });
                 extraMeta['crossfireIndexOk'] = writeRes.ok;
                 if (!isScopeActive()) {
@@ -1771,7 +1892,7 @@ export class HostEventRouter implements IHostEventRouter {
                   },
                 )
               : undefined;
-            let recallResult: Awaited<ReturnType<IRecallDomain['runRecall']>>;
+            let recallResult: Awaited<ReturnType<IRecallDomain['runRecall']>> | null = null;
             try {
               recallResult = await this.recall.runRecall({
                 userInput,
@@ -1779,8 +1900,30 @@ export class HostEventRouter implements IHostEventRouter {
                 catalog,
                 signal: preGenAbort.signal,
               });
+            } catch (error: unknown) {
+              // PW-18: a standalone-recall internal error warns and the user's
+              // message still sends normally — never stops generation and
+              // never deletes the user's floor. A manual user abort (the
+              // progress-toast 终止 action aborts `preGenAbort`) still stops.
+              if (preGenAbort.signal.aborted) {
+                return { action: 'aborted', manual: true, restoreText: userInput };
+              }
+              const recallErrorTitle = recallEngine === 'local' ? '本地算法召回' : '决策召回';
+              extraMeta['recallStatus'] = 'error';
+              this.logger.warn(
+                `[HostEventRouter] Standalone recall failed, sending without recall (${recallErrorTitle}): ${errorMessage(error)}`,
+              );
+              this.notify(
+                'warning',
+                `${recallErrorTitle}出错，本次没带召回纪要、照常发送。详情见运行日志。`,
+                recallErrorTitle,
+              );
+              return { action: 'skipped' };
             } finally {
               recallProgressHandle?.dismiss();
+            }
+            if (!recallResult) {
+              return { action: 'skipped' };
             }
             extraMeta['recallStatus'] = recallResult.status;
             const recallDetail = recallResult as unknown as {
@@ -1805,7 +1948,18 @@ export class HostEventRouter implements IHostEventRouter {
               return { action: 'skipped' };
             }
             if (recallResult.status === 'error') {
-              return { action: 'failed', apiRetriesExhausted: true, restoreText: userInput };
+              // PW-18: standalone recall errors warn and proceed — never stop
+              // the send or delete the user's floor (manual abort above and
+              // the `aborted` status branch still stop as before).
+              const recallErrorTitle = recallResult.engine === 'local' || recallEngine === 'local'
+                ? '本地算法召回'
+                : '决策召回';
+              this.notify(
+                'warning',
+                `${recallErrorTitle}出错，本次没带召回纪要、照常发送。详情见运行日志。`,
+                recallErrorTitle,
+              );
+              return { action: 'skipped' };
             }
             const recallTitle = recallResult.engine === 'local' ? '本地算法召回' : '决策召回';
             if (recallDetail.warning && recallResult.formattedBlock.trim().length > 0) {
@@ -2924,7 +3078,7 @@ export class HostEventRouter implements IHostEventRouter {
               && !this.disposed
               && this.epochGuard.isCurrent(capturedEpoch)
             ) {
-              const vecResult = await this.vector.syncChronicleIndex({
+              const vecResult = await this.syncVectorChronicleIndex({
                 chatId: activeChatId,
                 isolationKey,
                 catalog: updatedCatalog,
@@ -3150,7 +3304,7 @@ export class HostEventRouter implements IHostEventRouter {
           && updatedCatalog
           && (this.settings.getSnapshot().globalMeta.summaryVectorIndexModeGlobal || this.vector.getConfig().enabled)
         ) {
-          await this.vector.syncChronicleIndex({
+          await this.syncVectorChronicleIndex({
             chatId: activeChatId,
             isolationKey: capturedIsolation,
             catalog: updatedCatalog,
@@ -3499,7 +3653,7 @@ export class HostEventRouter implements IHostEventRouter {
             void (async (): Promise<void> => {
               try {
                 if (this.disposed || !this.epochGuard.isCurrent(nextEpoch)) return;
-                await this.vector.syncChronicleIndex({ chatId, isolationKey, catalog });
+                await this.syncVectorChronicleIndex({ chatId, isolationKey, catalog });
               } catch (error: unknown) {
                 this.logger.warn(`[HostEventRouter] Vector index sync after ${reason} failed: ${errorMessage(error)}`);
               }
@@ -3633,16 +3787,157 @@ export class HostEventRouter implements IHostEventRouter {
     });
   }
 
+  /**
+   * Latest `vectorMirror` frame ref for `isolationKey` in the host chat
+   * (PW-24): scans floors newest-first for a `udb_v3` envelope entry carrying
+   * a `vectorMirror`, so crossfire search/sync can recover the migrated
+   * external snapshot when the local index is absent.
+   */
+  private findLatestVectorMirrorRef(isolationKey: string): UdbV3VectorMirrorRef | null {
+    try {
+      if (this.disposed) return null;
+      const chat = this.host.getChat();
+      if (!Array.isArray(chat) || chat.length === 0) return null;
+      const rawKey = String(isolationKey ?? '');
+      const candidateKeys = [...new Set([rawKey, rawKey.trim()])];
+      for (let i = chat.length - 1; i >= 0; i -= 1) {
+        const message = chat[i];
+        if (!message) continue;
+        const envelope = isRecord(message[UDB_V3_MESSAGE_FIELD]) ? message[UDB_V3_MESSAGE_FIELD] : null;
+        if (!envelope) continue;
+        for (const key of candidateKeys) {
+          if (!Object.prototype.hasOwnProperty.call(envelope, key)) continue;
+          const frame = envelope[key];
+          if (!isRecord(frame)) continue;
+          const mirrorRef = readVectorMirrorRef(frame['vectorMirror']);
+          if (mirrorRef) return mirrorRef;
+        }
+      }
+    } catch (error: unknown) {
+      this.logger.warn(`[HostEventRouter] Latest vectorMirror scan failed: ${errorMessage(error)}`);
+    }
+    return null;
+  }
+
+  /** Syncs the chronicle index, recovering from the latest frame mirror when the local index is absent (PW-24). */
+  private async syncVectorChronicleIndex(options: {
+    readonly chatId: string;
+    readonly isolationKey: string;
+    readonly catalog: TableCatalog;
+    readonly signal?: AbortSignal;
+  }): Promise<VectorSyncResult> {
+    const vectorMirror = this.findLatestVectorMirrorRef(options.isolationKey);
+    return (this.vector as IVectorDomain & VectorSyncWithW10Options).syncChronicleIndex({
+      chatId: options.chatId,
+      isolationKey: options.isolationKey,
+      catalog: options.catalog,
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(vectorMirror ? { vectorMirror } : {}),
+    });
+  }
+
+  /**
+   * Enumerates surviving chat names via an optional host duck-typed method
+   * (PR-13). Returns a normalized set when enumeration succeeded, `null`
+   * when a method existed but failed/returned nothing usable (fail-safe:
+   * skip deletion), and `undefined` when the host offers no enumeration
+   * (proceed with the current-chat guard only — the only option this
+   * gateway surface provides).
+   */
+  private async enumerateSurvivingChatNames(): Promise<Set<string> | null | undefined> {
+    const hostRecord = this.host as unknown as Record<string, unknown>;
+    const candidates = [
+      'listChatNames',
+      'listAllChatNames',
+      'getChatNames',
+      'listAllHostChatNames',
+      'getAllChatNames',
+      'listChats',
+    ] as const;
+    for (const name of candidates) {
+      const fn: unknown = hostRecord[name];
+      if (typeof fn !== 'function') continue;
+      try {
+        const result: unknown = await (fn as (this: unknown) => unknown).call(this.host);
+        if (result === null || result === undefined) return null;
+        const items: readonly unknown[] | null = Array.isArray(result)
+          ? result
+          : result instanceof Set
+            ? Array.from(result)
+            : null;
+        if (!items) return null;
+        const names = new Set<string>();
+        for (const item of items) {
+          if (typeof item === 'string') {
+            names.add(normalizeVectorDeletedChatKey(item));
+          } else if (isRecord(item)) {
+            const raw = item['name'] ?? item['chatId'] ?? item['id'] ?? item['fileName'];
+            if (typeof raw === 'string') names.add(normalizeVectorDeletedChatKey(raw));
+          }
+        }
+        return names;
+      } catch (error: unknown) {
+        this.logger.warn(`[HostEventRouter] Surviving-chat enumeration via ${name} failed: ${errorMessage(error)}`);
+        return null;
+      }
+    }
+    return undefined;
+  }
+
   private async handleChatDeleted(deletedChatId?: string): Promise<void> {
     if (this.disposed || !deletedChatId) return;
     const span = this.tracer.startSpan('event.chat_deleted', { chatId: deletedChatId });
     const isolationKey = this.settings.getActiveIsolationCode();
+    // PR-13 (baseline `cleanupSummaryVectorIndexForDeletedChat_ACU`): normalize
+    // the chat name (strip path + `.jsonl`), never delete the CURRENT chat's
+    // index, never delete when a same-name chat survives under another
+    // character, and clean ALL isolation slots + hot cache for the chat.
+    const chatKey = normalizeVectorDeletedChatKey(deletedChatId);
+    if (!chatKey) {
+      span.end({ ok: true, skippedReason: 'empty_chat_name' });
+      return;
+    }
+    const currentChatKey = normalizeVectorDeletedChatKey(this.host.getChatId());
+    if (chatKey === currentChatKey) {
+      this.logger.warn(`[HostEventRouter] Chat-deletion vector GC skipped: target is the current chat "${chatKey}"`);
+      span.end({ ok: true, skippedReason: 'target_is_current_chat', chatKey });
+      return;
+    }
+    const survivingNames = await this.enumerateSurvivingChatNames();
+    if (survivingNames === null) {
+      // Enumeration was offered but incomplete: fail-safe, keep the index.
+      this.logger.warn('[HostEventRouter] Chat-deletion vector GC skipped: surviving-chat enumeration unavailable (fail-safe)');
+      span.end({ ok: true, skippedReason: 'chat_enumeration_unavailable', chatKey });
+      return;
+    }
+    if (survivingNames?.has(chatKey)) {
+      this.logger.warn(`[HostEventRouter] Chat-deletion vector GC skipped: a same-name chat survives "${chatKey}"`);
+      span.end({ ok: true, skippedReason: 'same_name_chat_alive', chatKey });
+      return;
+    }
+
+    let knownIsolationKeys: string[] = [isolationKey];
+    try {
+      knownIsolationKeys = collectKnownIsolationKeys(this.settings.getSnapshot());
+    } catch {
+      // Snapshot unreadable: active isolation remains the fallback slot.
+    }
+
     const attemptDelete = async (): Promise<boolean> => {
-      if (typeof this.vector.deleteScopeIndex === 'function') {
-        return await this.vector.deleteScopeIndex(deletedChatId, isolationKey);
+      const deleter = (this.vector as IVectorDomain & Partial<VectorChatIndexDeleter>).deleteChatIndexEverywhere;
+      if (typeof deleter === 'function') {
+        return await deleter.call(this.vector, chatKey, knownIsolationKeys);
       }
-      this.vector.clearScopeCache(deletedChatId, isolationKey);
-      return true;
+      let allOk = true;
+      for (const key of knownIsolationKeys) {
+        if (typeof this.vector.deleteScopeIndex === 'function') {
+          const deleted = await this.vector.deleteScopeIndex(chatKey, key);
+          if (deleted === false) allOk = false;
+        } else {
+          this.vector.clearScopeCache(chatKey, key);
+        }
+      }
+      return allOk;
     };
     try {
       clearPlotDraft({
@@ -3655,7 +3950,7 @@ export class HostEventRouter implements IHostEventRouter {
       if (deleted === false) {
         throw new Error('deleteScopeIndex returned false');
       }
-      span.end({ ok: true, isolationKey });
+      span.end({ ok: true, isolationKey, chatKey, isolationKeys: knownIsolationKeys.length });
     } catch (error: unknown) {
       this.logger.warn(`[HostEventRouter] deleteScopeIndex failed for "${deletedChatId}": ${errorMessage(error)}; scheduling one delayed retry`);
       span.end({ ok: false, error: errorMessage(error) });

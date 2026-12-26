@@ -99,6 +99,8 @@ export interface DecisionRecallRunResultLike {
   failedBatchCount?: number;
   worldbookChars?: number;
   missingKey?: boolean;
+  missingField?: string;
+  endpointError?: string;
   warning?: string;
   errors?: readonly string[];
   error?: string;
@@ -269,7 +271,9 @@ function resolveEndpoint(settings: DecisionRecallSettings): {
       endpointError = err instanceof Error ? err.message : '接口地址不合法';
     }
   }
-  const missing = !url ? '接口地址' : (!model ? '模型名' : '');
+  // Legacy endpoint gate: an invalid URL counts as a missing 接口地址,
+  // and a missing model is reported before any 「漏答」 style blame.
+  const missing = !url || endpointError ? '接口地址' : (!model ? '模型名' : '');
   return { url, apiKey, model, label, missing, endpointError };
 }
 
@@ -340,11 +344,18 @@ export function formatDecisionRecallTestOutput_ACU(result: DecisionRecallRunResu
   const scored = result.scored ?? [];
   const keyOf = (r: { rowKey?: string; rowId?: string }) => r.rowKey ?? r.rowId ?? '';
   const noteLines: string[] = [];
-  if (result.warning) noteLines.push(result.warning);
+  // Endpoint problems are checked BEFORE the generic warning so a missing/
+  // invalid endpoint can never surface as 「决策模型漏答了 N 条纪要」.
+  const endpointProblem = Boolean(result.endpointError || result.missingField);
+  if (result.endpointError) {
+    noteLines.push(`决策召回接口地址无效：${result.endpointError}，本次只带上最新固定条数。`);
+  } else if (result.missingField) {
+    noteLines.push(`决策召回还没填 ${result.missingField}，本次只带上最新固定条数。`);
+  } else if (result.warning) noteLines.push(result.warning);
   else if (result.missingKey) noteLines.push('决策召回还没填所选服务商的 Key，本次只带上最新固定条数。');
-  if (result.error && result.error !== result.warning) noteLines.push(result.error);
+  if (result.error && result.error !== result.warning && !(endpointProblem && result.error.includes('漏答'))) noteLines.push(result.error);
   for (const detail of result.errors ?? []) {
-    if (detail && detail !== result.warning && detail !== result.error) noteLines.push(detail);
+    if (detail && detail !== result.warning && detail !== result.error && !(endpointProblem && detail.includes('漏答'))) noteLines.push(detail);
   }
 
   if (result.candidateSource === 'local') {
@@ -491,24 +502,29 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
             id?: string;
             name?: string;
             architecture?: { output_modalities?: string[] };
-            pricing?: { prompt?: string | number; completion?: string | number };
+            pricing?: Record<string, string | number | null | undefined>;
           }>;
         };
         this.openrouterModels = Array.isArray(json.data)
           ? json.data
             .filter(item => typeof item?.id === 'string' && item.id.trim().length > 0)
             .filter(item => {
+              // Strict legacy filter (`decision-gate.ts`): only models whose
+              // output_modalities explicitly contains 'decisions' qualify.
               const modalities = item.architecture?.output_modalities;
-              return !Array.isArray(modalities) || modalities.length === 0 || modalities.includes('decisions');
+              return Array.isArray(modalities) && modalities.includes('decisions');
             })
             .map(item => {
               const id = item.id!.trim();
               const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : id;
-              const promptPrice = Number(item.pricing?.prompt);
-              const completionPrice = Number(item.pricing?.completion);
-              const free = item.pricing !== undefined
-                && Number.isFinite(promptPrice) && promptPrice === 0
-                && Number.isFinite(completionPrice) && completionPrice === 0;
+              // Free only when every pricing field is explicitly zero
+              // (legacy `isFreePricing_ACU`) — missing/partial pricing is paid.
+              const pricing = item.pricing;
+              const isZeroPrice = (value: string | number | null | undefined): boolean =>
+                value !== null && value !== undefined && String(value).trim() !== '' && Number(value) === 0;
+              const free = pricing !== undefined
+                && isZeroPrice(pricing['prompt'])
+                && Object.values(pricing).every(value => value === null || value === undefined || isZeroPrice(value));
               return { id, name, label: name, free };
             })
           : [];
@@ -651,6 +667,8 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
             failedBatchCount: result.failedBatchCount,
             worldbookChars: result.worldbookChars,
             missingKey: result.missingKey,
+            missingField: result.missingField,
+            endpointError: result.endpointError,
             warning: result.warning,
             errors: result.errors,
             error: result.error,

@@ -23,8 +23,8 @@ import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
 import {
   createEmptyAgentSnapshot,
-  parseUiSkillMetaFromComment,
   readAgentSnapshotFromSettings,
+  resolveUiSkillMetaForEntry,
   type AgentWorldbookControlSnapshot_ACU,
 } from './worldbook-entry-display';
 
@@ -1035,19 +1035,40 @@ export function usePlotWorldbookAgentControl() {
       // still carry Skill meta + disabled state and must be cleaned too.
       // Per-entry `deleteSkillMeta` restores taken-over entries to their
       // pre-takeover baseline and removes their snapshot records.
+      // PW-34: include books that only exist in the sidecar Skill-meta map,
+      // and detect Skill meta via the sidecar first (new Skillification
+      // never writes comment blocks — comment-only detection used to skip
+      // every sidecar entry and report "no change").
+      const sidecarRaw = readSectionFromSettings<unknown>('agentWorldbookSkillMetas', null);
+      const sidecarBooks = isPlainRecord(sidecarRaw) ? Object.keys(sidecarRaw) : [];
       const targetBooks = unionBookNames(
         await resolveTargetBookNames(worldbookScope.value),
         snapshotBookNames(),
+        sidecarBooks,
       );
       let cleared = 0;
       let failed = 0;
       for (const bookName of targetBooks) {
         const entries = await bridge.runtime.services.host.getWorldbookEntries(bookName).catch((): never[] => []);
         for (const entry of entries) {
-          if (!parseUiSkillMetaFromComment(entry.comment)) continue;
+          if (!resolveUiSkillMetaForEntry(bookName, entry)) continue;
           const ok = await bridge.runtime.services.worldbook.deleteSkillMeta(bookName, entry.uid);
           if (ok) cleared += 1;
           else failed += 1;
+        }
+      }
+      if (failed === 0) {
+        // Orphan mop-up: sidecar metas whose host entry was deleted are not
+        // reachable by the per-entry loop above.
+        const worldbookDomain = bridge.runtime.services.worldbook as unknown as {
+          clearSkillMetas?: (books: readonly string[]) => Promise<number>;
+        };
+        if (typeof worldbookDomain.clearSkillMetas === 'function') {
+          try {
+            cleared += await worldbookDomain.clearSkillMetas(targetBooks);
+          } catch {
+            // Best-effort: the per-entry pass above already cleared live entries.
+          }
         }
       }
       await refresh();

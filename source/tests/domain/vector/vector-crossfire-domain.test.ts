@@ -25,6 +25,11 @@ import {
   parseKeywordsFromAiReply,
   rankHybridHits,
   StFilesVectorExternalStore,
+  buildSummaryVectorSourceText,
+  cleanVectorChatName,
+  DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS,
+  DEFAULT_VECTOR_HTTP_TIMEOUT_MS,
+  extractRecentFixedChronicleRows,
   validateVectorMemoryConfig,
   VectorDomainService,
   VectorHttpClient,
@@ -1698,5 +1703,393 @@ describe('vectorNamespace default chat/default unification', () => {
     expect(isDefaultVectorNamespace('default')).toBe(true);
     expect(isDefaultVectorNamespace('chat')).toBe(true);
     expect(isDefaultVectorNamespace('archive')).toBe(false);
+  });
+});
+
+// ─── Wave 10-F: graceful skips, source text, rerank, retry/log, mirror, GC ───
+
+describe('W10-F graceful search skips (PW-25/PW-26)', () => {
+  it('unconfigured embedding endpoint/model returns skipped unconfigured without any HTTP spend', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ data: [] }));
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({ embeddingEndpoint: '', embeddingModel: '' }),
+      }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const result = await service.search({ chatId: 'chat-x', isolationKey: '', query: '银色怀表' });
+    expect(result.ok).toBe(true);
+    expect(result.hits).toEqual([]);
+    expect((result as { skipped?: boolean }).skipped).toBe(true);
+    expect((result as { skippedReason?: string }).skippedReason).toBe('unconfigured');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('missing embedding model alone also skips as unconfigured', async () => {
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig({ embeddingModel: '  ' }) }),
+    });
+    const result = await service.search({ chatId: 'chat-x', isolationKey: '', query: '银色怀表' });
+    expect(result.ok).toBe(true);
+    expect((result as { skippedReason?: string }).skippedReason).toBe('unconfigured');
+  });
+
+  it('empty (never-built) index returns skipped empty_index without any HTTP spend', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ data: [] }));
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const result = await service.search({ chatId: 'chat-never-built', isolationKey: '', query: '银色怀表' });
+    expect(result.ok).toBe(true);
+    expect(result.hits).toEqual([]);
+    expect((result as { skipped?: boolean }).skipped).toBe(true);
+    expect((result as { skippedReason?: string }).skippedReason).toBe('empty_index');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('W10-F embedding source text (PW-28)', () => {
+  it('builds source text from summary + chronicle only, capped at 1600 chars', () => {
+    expect(buildSummaryVectorSourceText('  拾起怀表  ', '主角拾起银色怀表')).toBe('拾起怀表\n主角拾起银色怀表');
+    expect(buildSummaryVectorSourceText('只有概要', '')).toBe('只有概要');
+    const long = buildSummaryVectorSourceText('概'.repeat(10), '纪'.repeat(5000));
+    expect(long.length).toBe(1600);
+  });
+
+  it('extraction excludes auxiliary columns and skips rows missing summary or index code', () => {
+    const catalog = createRichCatalog([
+      ['r1', '晨-timeonly', '森林-locationonly', '拾起怀表', 'E001', '主角拾起银色怀表', '对话-dialogueonly'],
+      ['r2', '午', '酒馆', '', 'E002', '缺少概要的行', ''],
+      ['r3', '夜', '码头', '灯塔信号', '', '缺少编码的行', ''],
+      ['r4', '夜', '码头', '灯塔信号', 'E004', '海边灯塔亮起信号灯', ''],
+    ]);
+    const { rows } = extractChronicleRows(catalog);
+    expect(rows.map(row => row.rowKey)).toEqual(['r1', 'r4']);
+    expect(rows[0]?.text).toBe('拾起怀表\n主角拾起银色怀表');
+    expect(rows[0]?.text).not.toContain('timeonly');
+    expect(rows[0]?.text).not.toContain('dialogueonly');
+    expect(countChronicleRows(catalog)).toBe(2);
+    // Recent fixed rows share the same extraction, so fixed-row exclusion
+    // keys can never point at unindexed rows.
+    const fixed = extractRecentFixedChronicleRows(catalog, 1);
+    expect(fixed.map(row => row.rowKey)).toEqual(['r4']);
+  });
+});
+
+describe('W10-F rerank compatibility and coverage (PW-29)', () => {
+  const rerankConfig = (): VectorMemoryConfig => normalizeVectorMemoryConfig({
+    enabled: true,
+    rerankEnabled: true,
+    rerankEndpoint: 'https://api.example.com/v1',
+    rerankModel: 'rerank-v1',
+    rerankBatchSize: 2,
+  });
+
+  it('accepts document_index/rerank_score aliases and data.results envelopes', async () => {
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      jsonResponse({
+        data: {
+          results: [
+            { document_index: 1, rerank_score: 0.9 },
+            { documentIndex: 0, score: 0.1 },
+          ],
+        },
+      }));
+    const client = new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch });
+    const scores = await client.rerankDocuments('query', ['alpha', 'beta'], rerankConfig());
+    expect(scores).toEqual([0.1, 0.9]);
+  });
+
+  it('accepts a bare data array envelope', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        data: [
+          { index: 0, relevanceScore: 0.3 },
+          { index: 1, relevance_score: 0.8 },
+        ],
+      }));
+    const client = new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch });
+    const scores = await client.rerankDocuments('query', ['alpha', 'beta'], rerankConfig());
+    expect(scores).toEqual([0.3, 0.8]);
+  });
+
+  it('truncates rerank documents to 2000 chars', async () => {
+    const bodies: Array<{ documents: string[] }> = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { documents: string[] };
+      bodies.push(parsed);
+      return jsonResponse({
+        results: parsed.documents.map((_, index) => ({ index, relevance_score: 0.5 })),
+      });
+    });
+    const client = new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch });
+    const scores = await client.rerankDocuments('query', ['长'.repeat(5000)], rerankConfig());
+    expect(scores).toEqual([0.5]);
+    expect(bodies[0]?.documents[0]).toHaveLength(2000);
+  });
+
+  it('rejects incomplete rerank coverage so the caller falls back to embedding order', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ results: [{ index: 0, relevance_score: 0.99 }] }));
+    const client = new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch });
+    await expect(client.rerankDocuments('query', ['alpha', 'beta'], rerankConfig()))
+      .rejects.toThrow(/Incomplete rerank response/);
+  });
+
+  it('service falls back to hybrid order when rerank coverage is incomplete', async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith('/embeddings')) {
+        const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+        return jsonResponse({
+          data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+        });
+      }
+      // Rerank returns only the first document's score (top_n truncation).
+      return jsonResponse({ results: [{ index: 0, relevance_score: 0.01 }] });
+    });
+    const service = new VectorDomainService({
+      settings: createFakeSettings({
+        raw: baseVectorConfig({
+          topK: 1,
+          minScore: 0,
+          rerankEnabled: true,
+          rerankEndpoint: 'https://api.example.com/v1',
+          rerankModel: 'rerank-v1',
+        }),
+      }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+      ['r2', '夜', '灯塔', '灯塔信号', 'E002', '海边灯塔亮起信号灯', ''],
+    ]);
+    await service.syncChronicleIndex({ chatId: 'chat-rerank-fallback', isolationKey: '', catalog });
+    const result = await service.search({ chatId: 'chat-rerank-fallback', isolationKey: '', query: '银色怀表' });
+    expect(result.ok).toBe(true);
+    // Embedding order wins (r1 is the dense best match); the partial rerank
+    // score of 0.01 for a different candidate must not reorder/drop it.
+    expect(result.hits[0]?.rowKey).toBe('r1');
+    expect(result.hits[0]?.rerankScore).toBeUndefined();
+  });
+});
+
+describe('W10-F embedding retry, {embeddings} compat, logging, timeout (PW-31)', () => {
+  const embedConfig = (): VectorMemoryConfig => normalizeVectorMemoryConfig({
+    enabled: true,
+    embeddingEndpoint: 'https://api.example.com/v1',
+    embeddingModel: 'embed-v1',
+    batchSize: 2,
+  });
+
+  it('defaults the embedding HTTP timeout to 45s', () => {
+    expect(DEFAULT_VECTOR_HTTP_TIMEOUT_MS).toBe(45_000);
+  });
+
+  it('accepts {embeddings:[...]} responses including bare-vector items', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        embeddings: [
+          [1, 0],
+          { index: 1, embedding: [0, 1] },
+        ],
+      }));
+    const client = new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch });
+    const vectors = await client.embedTexts(['a', 'b'], embedConfig());
+    expect(Array.from(vectors[0]!)).toEqual([1, 0]);
+    expect(Array.from(vectors[1]!)).toEqual([0, 1]);
+  });
+
+  it('retries once on 429 (honoring Retry-After: 0) then succeeds', async () => {
+    let calls = 0;
+    const fetchMock = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response('rate limited', {
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: { 'Retry-After': '0' },
+        });
+      }
+      return jsonResponse({ data: [{ index: 0, embedding: [1, 2, 3] }] });
+    });
+    const client = new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch });
+    const vectors = await client.embedTexts(['x'], embedConfig());
+    expect(calls).toBe(2);
+    expect(Array.from(vectors[0]!)).toEqual([1, 2, 3]);
+  });
+
+  it('does not retry non-retryable 400 responses', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response('bad request', { status: 400, statusText: 'Bad Request' }));
+    const client = new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch });
+    await expect(client.embedTexts(['x'], embedConfig())).rejects.toThrow(/400/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('forwards embedding calls to the API-call-log hooks with kind embedding', async () => {
+    const starts: Array<Record<string, unknown>> = [];
+    const finishes: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      jsonResponse({ data: [{ index: 0, embedding: [1, 0] }] }));
+    const client = new VectorHttpClient({
+      fetchFn: fetchMock as unknown as typeof fetch,
+      retryDelayMs: 0,
+      onCallLogStart: event => { starts.push(event as unknown as Record<string, unknown>); },
+      onCallLogFinish: event => { finishes.push(event as unknown as Record<string, unknown>); },
+    });
+    await client.embedTexts(['x'], embedConfig());
+    expect(starts).toHaveLength(1);
+    expect(starts[0]?.['kind']).toBe('embedding');
+    expect(starts[0]?.['source']).toBe('向量化');
+    expect(starts[0]?.['model']).toBe('embed-v1');
+    expect(finishes).toHaveLength(1);
+    expect(finishes[0]?.['status']).toBe('success');
+    expect(finishes[0]?.['httpStatus']).toBe(200);
+    expect(finishes[0]?.['logId']).toBe(starts[0]?.['logId']);
+    expect(typeof finishes[0]?.['durationMs']).toBe('number');
+  });
+
+  it('forwards rerank calls to the API-call-log hooks with kind rerank', async () => {
+    const starts: Array<Record<string, unknown>> = [];
+    const finishes: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ results: [{ index: 0, relevance_score: 0.7 }] }));
+    const client = new VectorHttpClient({
+      fetchFn: fetchMock as unknown as typeof fetch,
+      onCallLogStart: event => { starts.push(event as unknown as Record<string, unknown>); },
+      onCallLogFinish: event => { finishes.push(event as unknown as Record<string, unknown>); },
+    });
+    const config = normalizeVectorMemoryConfig({
+      enabled: true,
+      rerankEnabled: true,
+      rerankEndpoint: 'https://api.example.com/v1',
+      rerankModel: 'rerank-v1',
+    });
+    await client.rerankDocuments('query', ['doc'], config);
+    expect(starts[0]?.['kind']).toBe('rerank');
+    expect(finishes[0]?.['status']).toBe('success');
+  });
+});
+
+describe('W10-F default keyword gate and prompt (PW-32)', () => {
+  it('summaryIndexKeywordMinRows defaults to 200', () => {
+    expect(DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS).toBe(200);
+    expect(createDefaultVectorMemoryConfig().summaryIndexKeywordMinRows).toBe(200);
+    expect(normalizeVectorMemoryConfig({}).summaryIndexKeywordMinRows).toBe(200);
+  });
+
+  it('default keyword prompt has 3 segments ending with the USER_PREFILL segment', () => {
+    const group = createDefaultVectorMemoryConfig().keywordPromptGroup;
+    expect(group).toHaveLength(3);
+    expect(group[2]?.role).toBe('user');
+    expect(group[2]?.deletable).toBe(true);
+    expect(group[2]?.content).toContain('我已经完成了思考。');
+    expect(group[2]?.content).toContain('让我开始我的任务。');
+  });
+});
+
+describe('W10-F vectorMirror recovery and chat-wide GC (PW-24/PR-13)', () => {
+  it('cleanVectorChatName strips paths and .jsonl/.json extensions', () => {
+    expect(cleanVectorChatName('chat-a.jsonl')).toBe('chat-a');
+    expect(cleanVectorChatName('/data/chats/chat-a.json')).toBe('chat-a');
+    expect(cleanVectorChatName('  chat-a  ')).toBe('chat-a');
+    expect(cleanVectorChatName('')).toBe('');
+    expect(cleanVectorChatName(null)).toBe('');
+  });
+
+  it('loadScopeFromMirrorRef recovers chunks into a fresh store from pack refs', async () => {
+    const { store: externalStore } = createFilesBackedStore();
+    const writer = new VectorIndexStore({ externalStore });
+    const mirrorRef = await writer.upsertScopeState('chat-mirror::default', [
+      {
+        chunkId: 'sheet_summary:r1', rowKey: 'r1', rowOrder: 0,
+        text: '主角拾起银色怀表', vector: new Float32Array([1, 0]), textHash: 'h1',
+      },
+    ], 'sheet_summary');
+    expect(mirrorRef.packRefs?.length).toBe(1);
+
+    const reader = new VectorIndexStore({ externalStore });
+    const recovered = await reader.loadScopeFromMirrorRef('chat-mirror::default', mirrorRef);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.rowKey).toBe('r1');
+    expect(Array.from(recovered[0]!.vector)).toEqual([1, 0]);
+    expect(reader.getScopeChunks('chat-mirror::default')).toHaveLength(1);
+  });
+
+  it('sync recovers from vectorMirror when the scope pointer is absent (no re-embed)', async () => {
+    const { store: externalStore, files } = createFilesBackedStore();
+    const embeddingFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+      return jsonResponse({
+        data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+      });
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+    ]);
+    const first = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      httpClient: new VectorHttpClient({ fetchFn: embeddingFetch as unknown as typeof fetch }),
+      indexStore: new VectorIndexStore({ externalStore }),
+    });
+    const sync1 = await first.syncChronicleIndex({ chatId: 'chat-mig', isolationKey: '', catalog });
+    expect(sync1.ok).toBe(true);
+    expect(sync1.mirrorRef).not.toBeNull();
+    const callsAfterSync1 = embeddingFetch.mock.calls.length;
+
+    // Simulate a migrated chat: packs exist in the external store but the
+    // new system's scope pointer does not (only the frame mirror survived).
+    for (const path of Array.from(files.keys())) {
+      if (path.includes('/scopes/')) files.delete(path);
+    }
+
+    const second = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      httpClient: new VectorHttpClient({ fetchFn: embeddingFetch as unknown as typeof fetch }),
+      indexStore: new VectorIndexStore({ externalStore }),
+    });
+    const sync2 = await second.syncChronicleIndex({
+      chatId: 'chat-mig',
+      isolationKey: '',
+      catalog,
+      vectorMirror: sync1.mirrorRef!,
+    });
+    expect(sync2.ok).toBe(true);
+    expect(sync2.indexedRows).toBe(0);
+    expect(sync2.skippedRows).toBe(1);
+    expect(embeddingFetch.mock.calls.length).toBe(callsAfterSync1);
+  });
+
+  it('deleteChatIndexEverywhere removes all isolation slots for the normalized chat', async () => {
+    const { store: externalStore, files } = createFilesBackedStore();
+    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { input: string[] };
+      return jsonResponse({
+        data: parsed.input.map((text, index) => ({ index, embedding: vectorForText(text) })),
+      });
+    });
+    const service = new VectorDomainService({
+      settings: createFakeSettings({ raw: baseVectorConfig() }),
+      httpClient: new VectorHttpClient({ fetchFn: fetchMock as unknown as typeof fetch }),
+      indexStore: new VectorIndexStore({ externalStore }),
+    });
+    const catalog = createRichCatalog([
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表', ''],
+    ]);
+    await service.syncChronicleIndex({ chatId: 'chat-del', isolationKey: '', catalog });
+    await service.syncChronicleIndex({ chatId: 'chat-del', isolationKey: 'branch_a', catalog });
+    await service.syncChronicleIndex({ chatId: 'chat-keep', isolationKey: '', catalog });
+    expect(service.getScopeChunks('chat-del', '')).toHaveLength(1);
+    expect(service.getScopeChunks('chat-del', 'branch_a')).toHaveLength(1);
+
+    const deleted = await service.deleteChatIndexEverywhere('chat-del.jsonl', ['branch_a']);
+    expect(deleted).toBe(true);
+    expect(service.getScopeChunks('chat-del', '')).toEqual([]);
+    expect(service.getScopeChunks('chat-del', 'branch_a')).toEqual([]);
+    expect(service.getScopeChunks('chat-keep', '')).toHaveLength(1);
+    const pointerPaths = Array.from(files.keys()).filter(path => path.includes('/scopes/'));
+    expect(pointerPaths).toHaveLength(1);
   });
 });

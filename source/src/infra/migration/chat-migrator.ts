@@ -203,18 +203,28 @@ function normalizeSourceData(raw: unknown): SheetSourceData {
   return source;
 }
 
-function normalizeUpdateConfig(raw: unknown): SheetUpdateConfig {
+function normalizeUpdateConfig(raw: unknown, preserveZeroSentinels = false): SheetUpdateConfig {
   const obj = isRecord(raw) ? raw : {};
   const numOr = (val: unknown, fallback: number): number => {
     const n = Number(val);
     return Number.isFinite(n) ? n : fallback;
   };
+  // Legacy sentinel migration (baseline `migrateTemplateUpdateConfigSentinel_ACU`):
+  // a sheet whose updateConfig lacks `uiSentinel: -1` is still on the old
+  // "`0` means inherit UI" semantics, so its `0` fields become `-1` and the
+  // sheet is stamped `uiSentinel: -1`. Sheets already stamped (or templates
+  // whose mate marker confirms a prior migration) keep literal `0` values.
+  const legacySentinel = !preserveZeroSentinels && numOr(obj['uiSentinel'], Number.NaN) !== -1;
+  const sentinelField = (field: string): number => {
+    const value = numOr(obj[field], -1);
+    return legacySentinel && value === 0 ? -1 : value;
+  };
   const cfg: SheetUpdateConfig = {
-    uiSentinel: numOr(obj['uiSentinel'], -1),
-    contextDepth: numOr(obj['contextDepth'], -1),
-    updateFrequency: numOr(obj['updateFrequency'], -1),
-    batchSize: numOr(obj['batchSize'], -1),
-    skipFloors: numOr(obj['skipFloors'], -1),
+    uiSentinel: legacySentinel ? -1 : numOr(obj['uiSentinel'], -1),
+    contextDepth: sentinelField('contextDepth'),
+    updateFrequency: sentinelField('updateFrequency'),
+    batchSize: sentinelField('batchSize'),
+    skipFloors: sentinelField('skipFloors'),
   };
   if (typeof obj['sendRowsSqlTemplate'] === 'string') {
     cfg.sendRowsSqlTemplate = obj['sendRowsSqlTemplate'];
@@ -344,7 +354,12 @@ function repairLegacySheetContent(content: TableRow[]): void {
   header.splice(1, 1);
 }
 
-function normalizeSheet(sheetKey: string, raw: unknown, fallbackOrderNo = 0): TableSheet | null {
+function normalizeSheet(
+  sheetKey: string,
+  raw: unknown,
+  fallbackOrderNo = 0,
+  options?: { readonly preserveZeroSentinels?: boolean },
+): TableSheet | null {
   if (!isRecord(raw)) return null;
   const uid = typeof raw['uid'] === 'string' && raw['uid'].trim() ? raw['uid'] : sheetKey;
   const name = typeof raw['name'] === 'string' && raw['name'].trim() ? raw['name'] : sheetKey;
@@ -365,7 +380,7 @@ function normalizeSheet(sheetKey: string, raw: unknown, fallbackOrderNo = 0): Ta
     name,
     sourceData: normalizeSourceData(raw['sourceData']),
     content,
-    updateConfig: normalizeUpdateConfig(raw['updateConfig']),
+    updateConfig: normalizeUpdateConfig(raw['updateConfig'], options?.preserveZeroSentinels === true),
     exportConfig: normalizeExportConfig(raw['exportConfig'], name),
     orderNo,
   };
@@ -385,19 +400,27 @@ function normalizeSheet(sheetKey: string, raw: unknown, fallbackOrderNo = 0): Ta
   return sheet;
 }
 
+function mateAlreadyMigratedSentinels(rawMate: unknown): boolean {
+  return isRecord(rawMate) && Number(rawMate['updateConfigUiSentinel']) === -1;
+}
+
 function normalizeCatalog(raw: unknown): TableCatalog | null {
   if (!isRecord(raw)) return null;
+  const alreadyMigrated = mateAlreadyMigratedSentinels(raw['mate']);
   const catalog: TableCatalog = {
     mate: normalizeMate(raw['mate']),
   };
   let sheetIdx = 0;
   for (const key of Object.keys(raw)) {
     if (!isSheetKey(key)) continue;
-    const sheet = normalizeSheet(key, raw[key], sheetIdx);
+    const sheet = normalizeSheet(key, raw[key], sheetIdx, { preserveZeroSentinels: alreadyMigrated });
     if (sheet) {
       catalog[key] = sheet;
       sheetIdx += 1;
     }
+  }
+  if (!alreadyMigrated && sheetIdx > 0) {
+    catalog.mate.updateConfigUiSentinel = -1;
   }
   return catalog;
 }
@@ -895,8 +918,13 @@ function hasAnySheet(catalog: TableCatalog | null): boolean {
   return Object.keys(catalog).some(isSheetKey);
 }
 
-function normalizeGuideSheetEntry(sheetKey: string, raw: unknown, fallbackOrderNo: number): UdbV3SheetGuideEntry | null {
-  const sheet = normalizeSheet(sheetKey, raw, fallbackOrderNo);
+function normalizeGuideSheetEntry(
+  sheetKey: string,
+  raw: unknown,
+  fallbackOrderNo: number,
+  options?: { readonly preserveZeroSentinels?: boolean },
+): UdbV3SheetGuideEntry | null {
+  const sheet = normalizeSheet(sheetKey, raw, fallbackOrderNo, options);
   if (!sheet) return null;
   const headers = sheet.content[0] ? sheet.content[0].slice() : ['row_id'];
   return {
@@ -1759,7 +1787,60 @@ export class LegacyChatImporter {
           }
           continue;
         }
+        if (sectionKey === 'templateArchives') {
+          // Legacy layout: `{ [tag]: archiveEntry[] }` — keep the per-tag
+          // array intact under that tag's scoped config (readers expect
+          // `scopedConfigs[tag].templateArchives` to be an array, not the
+          // whole tag map parked under the default slot).
+          if (Array.isArray(sectionVal)) {
+            const target = scopedConfigs[''] ?? {};
+            target[sectionKey] = deepCloneJson(sectionVal);
+            scopedConfigs[''] = target;
+          } else if (isRecord(sectionVal)) {
+            for (const [tagKey, payload] of Object.entries(sectionVal)) {
+              const normalizedTag = normalizeLegacyIsolationCode(tagKey);
+              isolationTags.add(normalizedTag);
+              const target = scopedConfigs[normalizedTag] ?? {};
+              target[sectionKey] = Array.isArray(payload)
+                ? deepCloneJson(payload)
+                : isRecord(payload)
+                  ? [deepCloneJson(payload)]
+                  : deepCloneJson(payload);
+              scopedConfigs[normalizedTag] = target;
+            }
+          } else {
+            const target = scopedConfigs[''] ?? {};
+            target[sectionKey] = deepCloneJson(sectionVal);
+            scopedConfigs[''] = target;
+          }
+          continue;
+        }
         if (isRecord(sectionVal)) {
+          // Baseline container shapes differ per section: `template` is a
+          // tag map (`{ [tag]: state }`), while `plot` is ONE chat-level
+          // state (`{ mode, presetName, snapshot, ... }`). Treating a plot
+          // state as a tag map would shatter its fields into fake isolation
+          // slots (`mode`, `presetName`, `snapshot`, ...), so detect the
+          // single-state shape and keep it whole under the default slot.
+          // Older tag-map plot payloads (`{ [tag]: { enabled, ... } }`)
+          // keep the tag-map decoding below.
+          const plotStateKeys = ['mode', 'presetName', 'snapshot', 'originGlobalName', 'originGlobalRevision', 'source', 'reason'];
+          const looksLikePlotState =
+            sectionKey === 'plot'
+            && (hasOwn(sectionVal, 'snapshot') || hasOwn(sectionVal, 'mode')
+              || (hasOwn(sectionVal, 'presetName') && typeof sectionVal['presetName'] === 'string'
+                && Object.keys(sectionVal).every(key => plotStateKeys.includes(key) || key === 'updatedAt' || key === 'enabled')));
+          const looksLikeTemplateState =
+            sectionKey === 'template'
+            && typeof sectionVal['mode'] === 'string'
+            && (hasOwn(sectionVal, 'templateStr') || hasOwn(sectionVal, 'presetName'))
+            && !Object.keys(sectionVal).some(key => key === '' || isolationTags.has(normalizeLegacyIsolationCode(key)));
+          if (looksLikePlotState || looksLikeTemplateState) {
+            const target = scopedConfigs[''] ?? {};
+            target[sectionKey] = deepCloneJson(sectionVal);
+            scopedConfigs[''] = target;
+            continue;
+          }
           // Legacy layout may be `{ [section]: { [tag]: payload } }` or `{ [tag]: payload }`
           const looksLikeTagMap = sectionKey === 'template' || sectionKey === 'plot' || sectionKey === 'range' || sectionKey === 'tags';
           if (looksLikeTagMap) {
@@ -1792,11 +1873,12 @@ export class LegacyChatImporter {
         isolationTags.add(normalizedTag);
 
         const dataObj = rawSlot['data'];
+        const guidePreserveZeros = mateAlreadyMigratedSentinels(dataObj['mate']);
         const sheets: UdbV3SheetGuideEntry[] = [];
         let idx = 0;
         for (const key of Object.keys(dataObj)) {
           if (!isSheetKey(key)) continue;
-          const entry = normalizeGuideSheetEntry(key, dataObj[key], idx);
+          const entry = normalizeGuideSheetEntry(key, dataObj[key], idx, { preserveZeroSentinels: guidePreserveZeros });
           if (entry) {
             sheets.push(entry);
             idx += 1;

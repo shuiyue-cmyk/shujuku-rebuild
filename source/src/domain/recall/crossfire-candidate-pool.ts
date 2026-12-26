@@ -5,8 +5,12 @@
  * When crossfire is enabled (`summaryVectorIndexModeGlobal`), the vector
  * domain publishes a `TavernDB-ACU-CustomExport-纪要索引` worldbook entry whose
  * markdown table lists the chronicle index codes it kept. Recall should score
- * only those rows. Any failure (index missing/unreadable/matches nothing)
- * falls back to the full pool — narrowing must never fail the recall itself.
+ * only those rows. A failure to load/parse the index (missing/unreadable/no
+ * codes at all) falls back to the full pool — narrowing must never fail the
+ * recall itself. But once the index DID yield codes, narrowing is active:
+ * if those codes only match fixed rows, the model engine's narrowed pool is
+ * empty and scoring is skipped entirely (legacy `planDecisionRecall_ACU`),
+ * never a fallback to scoring all rows.
  *
  * Zero global mutable state, zero `any`, zero legacy imports.
  */

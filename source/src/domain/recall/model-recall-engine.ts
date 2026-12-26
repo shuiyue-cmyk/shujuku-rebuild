@@ -92,6 +92,8 @@ export interface ModelChronicleRecallResult {
   readonly worldbookChars?: number;
   readonly missingKey?: boolean;
   readonly missingField?: string;
+  /** Raw endpoint validation error when the configured URL is present but invalid. */
+  readonly endpointError?: string;
   readonly providerLabel?: string;
   readonly errors?: readonly string[];
   readonly unscoredCount?: number;
@@ -519,16 +521,22 @@ export async function runModelChronicleRecall(
   const fixedRows = ordered.slice(splitIndex);
   let poolRows = ordered.slice(0, splitIndex);
 
-  // Optional crossfire / vector candidate pool narrowing. An empty result
-  // (index matched nothing) falls back to the full pool, never to no candidates.
+  // Model-scoring candidates are the prepared rows (legacy
+  // `buildPreparedRows_ACU`): rows with an empty summary never enter scoring.
+  poolRows = poolRows.filter(row => row.summary.trim().length > 0);
+
+  // Crossfire / vector candidate-pool narrowing (legacy
+  // `planDecisionRecall_ACU`): once narrowing is active the pool is exactly
+  // the rows the index kept (fixed rows already excluded above). An empty
+  // narrowed pool — e.g. the index only kept fixed rows — means NO scoring
+  // runs at all; it must never fall back to scoring every chronicle row.
   let narrowedByCandidatePool = false;
-  if (options.candidateRowKeys && options.candidateRowKeys.size > 0) {
+  const crossfireNarrowingActive = options.candidateRowKeys !== undefined
+    && (options.candidateRowKeys.size > 0 || options.candidateSource === 'crossfire_index');
+  if (crossfireNarrowingActive && options.candidateRowKeys) {
     const keys = options.candidateRowKeys;
-    const narrowed = poolRows.filter(row => keys.has(row.rowId) || keys.has(row.indexCode));
-    if (narrowed.length > 0 && narrowed.length < poolRows.length) {
-      poolRows = narrowed;
-      narrowedByCandidatePool = true;
-    }
+    poolRows = poolRows.filter(row => keys.has(row.rowId) || keys.has(row.indexCode));
+    narrowedByCandidatePool = true;
   }
   const candidateSource: RecallCandidateSource = options.candidateSource
     ?? (narrowedByCandidatePool ? 'crossfire_index' : 'all');
@@ -667,13 +675,24 @@ async function runDecisionEndpointRecall(
     ...extra,
   });
 
+  // Missing/invalid endpoint configuration is reported BEFORE any scoring
+  // (legacy `endpoint.missing` gate), never as 「漏答了 N 条」: every such
+  // degradation carries missingKey + missingField (and endpointError when
+  // the URL is present but invalid) so the warning layer can say exactly
+  // what is missing.
   if (endpoint.endpointError) {
-    return degraded(`决策召回接口不可用：${endpoint.endpointError}，已降级保留最新固定纪要。`, {
+    return degraded(`接口地址无效：${endpoint.endpointError}，已降级保留最新固定纪要。`, {
+      missingKey: true,
       missingField: '接口地址',
+      endpointError: endpoint.endpointError,
+      errors: [endpoint.endpointError],
     });
   }
   if (!endpoint.url) {
-    return degraded('未配置决策召回接口地址，已降级保留最新固定纪要。', { missingField: '接口地址' });
+    return degraded('还没填接口地址，已降级保留最新固定纪要。', {
+      missingKey: true,
+      missingField: '接口地址',
+    });
   }
   if (endpoint.provider !== 'custom' && !endpoint.apiKey) {
     return degraded('未填写决策召回 API Key，已降级保留最新固定纪要。', {
@@ -682,22 +701,11 @@ async function runDecisionEndpointRecall(
     });
   }
   if (!endpoint.model) {
-    return degraded('未配置决策召回模型名称，已降级保留最新固定纪要。', { missingField: '模型名' });
+    return degraded('还没填模型名，已降级保留最新固定纪要。', {
+      missingKey: true,
+      missingField: '模型名',
+    });
   }
-
-  // Worldbook entries are loaded ONLY now that scoring will really happen;
-  // a load failure degrades to scoring without them (never aborts recall).
-  const worldbookText = await loadWorldbookText(options);
-
-  const client = options.decisionClient ?? new DecisionApiClient({
-    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
-  });
-  const scoringContent = options.settings.scoringContent === 'summary' ? 'summary' : 'full';
-  const state = buildDecisionRecallState({
-    aiFloors: cleanedFloors,
-    userInput: options.userInput,
-    ...(worldbookText ? { worldbook: worldbookText } : {}),
-  });
 
   const batches = chunkRows(poolRows, options.settings.batchSize);
   const judgeRuns = Math.max(1, Math.floor(options.settings.judgeRuns));
@@ -716,6 +724,10 @@ async function runDecisionEndpointRecall(
   // One stop controller for: user abort, fatal HTTP status, total deadline.
   // The concurrency map is deliberately NOT given this signal — fatal/total
   // stops must preserve already-scored batches instead of discarding them.
+  // The controller + total-deadline timer are armed BEFORE the worldbook
+  // load (legacy runSignal covers sources.loadWorldbookContent), so a
+  // slow/hung host worldbook read is bounded by totalTimeoutMs instead of
+  // blocking the whole recall forever.
   const runController = new AbortController();
   let stopError: string | undefined;
   const stopWith = (message: string): void => {
@@ -735,6 +747,33 @@ async function runDecisionEndpointRecall(
     timedOut = true;
     stopWith(`决策召回总时长超过时限，未打完分的组已跳过（${Math.round(totalTimeoutMs / 1000)} 秒）`);
   }, totalTimeoutMs);
+
+  // Worldbook entries are loaded ONLY now that scoring will really happen;
+  // a load failure (or the deadline firing mid-load) degrades to scoring
+  // without them — every task below then finishes as a timed-out failure,
+  // so the run still degrades to the fixed rows instead of hanging.
+  let worldbookText = '';
+  try {
+    worldbookText = await raceWithAbortSignal(loadWorldbookText(options), runController.signal);
+  } catch (error) {
+    if (options.signal?.aborted) {
+      clearTimeout(totalTimer);
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      throw createAbortError(options.signal);
+    }
+    void error;
+    worldbookText = '';
+  }
+
+  const client = options.decisionClient ?? new DecisionApiClient({
+    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+  });
+  const scoringContent = options.settings.scoringContent === 'summary' ? 'summary' : 'full';
+  const state = buildDecisionRecallState({
+    aiFloors: cleanedFloors,
+    userInput: options.userInput,
+    ...(worldbookText ? { worldbook: worldbookText } : {}),
+  });
 
   const stats: RecallResultStats = {
     ...baseStats,

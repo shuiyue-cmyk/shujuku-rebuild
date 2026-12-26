@@ -1,26 +1,33 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createEmptySheet, type TableCatalog, type TableRow } from '@core/table-model';
-import type { AiCompletionRequest, AiCompletionResult, IAiGateway, ISettingsDomain, ProfileSettingsState } from '@domain/contracts';
+import type { AiCompletionRequest, AiCompletionResult, IAiGateway, ISettingsDomain, ITableDomain, ProfileSettingsState } from '@domain/contracts';
 import type { ChronicleRecallRow, CollectedWorldbookEntry, IWorldbookDomain, WorldbookReadConfig } from '@domain/m4-contracts';
 import {
   DECISION_RECALL_EMPTY_SCORES_ERROR,
   DecisionApiClient,
+  MAX_CONTEXT_AI_FLOORS,
+  MAX_MAX_RECALL_COUNT,
+  MAX_RECALL_BATCH_SIZE,
   OPENROUTER_DECISION_URL,
   RECALL_SETTINGS_SECTION_KEY,
   RecallDomainService,
   SILICONFLOW_DECISION_URL,
   buildContentQualityDecisionBody,
   buildDecisionRecallFinalMessage,
+  buildEmptyRecallPlotTaskResponse,
   buildRecallWorldbookReadConfig,
+  type RecallPlotTaskOutcomeEx,
   cleanFloorTextForRecall,
   collectCrossfireCandidateKeys,
   collectRecentAiFloors,
   createCrossfireCandidatePoolProvider,
   describeDecisionRecallWarning,
+  extractCharacterRecallWorldbookConfig,
   mergeRecallContextExcludeRules,
   DEFAULT_RECALL_CONTEXT_EXCLUDE_RULES,
   normalizeRecallSettings,
   parseCrossfireIndexCodes,
+  readChronicleRowsFromCatalog,
   resolveRecallAiFloors,
   resolveRecallDecisionEndpoint,
   readCharacterRecallWorldbookConfig,
@@ -1260,6 +1267,439 @@ describe('W7-C decision recall regressions (#36/#37/#38)', () => {
       expect(codes.has('AM0001')).toBe(true);
       expect(codes.has('AM0003')).toBe(true);
       expect(codes.has('AM0004')).toBe(true);
+    });
+  });
+});
+
+describe('W10-E Wave 10 recall remediation (PW-15..PW-23)', () => {
+  describe('PW-15 default active worldbook on real send', () => {
+    it('attaches the active worldbook when no config was ever saved', async () => {
+      const { domain, calls } = makeWorldbookDomain('港城的世界书设定');
+      const gateway = makeAiGateway(async () => '<recall>AM0001</recall>');
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({ ...MODEL_SECTION, provider: 'default_preset' }),
+        worldbookDomain: domain,
+        aiGateway: gateway,
+      });
+      expect(service.getSettings().decisionRecallWorldbookConfig).toEqual({
+        source: 'active',
+        enabledEntries: {},
+      });
+      const res = await service.runRecall({ userInput: '去码头', catalog: manyRowsCatalog(10) });
+      expect(res.status).toBe('ok');
+      expect(res.worldbookChars).toBeGreaterThan(0);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.config.sourceMode).toBe('chat');
+    });
+  });
+
+  describe('PW-16 group / chat-filename / default scope keys', () => {
+    const groupSections = {
+      characterSettings: {
+        'group:g1': { decisionRecallWorldbookConfig: { source: 'manual', manualSelection: ['GroupBook'] } },
+        'group:g2': { decisionRecallWorldbookConfig: { source: 'manual', manualSelection: ['OtherGroupBook'] } },
+        'alice.png': { decisionRecallWorldbookConfig: { source: 'manual', manualSelection: ['AliceBook'] } },
+        mychatfile: { decisionRecallWorldbookConfig: { source: 'manual', manualSelection: ['ChatBook'] } },
+        default: { decisionRecallWorldbookConfig: { source: 'manual', manualSelection: ['DefaultBook'] } },
+      },
+    };
+
+    it('reads group:<id> configs isolated per group', () => {
+      expect(extractCharacterRecallWorldbookConfig(groupSections, 'group:g1')).toEqual({
+        source: 'manual',
+        manualSelection: ['GroupBook'],
+      });
+      expect(extractCharacterRecallWorldbookConfig(groupSections, 'group:g2')).toEqual({
+        source: 'manual',
+        manualSelection: ['OtherGroupBook'],
+      });
+    });
+
+    it('falls back to chat-filename then default keys', () => {
+      expect(extractCharacterRecallWorldbookConfig(groupSections, 'mychatfile')).toEqual({
+        source: 'manual',
+        manualSelection: ['ChatBook'],
+      });
+      expect(extractCharacterRecallWorldbookConfig(groupSections, 'bob.png')).toEqual({
+        source: 'manual',
+        manualSelection: ['DefaultBook'],
+      });
+    });
+
+    it('canonical write key is group:<id> for groups and chat filename when characterless', () => {
+      const groupHost = {
+        getCharacterId: () => 'char_1',
+        getCharacterAvatar: () => 'hero.png',
+        getCurrentCharacter: () => ({ name: '林风' }),
+        getGroupId: () => 'g1',
+        getChatId: () => 'mychatfile',
+      };
+      const identity = resolveRecallCharacterIdentity(groupHost);
+      expect(identity.canonicalKey).toBe('group:g1');
+      expect(identity.candidateKeys[0]).toBe('group:g1');
+      expect(identity.candidateKeys).toContain('mychatfile');
+      expect(identity.candidateKeys).toContain('default');
+      expect(identity.candidateKeys[identity.candidateKeys.length - 1]).toBe('__default__');
+      expect(resolveCurrentRecallCharacterKey(groupHost)).toBe('group:g1');
+      expect(readCharacterRecallWorldbookConfig(groupHost, groupSections)).toEqual({
+        source: 'manual',
+        manualSelection: ['GroupBook'],
+      });
+
+      const characterless = {
+        getCharacterId: () => null,
+        getCurrentCharacter: () => null,
+        getChatId: () => 'mychatfile',
+      };
+      expect(resolveCurrentRecallCharacterKey(characterless)).toBe('mychatfile');
+      expect(readCharacterRecallWorldbookConfig(characterless, groupSections)).toEqual({
+        source: 'manual',
+        manualSelection: ['ChatBook'],
+      });
+    });
+  });
+
+  describe('PW-17 accurate endpoint errors (no 漏答 blame)', () => {
+    it('warning helper reports missing endpoint/model before unscored rows', () => {
+      const missingUrl = describeDecisionRecallWarning({
+        missingKey: true,
+        missingField: '接口地址',
+        providerLabel: '自定义',
+        unscoredCount: 5,
+        fixedCount: 5,
+      });
+      expect(missingUrl).toContain('还没填');
+      expect(missingUrl).toContain('接口地址');
+      expect(missingUrl).not.toContain('漏答');
+      expect(describeDecisionRecallWarning({
+        missingField: '接口地址',
+        unscoredCount: 5,
+        fixedCount: 5,
+      })).toContain('还没填');
+      const invalid = describeDecisionRecallWarning({
+        missingKey: true,
+        missingField: '接口地址',
+        endpointError: '请把密钥填写在 Key 栏，不要写进接口地址。',
+        providerLabel: '自定义',
+        unscoredCount: 5,
+        fixedCount: 5,
+      });
+      expect(invalid).toContain('接口地址无效');
+      expect(invalid).not.toContain('漏答');
+    });
+
+    it('custom provider with no url/model degrades with 还没填接口地址 warning', async () => {
+      const fetchMock = vi.fn<typeof fetch>();
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({
+          enabled: true,
+          engine: 'model',
+          mode: 'standalone',
+          provider: 'custom',
+          maxRecallCount: 2,
+          batchSize: 20,
+          concurrency: 1,
+          judgeRuns: 1,
+          maxRetries: 0,
+        }),
+        fetchFn: fetchMock,
+      });
+      const res = await service.runRecall({ userInput: 'x', catalog: manyRowsCatalog(10) });
+      expect(res.status).toBe('ok');
+      expect(res.missingField).toBe('接口地址');
+      expect(res.warning).toContain('还没填');
+      expect(res.warning).toContain('接口地址');
+      expect(res.warning).not.toContain('漏答');
+      expect(res.codes).toEqual(['AM0006', 'AM0007', 'AM0008', 'AM0009', 'AM0010']);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('custom provider with url but no model reports 还没填模型名', async () => {
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({
+          enabled: true,
+          engine: 'model',
+          mode: 'standalone',
+          provider: 'custom',
+          customUrl: 'https://example.com/decide',
+          customModel: '',
+          maxRecallCount: 2,
+          batchSize: 20,
+          concurrency: 1,
+          judgeRuns: 1,
+          maxRetries: 0,
+        }),
+        fetchFn: vi.fn<typeof fetch>(),
+      });
+      const res = await service.runRecall({ userInput: 'x', catalog: manyRowsCatalog(10) });
+      expect(res.missingField).toBe('模型名');
+      expect(res.warning).toContain('模型名');
+      expect(res.warning).not.toContain('漏答');
+    });
+
+    it('custom provider with invalid url reports 接口地址无效', async () => {
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({
+          enabled: true,
+          engine: 'model',
+          mode: 'standalone',
+          provider: 'custom',
+          customUrl: 'https://user:pass@example.com/decide',
+          customModel: 'some-model',
+          maxRecallCount: 2,
+          batchSize: 20,
+          concurrency: 1,
+          judgeRuns: 1,
+          maxRetries: 0,
+        }),
+        fetchFn: vi.fn<typeof fetch>(),
+      });
+      const res = await service.runRecall({ userInput: 'x', catalog: manyRowsCatalog(10) });
+      expect(res.missingField).toBe('接口地址');
+      expect(res.endpointError).toContain('Key 栏');
+      expect(res.warning).toContain('接口地址无效');
+      expect(res.warning).not.toContain('漏答');
+    });
+  });
+
+  describe('PW-19 plot-task warning forwarding & graceful empty block', () => {
+    const plotTask = {
+      id: 't1',
+      name: '纪要检索',
+      enabled: true,
+      extractTags: 'Recall',
+      allowEmptyTags: false,
+    };
+
+    it('empty-block helper always emits the task-tag block', () => {
+      expect(buildEmptyRecallPlotTaskResponse(plotTask)).toBe('<Recall></Recall>');
+      expect(buildEmptyRecallPlotTaskResponse({ extractTags: '' })).toBe('<recall></recall>');
+    });
+
+    it('forwards missing-key warnings to the reporter and result metadata', async () => {
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({ ...MODEL_SECTION, openrouterApiKey: '' }),
+        fetchFn: vi.fn<typeof fetch>(),
+      });
+      const warnings: string[] = [];
+      const outcome = await service.runForPlotTask(plotTask, {
+        userInput: 'x',
+        catalog: manyRowsCatalog(10),
+        reportWarning: warning => { warnings.push(warning); },
+      });
+      expect(outcome.kind).toBe('done');
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('还没填 OpenRouter Key');
+      if (outcome.kind === 'done') {
+        expect((outcome as Extract<RecallPlotTaskOutcomeEx, { readonly kind: 'done' }>).result.warning).toContain('还没填 OpenRouter Key');
+        expect(outcome.rawResponse).toContain('AM0010');
+      }
+    });
+
+    it('thrown non-abort recall errors return a safe empty block instead of throwing', async () => {
+      const throwingTable = {
+        getCatalog: () => { throw new Error('catalog exploded'); },
+      } as unknown as ITableDomain;
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({ enabled: true, engine: 'local', mode: 'plot_replace', replacePlotRecallTasks: true }),
+        tableDomain: throwingTable,
+      });
+      const warnings: string[] = [];
+      const outcome = await service.runForPlotTask(plotTask, {
+        userInput: 'x',
+        reportWarning: warning => { warnings.push(warning); },
+      });
+      expect(outcome.kind).toBe('done');
+      if (outcome.kind === 'done') {
+        expect(outcome.rawResponse).toBe('<Recall></Recall>');
+        expect(outcome.result.status).toBe('error');
+        expect((outcome as Extract<RecallPlotTaskOutcomeEx, { readonly kind: 'done' }>).warning).toContain('出错');
+        expect((outcome as Extract<RecallPlotTaskOutcomeEx, { readonly kind: 'done' }>).warning).toContain('catalog exploded');
+      }
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('catalog exploded');
+    });
+  });
+
+  describe('PW-20 totalTimeoutMs covers candidate pool & worldbook loads', () => {
+    it('hung candidate-pool provider is bounded by the run deadline', async () => {
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain(MODEL_SECTION),
+        fetchFn: decisionFetchMock().fetchMock,
+        candidatePoolProvider: () => new Promise<ReadonlySet<string>>(() => {}),
+      });
+      const startedAt = Date.now();
+      const res = await service.runRecall({
+        userInput: 'x',
+        catalog: manyRowsCatalog(10),
+        totalTimeoutMs: 40,
+      });
+      expect(Date.now() - startedAt).toBeLessThan(3000);
+      expect(res.status).toBe('ok');
+      expect(res.timedOut).toBe(true);
+      expect(res.warning).toContain('超过时限');
+      expect(res.codes).toEqual(['AM0006', 'AM0007', 'AM0008', 'AM0009', 'AM0010']);
+    });
+
+    it('hung worldbook load is bounded by the run deadline', async () => {
+      const gateway = makeAiGateway(async () => '<recall>AM0001</recall>');
+      const hangingWorldbook = {
+        collectWorldbookContext: () => new Promise(() => {}),
+      } as unknown as IWorldbookDomain;
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain({ ...MODEL_SECTION, provider: 'default_preset', maxRetries: 0 }),
+        worldbookDomain: hangingWorldbook,
+        aiGateway: gateway,
+      });
+      const startedAt = Date.now();
+      const res = await service.runRecall({
+        userInput: 'x',
+        catalog: manyRowsCatalog(10),
+        totalTimeoutMs: 50,
+      });
+      expect(Date.now() - startedAt).toBeLessThan(3000);
+      expect(res.status).toBe('ok');
+      expect(res.timedOut).toBe(true);
+      expect(res.worldbookChars).toBe(0);
+      // Fixed rows are always present; a batch voting just before the
+      // deadline may legitimately add AM0001 (partial-result preservation).
+      expect(res.codes).toContain('AM0010');
+      expect(res.codes.slice(-5)).toEqual(['AM0006', 'AM0007', 'AM0008', 'AM0009', 'AM0010']);
+    });
+  });
+
+  describe('PW-21 empty narrowed crossfire pool skips scoring', () => {
+    it('index keeping only fixed rows yields fixed rows with no scoring calls', async () => {
+      const { fetchMock, calls } = decisionFetchMock();
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain(MODEL_SECTION),
+        fetchFn: fetchMock,
+        candidatePoolProvider: () => new Set(['AM0010']),
+      });
+      const res = await service.runRecall({ userInput: 'x', catalog: manyRowsCatalog(10) });
+      expect(res.status).toBe('ok');
+      expect(res.candidateSource).toBe('crossfire_index');
+      expect(res.candidateCount).toBe(0);
+      expect(res.codes).toEqual(['AM0006', 'AM0007', 'AM0008', 'AM0009', 'AM0010']);
+      expect(calls).toHaveLength(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('explicit empty crossfire narrowing also skips scoring', async () => {
+      const { fetchMock, calls } = decisionFetchMock();
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain(MODEL_SECTION),
+        fetchFn: fetchMock,
+      });
+      const res = await service.runRecall({
+        userInput: 'x',
+        catalog: manyRowsCatalog(10),
+        candidateRowKeys: new Set<string>(),
+        candidateSource: 'crossfire_index',
+      });
+      expect(res.candidateCount).toBe(0);
+      expect(res.codes).toEqual(['AM0006', 'AM0007', 'AM0008', 'AM0009', 'AM0010']);
+      expect(calls).toHaveLength(0);
+    });
+  });
+
+  describe('PW-22 chronicle sheet priority & empty-summary model candidates', () => {
+    function multiSheetCatalog(): TableCatalog {
+      const outline = createEmptySheet({ uid: 'sheet_outline', name: '总体大纲', orderNo: 0 });
+      outline.content = [
+        ['row_id', '编码索引', '概要', '纪要'],
+        ['o1', 'OUT0001', '大纲事件', '大纲正文'],
+      ];
+      const summary = createEmptySheet({ uid: 'sheet_zongjie', name: '总结表', orderNo: 1 });
+      summary.content = [
+        ['row_id', '编码索引', '概要', '纪要'],
+        ['s1', 'SUM0001', '总结事件', '总结正文'],
+      ];
+      const chronicle = createEmptySheet({ uid: 'sheet_chronicle', name: '纪要表', orderNo: 2 });
+      chronicle.content = [
+        ['row_id', '编码索引', '概要', '纪要'],
+        ['c1', 'AM0001', '纪要事件', '纪要正文'],
+      ];
+      return {
+        mate: {
+          type: 'chatSheets',
+          version: 1,
+          updateConfigUiSentinel: -1,
+          globalInjectionConfig: {
+            readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+            wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          },
+        },
+        sheet_outline: outline,
+        sheet_zongjie: summary,
+        sheet_chronicle: chronicle,
+      };
+    }
+
+    it('picks 纪要表 over 总结表/总体大纲 regardless of order', () => {
+      const res = readChronicleRowsFromCatalog(multiSheetCatalog());
+      expect(res.error).toBeUndefined();
+      expect(res.sheetKey).toBe('sheet_chronicle');
+      expect(res.rows.map(row => row.indexCode)).toEqual(['AM0001']);
+    });
+
+    it('excludes empty-summary rows from model scoring candidates', async () => {
+      const { fetchMock, calls } = decisionFetchMock();
+      const rows: TableRow[] = [['row_id', '编码索引', '概要', '纪要', '召回标签']];
+      for (let i = 1; i <= 10; i += 1) {
+        rows.push([
+          `r${i}`,
+          `AM${String(i).padStart(4, '0')}`,
+          i === 2 ? '' : `事件概要 ${i}`,
+          `事件正文 ${i}`,
+          `标签${i}`,
+        ]);
+      }
+      const service = new RecallDomainService({
+        settings: makeSettingsDomain(MODEL_SECTION),
+        fetchFn: fetchMock,
+      });
+      const res = await service.runRecall({ userInput: 'x', catalog: makeCatalog(rows) });
+      expect(res.status).toBe('ok');
+      expect(res.candidateCount).toBe(4);
+      expect(res.codes).not.toContain('AM0002');
+      expect(calls).toHaveLength(1);
+      const questions = (calls[0]?.body['questions'] ?? {}) as Record<string, unknown>;
+      expect(Object.keys(questions)).toHaveLength(4);
+    });
+  });
+
+  describe('PW-23 unified limits & strict OpenRouter decisions filter', () => {
+    it('domain clamps match the UI/master bounds (45/10/50)', () => {
+      expect(MAX_MAX_RECALL_COUNT).toBe(45);
+      expect(MAX_CONTEXT_AI_FLOORS).toBe(10);
+      expect(MAX_RECALL_BATCH_SIZE).toBe(50);
+      const high = normalizeRecallSettings({
+        maxRecallCount: 999,
+        contextAiFloors: 999,
+        batchSize: 999,
+      });
+      expect(high.maxRecallCount).toBe(45);
+      expect(high.contextAiFloors).toBe(10);
+      expect(high.batchSize).toBe(50);
+    });
+
+    it('fetchOpenRouterDecisionModels requires output_modalities decisions and all-zero pricing for free', async () => {
+      const client = new DecisionApiClient({
+        fetchFn: vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
+          data: [
+            { id: 'no-modalities', name: 'NoModalities', pricing: { prompt: '0', completion: '0' } },
+            { id: 'empty-modalities', name: 'Empty', architecture: { output_modalities: [] }, pricing: { prompt: '0', completion: '0' } },
+            { id: 'text-only', name: 'Text', architecture: { output_modalities: ['text'] }, pricing: { prompt: '0', completion: '0' } },
+            { id: 'free-decision', name: 'FreeDecision', architecture: { output_modalities: ['decisions'] }, pricing: { prompt: '0', completion: '0' } },
+            { id: 'request-fee', name: 'RequestFee', architecture: { output_modalities: ['decisions', 'text'] }, pricing: { prompt: '0', completion: '0', request: '0.001' } },
+          ],
+        }), { status: 200 })),
+      });
+      const models = await client.fetchOpenRouterDecisionModels();
+      expect(models.map(model => model.id)).toEqual(['free-decision', 'request-fee']);
+      expect(models[0]?.free).toBe(true);
+      expect(models[1]?.free).toBe(false);
     });
   });
 });

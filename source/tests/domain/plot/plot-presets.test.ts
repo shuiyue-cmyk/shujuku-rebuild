@@ -25,7 +25,8 @@ describe('plot-presets', () => {
       expect(preset.contextTurns).toBe(3);
       expect(preset.rateMain).toBe(1);
       expect(preset.ratePersonal).toBe(1);
-      expect(preset.rateErotic).toBe(1);
+      // PW-10: master built-in time-recall default has rateErotic at 0.
+      expect(preset.rateErotic).toBe(0);
       expect(preset.rateCuckold).toBe(1);
       expect(preset.finalSystemDirective).toContain('<本轮用户输入>\n$8\n</本轮用户输入>');
       expect(preset.finalSystemDirective).toContain('[时间约束词]');

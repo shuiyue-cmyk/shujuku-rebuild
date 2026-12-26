@@ -27,7 +27,7 @@ import {
   type TableCellValue,
   type TableSheet,
 } from '../../core/table-model';
-import type { UdbV3VectorPackRef } from '../../infra/persistence/types';
+import type { UdbV3VectorMirrorRef, UdbV3VectorPackRef } from '../../infra/persistence/types';
 import type { ApiPresetConfig, IAiGateway, ISettingsDomain, AiChatMessage } from '../contracts';
 import type { IRecallDomain } from '../m4-contracts';
 import type {
@@ -40,7 +40,12 @@ import type {
   VectorSearchResult,
   VectorSyncResult,
 } from '../m5-contracts';
-import { EMBEDDING_QUERY_RETRY_MAX_CHARS, VectorHttpClient } from './embedding-rerank-client';
+import {
+  EMBEDDING_QUERY_RETRY_MAX_CHARS,
+  VectorHttpClient,
+  type VectorApiCallLogFinishEvent,
+  type VectorApiCallLogStartEvent,
+} from './embedding-rerank-client';
 import { rankHybridHits, type ChronicleDisplayFields } from './hybrid-retrieval';
 import {
   buildKeywordsQueryText,
@@ -57,6 +62,7 @@ import {
   normalizeEmbeddingEndpointKey,
   normalizeVectorMemoryConfig,
   normalizeVectorScope,
+  validateVectorMemoryConfig,
   type ExtendedVectorMemoryConfig,
 } from './vector-config';
 import {
@@ -75,6 +81,20 @@ export function getCrossfireSummaryIndexEntryComment(isolationKey?: string): str
   const normalized = String(isolationKey ?? '').trim();
   const prefix = normalized ? `ACU-[${normalized}]-` : '';
   return `${prefix}${CROSSFIRE_SUMMARY_INDEX_ENTRY_NAME}`;
+}
+
+/**
+ * Normalizes a host chat identifier for vector-chat identity comparisons
+ * (baseline `cleanChatName_ACU`): strips any path prefix and a trailing
+ * `.jsonl`/`.json` extension. Returns `''` for empty input (callers treat
+ * that as "no chat name", e.g. chat-deletion GC skips cleanup).
+ */
+export function cleanVectorChatName(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const parts = raw.split(/[\\/]/);
+  const base = parts[parts.length - 1] ?? '';
+  return base.replace(/\.jsonl$/i, '').replace(/\.json$/i, '');
 }
 
 /** Row input accepted by the crossfire exporter (search hits and recent fixed rows). */
@@ -198,12 +218,32 @@ export interface ExtractChronicleRowsOptions {
   readonly sentenceCount?: number;
 }
 
+/** Baseline (`d681465c` archive service) embedding source-text character cap. */
+export const SUMMARY_VECTOR_SOURCE_TEXT_MAX_CHARS = 1600;
+
 /**
- * Extracts chronicle rows for embedding. Default: one chunk per row whose
- * text is every non-`row_id` column labeled `列名: 值` (unchanged from
- * Wave 1). With `chunkBySentence`, the 概要+纪要 source text is split into
- * `sentenceCount`-sentence chunks (baseline archive behavior); display
- * fields （时间/地点/概要/编码） ride along on every chunk for export.
+ * Baseline (`buildSummaryVectorSourceText_ACU`) embedding source text:
+ * 概要 first (dense summary signal), then the chronicle body, joined with
+ * `\n`, capped at {@link SUMMARY_VECTOR_SOURCE_TEXT_MAX_CHARS}. Auxiliary
+ * columns （时间/地点/编码/对话/标签…) never enter the embedding text.
+ */
+export function buildSummaryVectorSourceText(summary: string, chronicleText: string): string {
+  const parts = [String(summary ?? '').trim(), String(chronicleText ?? '').trim()].filter(Boolean);
+  const combined = parts.join('\n');
+  return combined.length > SUMMARY_VECTOR_SOURCE_TEXT_MAX_CHARS
+    ? combined.slice(0, SUMMARY_VECTOR_SOURCE_TEXT_MAX_CHARS)
+    : combined;
+}
+
+/**
+ * Extracts chronicle rows for embedding (baseline `buildPreparedRows_ACU`):
+ * one chunk per row whose text is 概要 + 纪要正文 only. Rows missing their
+ * summary or index code are skipped (they cannot be indexed or exported
+ * reliably). Sheets without a 概要 column (custom chronicle-only tables)
+ * fall back to the chronicle body alone but still require an index code.
+ * With `chunkBySentence`, the source text is split into `sentenceCount`-
+ * sentence chunks; display fields （时间/地点/概要/编码） ride along on
+ * every chunk for export.
  */
 export function extractChronicleRows(
   catalog: TableCatalog,
@@ -239,21 +279,19 @@ export function extractChronicleRows(
     const rawRow = content[i];
     if (!Array.isArray(rawRow)) continue;
 
-    const parts: string[] = [];
-    for (let col = 0; col < rawRow.length; col += 1) {
-      const value = formatCellText(rawRow[col]);
-      if (!value) continue;
-      if (col === 0) continue; // skip internal row_id from semantic embedding text
-      const headerLabel = formatCellText(headerRow[col]);
-      parts.push(headerLabel ? `${headerLabel}: ${value}` : value);
-    }
-
-    const text = parts.join('\n').trim();
-    if (!text) continue;
-
-    const rawRowId = formatCellText(rawRow[0]);
+    const summaryValue = cellAt(rawRow, summaryCol);
+    const chronicleValue = chronicleCol >= 0 && chronicleCol !== summaryCol ? cellAt(rawRow, chronicleCol) : '';
     const codeValue = cellAt(rawRow, codeCol);
-    const rowKey = rawRowId || codeValue || `row_${i}`;
+    const rawRowId = formatCellText(rawRow[0]);
+    // Baseline identity: physical row_id, falling back to the index code
+    // (never the volatile row number).
+    const rowKey = rawRowId || codeValue;
+
+    const text = buildSummaryVectorSourceText(summaryValue, chronicleValue);
+    // Skip rows missing summary (when the sheet has a summary column),
+    // index code, identity, or any source text (baseline prepared-rows rule).
+    if (!rowKey || !codeValue || !text) continue;
+    if (summaryCol >= 0 && !summaryValue) continue;
     const display: ChronicleDisplayFields = {
       ...(cellAt(rawRow, timeCol) ? { timeSpan: cellAt(rawRow, timeCol) } : {}),
       ...(cellAt(rawRow, locationCol) ? { location: cellAt(rawRow, locationCol) } : {}),
@@ -262,10 +300,7 @@ export function extractChronicleRows(
     };
 
     if (options.chunkBySentence === true) {
-      const summaryValue = cellAt(rawRow, summaryCol);
-      const chronicleValue = cellAt(rawRow, chronicleCol);
-      const chunkSource = [summaryValue, chronicleValue].filter(Boolean).join('\n') || text;
-      const pieces = chunkTextBySentenceCount(chunkSource, options.sentenceCount ?? 2);
+      const pieces = chunkTextBySentenceCount(text, options.sentenceCount ?? 2);
       const effectivePieces = pieces.length > 0 ? pieces : [text];
       effectivePieces.forEach((piece, chunkIndex) => {
         rows.push({
@@ -528,6 +563,15 @@ export interface VectorDomainDeps {
   readonly recallDomain?: IRecallDomain;
   readonly host?: IHostGateway;
   readonly httpClient?: VectorHttpClient;
+  /**
+   * Forwards embedding/rerank HTTP calls to the runtime API-call-log hook.
+   * Only used when no explicit `httpClient` is injected (the composition
+   * root wires both; tests may inject the client directly instead).
+   */
+  readonly onApiCallLog?: {
+    readonly onStart?: (event: VectorApiCallLogStartEvent) => void;
+    readonly onFinish?: (event: VectorApiCallLogFinishEvent) => void;
+  };
   readonly indexStore?: VectorIndexStore;
   /** Remote/authoritative tier (e.g. ST files store); defaults to the local IndexedDB store. */
   readonly externalStore?: IExternalVectorFileStore;
@@ -582,7 +626,11 @@ export class VectorDomainService implements IVectorDomain {
     this.host = deps.host;
     this.clock = deps.clock ?? SYSTEM_CLOCK;
     this.logger = deps.logger ?? NOOP_LOGGER;
-    this.httpClient = deps.httpClient ?? new VectorHttpClient({ logger: this.logger });
+    this.httpClient = deps.httpClient ?? new VectorHttpClient({
+      logger: this.logger,
+      ...(deps.onApiCallLog?.onStart ? { onCallLogStart: deps.onApiCallLog.onStart } : {}),
+      ...(deps.onApiCallLog?.onFinish ? { onCallLogFinish: deps.onApiCallLog.onFinish } : {}),
+    });
     this.aiGateway = deps.aiGateway;
     this.keywordContextProvider = deps.keywordContextProvider;
     if (deps.indexStore) {
@@ -628,6 +676,44 @@ export class VectorDomainService implements IVectorDomain {
   }
 
   /**
+   * Hydrates a scope's chunks when the in-memory cache is empty: first the
+   * persisted pointer through the effective external store (ST remote files
+   * + IndexedDB hot cache in production), then — PW-24 — the migrated
+   * `vectorMirror` frame ref, so upgraded/copied chats reuse existing
+   * vectors instead of forcing a full re-embed. A corrupt external pointer
+   * (missing packs) only surfaces when mirror recovery also yields nothing.
+   */
+  private async hydrateScopeChunks(
+    scopeKey: string,
+    vectorMirror?: UdbV3VectorMirrorRef | null,
+  ): Promise<readonly VectorChunkRecord[]> {
+    const cached = this.indexStore.getScopeChunks(scopeKey);
+    if (cached.length > 0) return cached;
+
+    let externalError: unknown;
+    let hasExternalError = false;
+    try {
+      const loaded = await this.indexStore.loadScopeFromExternalStore(scopeKey);
+      if (loaded.length > 0) return loaded;
+    } catch (error) {
+      externalError = error;
+      hasExternalError = true;
+    }
+
+    if (vectorMirror) {
+      try {
+        const recovered = await this.indexStore.loadScopeFromMirrorRef(scopeKey, vectorMirror);
+        if (recovered.length > 0) return recovered;
+      } catch {
+        // loadScopeFromMirrorRef already fails soft; keep the external error path below.
+      }
+    }
+
+    if (hasExternalError) throw externalError;
+    return this.indexStore.getScopeChunks(scopeKey);
+  }
+
+  /**
    * Incrementally synchronizes the chronicle vector index for `(chatId, isolationKey)`.
    * Unchanged rows matching cached `textHash` reuse existing vectors without
    * re-embedding — including under `forceRebuild` (baseline identity changes
@@ -642,6 +728,8 @@ export class VectorDomainService implements IVectorDomain {
     catalog: TableCatalog;
     forceRebuild?: boolean;
     signal?: AbortSignal;
+    /** Migrated frame `vectorMirror` ref used to recover an absent local index before re-embedding (PW-24). */
+    vectorMirror?: UdbV3VectorMirrorRef | null;
   }): Promise<VectorSyncResult> {
     if (this.recallDomain?.shouldPauseVectorAutoRecall()) {
       return {
@@ -695,7 +783,7 @@ export class VectorDomainService implements IVectorDomain {
         sentenceCount: config.summaryChunkSentenceCount,
       });
       if (this.indexStore.getScopeChunks(scopeKey).length === 0) {
-        await this.indexStore.loadScopeFromExternalStore(scopeKey);
+        await this.hydrateScopeChunks(scopeKey, options.vectorMirror);
       }
       const cachedIdentity = this.indexStore.getScopeIdentity(scopeKey);
       const identityCompatible = isEmbeddingIdentityCompatible(cachedIdentity, config);
@@ -898,6 +986,8 @@ export class VectorDomainService implements IVectorDomain {
     minRows?: number;
     recentContext?: string;
     bypassDedupe?: boolean;
+    /** Migrated frame `vectorMirror` ref used to recover an absent local index before declaring `empty_index` (PW-24). */
+    vectorMirror?: UdbV3VectorMirrorRef | null;
   }): Promise<VectorSearchResult> {
     const startedAt = this.clock.now();
     const elapsed = (): number => Math.max(0, this.clock.now() - startedAt);
@@ -938,6 +1028,25 @@ export class VectorDomainService implements IVectorDomain {
       };
     }
 
+    // PW-25: an unconfigured embedding endpoint/model must never block the
+    // user's send (baseline `invalid_config` skip). Rerank pairing errors do
+    // not count here — rerank is optional and self-disables below.
+    const embeddingConfigErrors = validateVectorMemoryConfig(config)
+      .filter(message => message.includes('embedding'));
+    if (embeddingConfigErrors.length > 0) {
+      this.logger.warn(
+        '[VectorDomain] embedding config unconfigured, skipping crossfire recall:',
+        embeddingConfigErrors.join('; '),
+      );
+      return {
+        ok: true,
+        skipped: true,
+        skippedReason: 'unconfigured',
+        hits: [],
+        durationMs: elapsed(),
+      } as VectorSearchResult & { readonly skipped: boolean; readonly skippedReason: string };
+    }
+
     const query = String(options.query ?? '').trim();
     if (!query) {
       return {
@@ -950,10 +1059,7 @@ export class VectorDomainService implements IVectorDomain {
     const scopeKey = this.scopeKeyFor(options.chatId, options.isolationKey);
     let chunks: readonly VectorChunkRecord[];
     try {
-      chunks = this.indexStore.getScopeChunks(scopeKey);
-      if (chunks.length === 0) {
-        chunks = await this.indexStore.loadScopeFromExternalStore(scopeKey);
-      }
+      chunks = await this.hydrateScopeChunks(scopeKey, options.vectorMirror);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.logger.warn('[VectorDomain] search index load failed:', message);
@@ -965,11 +1071,15 @@ export class VectorDomainService implements IVectorDomain {
       };
     }
     if (chunks.length === 0) {
+      // PW-26: never-built/deleted index skips gracefully; callers must not
+      // overwrite the worldbook 纪要索引 entry with fixed rows only.
       return {
         ok: true,
+        skipped: true,
+        skippedReason: 'empty_index',
         hits: [],
         durationMs: elapsed(),
-      };
+      } as VectorSearchResult & { readonly skipped: boolean; readonly skippedReason: string };
     }
 
     // Min-rows gate BEFORE any keyword/embedding spend (baseline order).
@@ -980,10 +1090,11 @@ export class VectorDomainService implements IVectorDomain {
     if (effectiveMinRows > 0 && distinctRowCount < effectiveMinRows) {
       const skipped = {
         ok: true,
+        skipped: true,
         hits: [],
         durationMs: elapsed(),
         skippedReason: 'below_min_rows',
-      } as VectorSearchResult & { readonly skippedReason: string };
+      } as VectorSearchResult & { readonly skipped: boolean; readonly skippedReason: string };
       return skipped;
     }
 
@@ -1087,6 +1198,21 @@ export class VectorDomainService implements IVectorDomain {
         }
       }
 
+      // PW-29: incomplete rerank coverage (short or non-finite score list from
+      // a custom client) must fall back to embedding order wholesale — never
+      // mix partial rerank scores with per-hit fallbacks (the HTTP client
+      // already rejects incomplete batches; this guards injected clients).
+      const rerankCoverageComplete = rerankScores !== undefined
+        && rerankScores.length === fusedHits.length
+        && rerankScores.every(score => typeof score === 'number' && Number.isFinite(score));
+      if (rerankScores && !rerankCoverageComplete) {
+        this.logger.warn(
+          '[VectorDomain] Rerank returned incomplete coverage, falling back to hybrid ranking:',
+          `expected ${fusedHits.length}, received ${rerankScores.length}`,
+        );
+        rerankScores = undefined;
+      }
+
       if (rerankScores) {
         const reranked = fusedHits
           .map((hit, index) => {
@@ -1135,8 +1261,25 @@ export class VectorDomainService implements IVectorDomain {
     return this.indexStore.getScopeChunks(this.scopeKeyFor(chatId, isolationKey));
   }
 
-  async hydrateScope(chatId: string, isolationKey: string): Promise<readonly VectorChunkRecord[]> {
-    return this.indexStore.loadScopeFromExternalStore(this.scopeKeyFor(chatId, isolationKey));
+  async hydrateScope(
+    chatId: string,
+    isolationKey: string,
+    vectorMirror?: UdbV3VectorMirrorRef | null,
+  ): Promise<readonly VectorChunkRecord[]> {
+    return this.hydrateScopeChunks(this.scopeKeyFor(chatId, isolationKey), vectorMirror);
+  }
+
+  /**
+   * PW-24: recovers a scope from a migrated `vectorMirror` frame ref (its
+   * manifest + content-addressed packs through the external ST/IDB store).
+   * Returns `[]` when recovery is impossible so callers can re-embed.
+   */
+  async recoverScopeFromMirrorRef(
+    chatId: string,
+    isolationKey: string,
+    vectorMirror: UdbV3VectorMirrorRef,
+  ): Promise<readonly VectorChunkRecord[]> {
+    return this.indexStore.loadScopeFromMirrorRef(this.scopeKeyFor(chatId, isolationKey), vectorMirror);
   }
 
   /** Real persisted-state inspection for the status/health panel (Wave 3). */
@@ -1169,6 +1312,82 @@ export class VectorDomainService implements IVectorDomain {
   /** Deletes the persisted index for the scope (pointer, manifest, unreferenced packs). */
   async deleteScopeIndex(chatId: string, isolationKey: string): Promise<boolean> {
     return this.indexStore.deleteScope(this.scopeKeyFor(chatId, isolationKey));
+  }
+
+  /**
+   * PR-13 chat-deletion GC: deletes the persisted + in-memory vector index
+   * for a chat across ALL isolation slots (settings-known isolation codes,
+   * caller-supplied keys, and every scope this store knows about for the
+   * chat), instead of only the active isolation. The chat name is
+   * normalized (path/` .jsonl` stripped) before matching. Returns `false`
+   * when any targeted scope failed to delete.
+   */
+  async deleteChatIndexEverywhere(
+    chatId: string,
+    isolationKeys?: readonly string[],
+  ): Promise<boolean> {
+    const chatKey = cleanVectorChatName(chatId);
+    if (!chatKey) return true;
+
+    const keys = new Set<string>();
+    for (const key of isolationKeys ?? []) keys.add(String(key ?? ''));
+    try {
+      const snapshot = this.settings?.getSnapshot();
+      if (snapshot) {
+        keys.add(snapshot.activeIsolationCode);
+        for (const code of snapshot.globalMeta.isolationCodeList ?? []) keys.add(code);
+        for (const code of Object.keys(snapshot.profiles ?? {})) keys.add(code);
+      }
+    } catch {
+      // Settings unreadable: caller-supplied + store-known scopes still clean up.
+    }
+    keys.add('');
+
+    let allOk = true;
+    const deletedScopeKeys = new Set<string>();
+    try {
+      const byChat = await this.indexStore.deleteScopesForChatKey(chatKey);
+      for (const scopeKey of byChat.deletedScopeKeys) deletedScopeKeys.add(scopeKey);
+      if (!byChat.ok) allOk = false;
+    } catch (error) {
+      allOk = false;
+      this.logger.warn(
+        '[VectorDomain] deleteChatIndexEverywhere store scan failed:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+
+    for (const isolationKey of keys) {
+      const scopeKey = this.scopeKeyFor(chatKey, isolationKey);
+      if (deletedScopeKeys.has(scopeKey)) continue;
+      // Only delete persisted state that actually exists for this slot:
+      // deleting a never-built scope is a no-op success, and avoids
+      // spurious ST-delete failures for scopes that were never created.
+      const known = this.indexStore.listKnownScopeKeys().includes(scopeKey)
+        || this.indexStore.getScopeChunks(scopeKey).length > 0
+        || this.indexStore.getPackRefs(scopeKey).length > 0;
+      if (!known) {
+        // Still attempt the persisted delete when the store may hold a
+        // not-yet-loaded scope for this exact slot: deleteScope is
+        // restart-safe (reads the pointer first) and idempotent for
+        // local tiers; only skip when a remote ST tier reports failure
+        // for a pointer that provably never existed is indistinguishable,
+        // so we attempt it and ignore a false return for unknown scopes.
+        const deleted = await this.indexStore.deleteScope(scopeKey);
+        if (!deleted) {
+          this.logger.debug?.(
+            `[VectorDomain] deleteChatIndexEverywhere: no persisted index deleted for scope "${scopeKey}" (may not exist).`,
+          );
+        }
+        continue;
+      }
+      const deleted = await this.indexStore.deleteScope(scopeKey);
+      if (!deleted) allOk = false;
+    }
+
+    // A deduped search result for the deleted chat must never be served again.
+    this.lastSearchDedupe = null;
+    return allOk;
   }
 
   private readZeroTkOccupyMode(): boolean {

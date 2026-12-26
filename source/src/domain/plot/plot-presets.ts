@@ -6,7 +6,7 @@
  */
 
 import type { PlotPresetConfig, PlotPromptSegment, PlotTaskConfig } from '../m4-contracts';
-import { parseTagList } from './plot-tag-utils';
+import { normalizePlotPromptRole, parseTagList } from './plot-tag-utils';
 
 /**
  * Lossless prompt-segment view: canonical `role`/`content` plus every extra
@@ -471,9 +471,29 @@ function isLegacyTimeRecallTail(segment: unknown): boolean {
   if (!isPlainObject(segment)) return false;
   const role = typeof segment['role'] === 'string' ? segment['role'].toLowerCase() : '';
   const content = segment['content'];
-  return role === 'assistant'
+  return (role === 'assistant' || role === 'ai')
     && (content === LEGACY_TIME_RECALL_TAIL_CONTENT || content === USER_PREFILL_CONTENT)
     && !segment['mainSlot'] && !segment['isMain'] && !segment['isMain2'];
+}
+
+/**
+ * Pristine-built-in fingerprint (master `matchesDefaultGroup_ACU` adapted to
+ * this schema): the group has exactly the built-in time-recall segment count
+ * and every non-tail segment matches the default `role`+`content` verbatim
+ * (segment metadata such as `deletable` is not part of the fingerprint). A
+ * group the user rewrote in any segment is NOT pristine and must never be
+ * auto-rewritten (PW-12).
+ */
+export function isPristineTimeRecallPromptGroup(group: readonly PlotPromptSegmentLike[]): boolean {
+  const reference = DEFAULT_TIME_RECALL_PROMPT_GROUP;
+  if (group.length < 2 || group.length !== reference.length) return false;
+  for (let i = 0; i < group.length - 1; i += 1) {
+    const segment = group[i]!;
+    const expected = reference[i]!;
+    if (segment.content !== expected.content) return false;
+    if (normalizePlotPromptRole(segment.role) !== normalizePlotPromptRole(expected.role)) return false;
+  }
+  return true;
 }
 
 function isUpgradedTimeRecallTail(segment: unknown): boolean {
@@ -487,8 +507,12 @@ function isUpgradedTimeRecallTail(segment: unknown): boolean {
  * prefill (`USER_PREFILL_CONTENT`), preserving every other segment and all
  * trailing-segment metadata. Returns `null` when nothing needs upgrading
  * (already-upgraded tail, non-legacy tail, or empty group) so callers stay
- * idempotent. The exact legacy tail text is time-recall-specific, so a tail
- * match is sufficient in this schema (`tasks[].promptGroup`).
+ * idempotent.
+ *
+ * PW-12 scope restriction (master parity): only a PRISTINE built-in
+ * time-recall group (see {@link isPristineTimeRecallPromptGroup}) is
+ * auto-upgraded. A customized user promptGroup that merely ends with the
+ * legacy tail text is left exactly as authored.
  */
 export function upgradeTimeRecallPromptGroup(
   group: readonly PlotPromptSegmentLike[],
@@ -496,6 +520,7 @@ export function upgradeTimeRecallPromptGroup(
   if (group.length === 0) return null;
   const tail = group[group.length - 1];
   if (!tail || isUpgradedTimeRecallTail(tail) || !isLegacyTimeRecallTail(tail)) return null;
+  if (!isPristineTimeRecallPromptGroup(group)) return null;
   return [...group.slice(0, -1), { ...tail, role: 'user', content: USER_PREFILL_CONTENT }];
 }
 
@@ -576,9 +601,9 @@ function normalizePromptGroup(rawGroup: unknown): PlotPromptSegmentLike[] | unde
       || item['isMain2'] === true
       || item['deletable'] === false;
     if (!content.trim() && !hasSlotMarker) continue;
-    const rawRole = typeof item['role'] === 'string' ? item['role'].trim().toLowerCase() : 'user';
-    const role: PlotPromptSegment['role'] =
-      rawRole === 'system' ? 'system' : rawRole === 'assistant' ? 'assistant' : 'user';
+    // Master role normalization (PW-12): legacy `AI` becomes `assistant`,
+    // never `user`; only genuinely unknown roles fall back to `user`.
+    const role: PlotPromptSegment['role'] = normalizePlotPromptRole(item['role']);
     // Lossless: keep deletable/mainSlot/isMain/isMain2 and any other extras.
     const extras = collectUnknownExtras(item, PROMPT_SEGMENT_KNOWN_KEYS);
     segments.push({ ...extras, role, content } as PlotPromptSegmentLike);
@@ -634,7 +659,8 @@ function serializeRulesField(raw: unknown): string | undefined {
  * Creates the built-in "时间召回" preset ported from `d681465c:defaults-json.js`
  * with full multi-segment `promptGroup` (trailing segment is the `user`
  * prefill `USER_PREFILL_CONTENT`, upgraded from the legacy assistant tail),
- * `finalSystemDirective`, `contextTurns: 3`, `rateMain..rateCuckold: 1`, and `maxRetries: 3`.
+ * `finalSystemDirective`, `contextTurns: 3`, rates `1/1/0/1`
+ * (`rateErotic: 0` master default), and `maxRetries: 3`.
  */
 export function createBuiltinTimeRecallPreset(): PlotPresetConfig {
   const promptGroupCopy = DEFAULT_TIME_RECALL_PROMPT_GROUP.map(seg => ({ ...seg }));
@@ -648,7 +674,9 @@ export function createBuiltinTimeRecallPreset(): PlotPresetConfig {
     recallCount: DEFAULT_PLOT_RECALL_COUNT,
     rateMain: 1,
     ratePersonal: 1,
-    rateErotic: 1,
+    // Master default (`DEFAULT_PLOT_SETTINGS_ACU.rateErotic`, PW-10): the
+    // built-in time-recall preset ships with the erotic rate at 0.
+    rateErotic: 0,
     rateCuckold: 1,
     finalSystemDirective: DEFAULT_TIME_RECALL_FINAL_SYSTEM_DIRECTIVE,
     contextExcludeRules: JSON.stringify(DEFAULT_TIME_RECALL_CONTEXT_EXCLUDE_RULES),

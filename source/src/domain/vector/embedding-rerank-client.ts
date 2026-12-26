@@ -9,7 +9,20 @@
 import { NOOP_LOGGER, type Logger } from '../../core/contracts';
 import type { VectorMemoryConfig } from '../m5-contracts';
 
-export const DEFAULT_VECTOR_HTTP_TIMEOUT_MS = 30_000;
+/** Baseline (`d681465c` `vector-embedding-gateway`) embedding request timeout. */
+export const DEFAULT_VECTOR_HTTP_TIMEOUT_MS = 45_000;
+/** Baseline (`d681465c` `vector-rerank-gateway`) rerank request timeout (separate from embedding). */
+export const DEFAULT_RERANK_HTTP_TIMEOUT_MS = 30_000;
+/** Baseline embedding gateway retry ceiling: 1 initial attempt + 1 fast retry. */
+export const VECTOR_EMBEDDING_MAX_ATTEMPTS = 2;
+/** Baseline cap on the wait before an embedding retry (honors `Retry-After`). */
+export const VECTOR_EMBEDDING_RETRY_WAIT_MAX_MS = 5_000;
+/** Default wait before an embedding retry when the provider sends no `Retry-After`. */
+export const DEFAULT_VECTOR_EMBEDDING_RETRY_DELAY_MS = 1_000;
+/** Baseline rerank per-document character cap (`VECTOR_RERANK_DOCUMENT_MAX_CHARS_ACU`). */
+export const RERANK_DOCUMENT_MAX_CHARS = 2000;
+/** Baseline rerank batch concurrency (`VECTOR_RERANK_BATCH_CONCURRENCY_ACU`). */
+export const RERANK_BATCH_CONCURRENCY = 4;
 
 /**
  * Baseline (`d681465c` `vector-cross-origin-error.ts`) query retry ceiling:
@@ -192,10 +205,48 @@ export function coerceVectorArray(raw: Float32Array | readonly number[] | string
 
 // ─── HTTP Client Helpers ────────────────────────────────────────────────────
 
+export type VectorApiCallKind = 'embedding' | 'rerank';
+
+/** Start event forwarded to the runtime API-call-log hook (baseline gateway parity). */
+export interface VectorApiCallLogStartEvent {
+  readonly logId: string;
+  readonly channel: 'direct';
+  readonly kind: VectorApiCallKind;
+  readonly source: string;
+  readonly presetName: string;
+  readonly format: string;
+  readonly stream: boolean;
+  readonly method: 'POST';
+  readonly url: string;
+  readonly model: string;
+  readonly requestHeaders: Readonly<Record<string, string>>;
+  readonly requestMessages: readonly { readonly role: string; readonly content: string }[];
+  readonly requestBody?: unknown;
+}
+
+/** Finish event forwarded to the runtime API-call-log hook (baseline gateway parity). */
+export interface VectorApiCallLogFinishEvent {
+  readonly logId: string;
+  readonly status: 'success' | 'error' | 'aborted';
+  readonly httpStatus?: number;
+  readonly responseText?: string;
+  readonly responseRawText?: string;
+  readonly error?: string;
+  readonly durationMs: number;
+}
+
 export interface VectorHttpClientOptions {
   readonly fetchFn?: typeof fetch;
+  /** Embedding request timeout; defaults to {@link DEFAULT_VECTOR_HTTP_TIMEOUT_MS} (45s). */
   readonly timeoutMs?: number;
+  /** Rerank request timeout; defaults to {@link DEFAULT_RERANK_HTTP_TIMEOUT_MS} (30s) unless `timeoutMs` is set explicitly. */
+  readonly rerankTimeoutMs?: number;
+  /** Wait before the single embedding retry when no `Retry-After` header is present. */
+  readonly retryDelayMs?: number;
   readonly logger?: Logger;
+  /** Forwards embedding/rerank HTTP calls to the runtime API Call Log (bootstrap-wired). */
+  readonly onCallLogStart?: (event: VectorApiCallLogStartEvent) => void;
+  readonly onCallLogFinish?: (event: VectorApiCallLogFinishEvent) => void;
 }
 
 /** Archive batching budgets for `embedTexts` (see `summaryIndexArchive*` config fields). */
@@ -245,6 +296,45 @@ function buildAuthHeaders(apiKey: string): Record<string, string> {
   return headers;
 }
 
+/** Parses a `Retry-After` header (seconds or HTTP-date) into ms; `null` when absent/unparseable. */
+function parseRetryAfterMs(headers: Headers | undefined): number | null {
+  let raw: string | null = null;
+  try {
+    raw = typeof headers?.get === 'function' ? headers.get('Retry-After') : null;
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : null;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? Math.max(0, parsed - Date.now()) : null;
+}
+
+/** Baseline retryable HTTP shapes for embedding calls: 408/429/5xx (never other 4xx). */
+function isRetryableVectorHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    setTimeout(resolve, ms);
+  });
+}
+
+interface VectorPostJsonOptions {
+  readonly kind: VectorApiCallKind;
+  readonly model: string;
+  readonly source: string;
+  readonly timeoutMs: number;
+  readonly allowRetry: boolean;
+  readonly summarize?: (payload: unknown) => string | undefined;
+}
+
 // ─── VectorHttpClient ───────────────────────────────────────────────────────
 
 /**
@@ -254,15 +344,54 @@ function buildAuthHeaders(apiKey: string): Record<string, string> {
 export class VectorHttpClient {
   private readonly fetchFn: typeof fetch | undefined;
   private readonly timeoutMs: number;
+  private readonly rerankTimeoutMs: number;
+  private readonly retryDelayMs: number;
   private readonly logger: Logger;
+  private readonly onCallLogStart: ((event: VectorApiCallLogStartEvent) => void) | undefined;
+  private readonly onCallLogFinish: ((event: VectorApiCallLogFinishEvent) => void) | undefined;
+  private callLogSequence = 0;
 
   constructor(options: VectorHttpClientOptions = {}) {
     this.fetchFn = options.fetchFn;
-    this.timeoutMs =
+    const explicitTimeout =
       typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
         ? Math.floor(options.timeoutMs)
-        : DEFAULT_VECTOR_HTTP_TIMEOUT_MS;
+        : undefined;
+    this.timeoutMs = explicitTimeout ?? DEFAULT_VECTOR_HTTP_TIMEOUT_MS;
+    this.rerankTimeoutMs =
+      typeof options.rerankTimeoutMs === 'number' && Number.isFinite(options.rerankTimeoutMs) && options.rerankTimeoutMs > 0
+        ? Math.floor(options.rerankTimeoutMs)
+        : (explicitTimeout ?? DEFAULT_RERANK_HTTP_TIMEOUT_MS);
+    this.retryDelayMs =
+      typeof options.retryDelayMs === 'number' && Number.isFinite(options.retryDelayMs) && options.retryDelayMs >= 0
+        ? Math.floor(options.retryDelayMs)
+        : DEFAULT_VECTOR_EMBEDDING_RETRY_DELAY_MS;
     this.logger = options.logger ?? NOOP_LOGGER;
+    this.onCallLogStart = options.onCallLogStart;
+    this.onCallLogFinish = options.onCallLogFinish;
+  }
+
+  private emitCallLogStart(event: VectorApiCallLogStartEvent): void {
+    if (!this.onCallLogStart) return;
+    try {
+      this.onCallLogStart(event);
+    } catch {
+      // Isolate external log observer failures (baseline gateway parity).
+    }
+  }
+
+  private emitCallLogFinish(event: VectorApiCallLogFinishEvent): void {
+    if (!this.onCallLogFinish) return;
+    try {
+      this.onCallLogFinish(event);
+    } catch {
+      // Isolate external log observer failures (baseline gateway parity).
+    }
+  }
+
+  private nextCallLogId(kind: VectorApiCallKind): string {
+    this.callLogSequence += 1;
+    return `vector-${kind}-${Date.now()}-${this.callLogSequence}`;
   }
 
   /**
@@ -339,7 +468,14 @@ export class VectorHttpClient {
       if (signal?.aborted) {
         throw createAbortError();
       }
-      const payload = await this.postJson(url, headers, { model, input: batch.texts }, signal);
+      const payload = await this.postJson(url, headers, { model, input: batch.texts }, signal, {
+        kind: 'embedding',
+        model,
+        source: '向量化',
+        timeoutMs: this.timeoutMs,
+        allowRetry: true,
+        summarize: payload => summarizeEmbeddingPayload(payload),
+      });
       const batchVectors = parseEmbeddingBatchResponse(payload, batch.texts.length);
       for (let i = 0; i < batchVectors.length; i += 1) {
         const vector = batchVectors[i];
@@ -380,6 +516,13 @@ export class VectorHttpClient {
   /**
    * Requests rerank relevance scores for `documents` against `query`, batching
    * by `config.rerankBatchSize` and mapping results back to original document order.
+   *
+   * Baseline (`d681465c` `vector-rerank-gateway`) semantics: each document is
+   * trimmed and truncated to {@link RERANK_DOCUMENT_MAX_CHARS}, batches run in
+   * waves of up to {@link RERANK_BATCH_CONCURRENCY} concurrent requests, and
+   * any batch failure — including incomplete score coverage (e.g. a provider
+   * truncating via `top_n`) — rejects the whole call so the caller falls back
+   * to embedding order instead of mixing partial rerank scores with zeros.
    */
   async rerankDocuments(
     query: string,
@@ -402,135 +545,262 @@ export class VectorHttpClient {
 
     const batchSize = Math.max(1, Math.floor(config.rerankBatchSize || 1));
     const headers = buildAuthHeaders(config.rerankApiKey);
-    const allScores: number[] = [];
+    const rerankInstruction = config.rerankInstruction?.trim() ?? '';
+    const truncatedDocuments = documents.map(doc => String(doc ?? '').trim().slice(0, RERANK_DOCUMENT_MAX_CHARS));
 
-    for (let start = 0; start < documents.length; start += batchSize) {
+    interface RerankBatch {
+      readonly offset: number;
+      readonly documents: readonly string[];
+    }
+    const batches: RerankBatch[] = [];
+    for (let offset = 0; offset < truncatedDocuments.length; offset += batchSize) {
+      batches.push({ offset, documents: truncatedDocuments.slice(offset, offset + batchSize) });
+    }
+
+    const allScores: number[] = new Array<number>(truncatedDocuments.length).fill(0);
+    for (let round = 0; round < batches.length; round += RERANK_BATCH_CONCURRENCY) {
       if (signal?.aborted) {
         throw createAbortError();
       }
-      const batch = documents.slice(start, start + batchSize);
-      const rerankInstruction = config.rerankInstruction?.trim() ?? '';
-      const requestBody: Record<string, unknown> = {
-        model,
-        query,
-        documents: batch,
-        top_n: batch.length,
-        ...(rerankInstruction ? { instruction: rerankInstruction } : {}),
-      };
-      const payload = await this.postJson(
-        url,
-        headers,
-        requestBody,
-        signal,
-      );
-      const batchScores = parseRerankBatchResponse(payload, batch.length);
-      for (const score of batchScores) {
-        allScores.push(score);
-      }
+      const wave = batches.slice(round, round + RERANK_BATCH_CONCURRENCY);
+      const waveScores = await Promise.all(wave.map(async batch => {
+        if (signal?.aborted) {
+          throw createAbortError();
+        }
+        const requestBody: Record<string, unknown> = {
+          model,
+          query,
+          documents: batch.documents,
+          top_n: batch.documents.length,
+          ...(rerankInstruction ? { instruction: rerankInstruction } : {}),
+        };
+        const payload = await this.postJson(url, headers, requestBody, signal, {
+          kind: 'rerank',
+          model,
+          source: '向量重排',
+          timeoutMs: this.rerankTimeoutMs,
+          allowRetry: false,
+          summarize: payload => summarizeRerankPayload(payload),
+        });
+        return parseRerankBatchResponse(payload, batch.documents.length);
+      }));
+      wave.forEach((batch, waveIndex) => {
+        const batchScores = waveScores[waveIndex] ?? [];
+        batchScores.forEach((score, index) => {
+          allScores[batch.offset + index] = score;
+        });
+      });
     }
 
     return allScores;
   }
 
+  /**
+   * POSTs JSON with baseline gateway semantics: per-attempt API-call logging,
+   * a watchdog covering fetch + body consumption, and (embedding only) one
+   * bounded fast retry on 408/429/5xx/timeout/network failures honoring
+   * `Retry-After` (capped at {@link VECTOR_EMBEDDING_RETRY_WAIT_MAX_MS}).
+   * Credential/request/contract failures are never retried.
+   */
   private async postJson(
     url: string,
     headers: Record<string, string>,
     body: unknown,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    options: VectorPostJsonOptions,
   ): Promise<unknown> {
     const fetchImpl = this.fetchFn ?? (typeof fetch === 'function' ? fetch : undefined);
     if (!fetchImpl) {
       throw new Error('No fetch implementation available for VectorHttpClient');
     }
 
-    const controller = new AbortController();
-    let timedOut = false;
+    const maxAttempts = options.allowRetry ? VECTOR_EMBEDDING_MAX_ATTEMPTS : 1;
+    let lastError: Error | undefined;
 
-    const onCallerAbort = (): void => {
-      controller.abort();
-    };
-    if (signal) {
-      if (signal.aborted) {
-        throw createAbortError();
-      }
-      signal.addEventListener('abort', onCallerAbort, { once: true });
-    }
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, this.timeoutMs);
-
-    try {
-      const response = await fetchImpl(url, {
-        method: 'POST',
-        credentials: 'omit',
-        redirect: 'error',
-        headers,
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        let detail = '';
-        try {
-          detail = (await response.text()).slice(0, 300);
-        } catch {
-          detail = '';
-        }
-        const suffix = detail ? `: ${detail}` : '';
-        throw new Error(`Vector HTTP request failed (${response.status} ${response.statusText})${suffix}`);
-      }
-
-      return await response.json();
-    } catch (error) {
-      if (timedOut) {
-        this.logger.warn('[VectorHttpClient] Request timed out:', url);
-        throw new Error(`Vector HTTP request timed out after ${this.timeoutMs}ms`);
-      }
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (signal?.aborted) {
         throw createAbortError();
       }
-      if (error instanceof TypeError) {
-        if (isCrossOriginFetchRejection(error)) {
-          throw new Error(
-            `向量/重排接口请求失败：${url}。${VECTOR_CROSS_ORIGIN_FAILURE_HINT}（原始错误：${error.message}）`,
-          );
-        }
-        throw new Error(
-          `向量/重排接口网络请求失败（网络不可达或地址错误）：${url}（原始错误：${error.message}）`,
-        );
-      }
-      throw error;
-    } finally {
-      clearTimeout(timer);
+      const logId = this.nextCallLogId(options.kind);
+      const startedAt = Date.now();
+      this.emitCallLogStart({
+        logId,
+        channel: 'direct',
+        kind: options.kind,
+        source: options.source,
+        presetName: '',
+        format: '',
+        stream: false,
+        method: 'POST',
+        url,
+        model: options.model,
+        requestHeaders: headers,
+        requestMessages: [],
+        requestBody: body,
+      });
+
+      const controller = new AbortController();
+      let timedOut = false;
+      let finishEmitted = false;
+      const emitFinish = (event: Omit<VectorApiCallLogFinishEvent, 'logId' | 'durationMs'>): void => {
+        if (finishEmitted) return;
+        finishEmitted = true;
+        this.emitCallLogFinish({ ...event, logId, durationMs: Date.now() - startedAt });
+      };
+      const waitBeforeRetry = async (retryAfterMs: number | null): Promise<void> => {
+        const waitMs = retryAfterMs !== null
+          ? Math.max(0, Math.min(retryAfterMs, VECTOR_EMBEDDING_RETRY_WAIT_MAX_MS))
+          : this.retryDelayMs;
+        await sleepMs(waitMs);
+      };
+
+      const onCallerAbort = (): void => {
+        controller.abort();
+      };
       if (signal) {
-        signal.removeEventListener('abort', onCallerAbort);
+        signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, options.timeoutMs);
+
+      try {
+        const response = await fetchImpl(url, {
+          method: 'POST',
+          credentials: 'omit',
+          redirect: 'error',
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          let detail = '';
+          try {
+            detail = (await response.text()).slice(0, 300);
+          } catch {
+            detail = '';
+          }
+          const suffix = detail ? `: ${detail}` : '';
+          const message = `Vector HTTP request failed (${response.status} ${response.statusText})${suffix}`;
+          emitFinish({
+            status: 'error',
+            httpStatus: response.status,
+            ...(detail ? { responseRawText: detail } : {}),
+            error: message,
+          });
+          lastError = new Error(message);
+          if (
+            attempt < maxAttempts
+            && !signal?.aborted
+            && isRetryableVectorHttpStatus(response.status)
+          ) {
+            await waitBeforeRetry(parseRetryAfterMs(response.headers));
+            continue;
+          }
+          throw lastError;
+        }
+
+        const payload: unknown = await response.json();
+        const summary = options.summarize?.(payload);
+        emitFinish({
+          status: 'success',
+          httpStatus: response.status,
+          ...(summary ? { responseText: summary, responseRawText: summary } : {}),
+        });
+        return payload;
+      } catch (error) {
+        if (error === lastError && lastError !== undefined && finishEmitted) {
+          // HTTP failure already logged above; retry decision was made there.
+          throw error;
+        }
+        if (timedOut) {
+          this.logger.warn('[VectorHttpClient] Request timed out:', url);
+          const message = `Vector HTTP request timed out after ${options.timeoutMs}ms`;
+          emitFinish({ status: 'error', error: message });
+          lastError = new Error(message);
+          if (attempt < maxAttempts && !signal?.aborted) {
+            await waitBeforeRetry(null);
+            continue;
+          }
+          throw lastError;
+        }
+        if (signal?.aborted) {
+          emitFinish({ status: 'aborted', error: 'Operation aborted' });
+          throw createAbortError();
+        }
+        if (error instanceof TypeError) {
+          const message = isCrossOriginFetchRejection(error)
+            ? `向量/重排接口请求失败：${url}。${VECTOR_CROSS_ORIGIN_FAILURE_HINT}（原始错误：${error.message}）`
+            : `向量/重排接口网络请求失败（网络不可达或地址错误）：${url}（原始错误：${error.message}）`;
+          emitFinish({ status: 'error', error: message });
+          lastError = new Error(message);
+          if (attempt < maxAttempts) {
+            await waitBeforeRetry(null);
+            continue;
+          }
+          throw lastError;
+        }
+        emitFinish({
+          status: 'error',
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        if (signal) {
+          signal.removeEventListener('abort', onCallerAbort);
+        }
       }
     }
+
+    throw lastError ?? new Error('Vector HTTP request failed');
   }
 }
 
 // ─── Response Parsers ───────────────────────────────────────────────────────
 
+/** Baseline (`{embeddings}`) summary line for API-call logging; never throws. */
+function summarizeEmbeddingPayload(payload: unknown): string | undefined {
+  if (!isRecord(payload)) return undefined;
+  const data = Array.isArray(payload['data']) ? payload['data'] : Array.isArray(payload['embeddings']) ? payload['embeddings'] : null;
+  if (!data) return undefined;
+  let dimension = 0;
+  const first: unknown = data[0];
+  const rawVector = isRawVectorCandidate(first) ? first : isRecord(first) ? first['embedding'] : undefined;
+  if (Array.isArray(rawVector)) dimension = rawVector.length;
+  else if (rawVector instanceof Float32Array) dimension = rawVector.length;
+  return dimension > 0 ? `返回 ${data.length} 条向量（维度 ${dimension}）` : `返回 ${data.length} 条向量`;
+}
+
+/** Baseline rerank summary line for API-call logging; never throws. */
+function summarizeRerankPayload(payload: unknown): string | undefined {
+  const results = extractRerankResultItems(payload);
+  return results ? `返回 ${results.length} 条重排评分` : undefined;
+}
+
 function parseEmbeddingBatchResponse(payload: unknown, expectedCount: number): Float32Array[] {
-  if (!isRecord(payload) || !Array.isArray(payload['data'])) {
+  // Baseline compatibility: accept OpenAI `{data:[...]}` and `{embeddings:[...]}`
+  // envelopes, plus bare-vector items (`item.embedding ?? item` in master).
+  const data = isRecord(payload) && Array.isArray(payload['data'])
+    ? payload['data']
+    : isRecord(payload) && Array.isArray(payload['embeddings'])
+      ? payload['embeddings']
+      : null;
+  if (!data) {
     throw new Error('Invalid embeddings response: missing data array');
   }
 
-  const data = payload['data'];
   const ordered: Array<Float32Array | undefined> = new Array<Float32Array | undefined>(expectedCount);
 
   for (let i = 0; i < data.length; i += 1) {
-    const item = data[i];
-    if (!isRecord(item)) {
-      throw new Error(`Invalid embeddings response item at position ${i}`);
-    }
-    const rawEmbedding = item['embedding'];
+    const item: unknown = data[i];
+    const rawEmbedding: unknown = isRawVectorCandidate(item) ? item : isRecord(item) ? item['embedding'] : undefined;
     if (!isRawVectorCandidate(rawEmbedding)) {
       throw new Error(`Invalid embedding vector at position ${i}`);
     }
-    const rawIndex = item['index'];
+    const rawIndex = isRecord(item) ? item['index'] : undefined;
     const targetIndex =
       typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < expectedCount
         ? rawIndex
@@ -552,26 +822,55 @@ function parseEmbeddingBatchResponse(payload: unknown, expectedCount: number): F
   return finalVectors;
 }
 
+/** Rerank result-list locations accepted by baseline providers (`results`, `data.results`, `data`). */
+function extractRerankResultItems(payload: unknown): readonly unknown[] | null {
+  if (!isRecord(payload)) return null;
+  if (Array.isArray(payload['results'])) return payload['results'];
+  const data: unknown = payload['data'];
+  if (isRecord(data) && Array.isArray(data['results'])) return data['results'];
+  if (Array.isArray(data)) return data;
+  return null;
+}
+
 function parseRerankBatchResponse(payload: unknown, expectedCount: number): number[] {
-  if (!isRecord(payload) || !Array.isArray(payload['results'])) {
+  const results = extractRerankResultItems(payload);
+  if (!results) {
     throw new Error('Invalid rerank response: missing results array');
   }
 
-  const scores = new Array<number>(expectedCount).fill(0);
-  const results = payload['results'];
-
+  const covered = new Map<number, number>();
   for (let i = 0; i < results.length; i += 1) {
-    const item = results[i];
+    const item: unknown = results[i];
     if (!isRecord(item)) continue;
-    const rawIndex = item['index'];
-    if (typeof rawIndex !== 'number' || !Number.isInteger(rawIndex) || rawIndex < 0 || rawIndex >= expectedCount) {
-      continue;
-    }
-    const rawScore = item['relevance_score'] !== undefined ? item['relevance_score'] : item['score'];
-    if (typeof rawScore === 'number' && Number.isFinite(rawScore)) {
-      scores[rawIndex] = rawScore;
-    }
+    // Baseline aliases: index ?? document_index ?? documentIndex (position fallback);
+    // relevance_score ?? relevanceScore ?? score ?? rerank_score.
+    const rawIndex = item['index'] ?? item['document_index'] ?? item['documentIndex'];
+    const index = rawIndex !== undefined && rawIndex !== null && Number.isFinite(Number(rawIndex))
+      ? Math.floor(Number(rawIndex))
+      : i;
+    if (!Number.isInteger(index) || index < 0 || index >= expectedCount) continue;
+    const rawScore = item['relevance_score'] ?? item['relevanceScore'] ?? item['score'] ?? item['rerank_score'];
+    if (rawScore === undefined || rawScore === null) continue;
+    const score = Number(rawScore);
+    if (Number.isFinite(score)) covered.set(index, score);
   }
 
+  // Baseline `createRerankScores_ACU` coverage guard: providers may truncate via
+  // `top_n`; partial coverage must reject the whole batch (caller falls back to
+  // embedding order) instead of silently scoring missing documents as 0.
+  if (covered.size !== expectedCount) {
+    throw new Error(
+      `Incomplete rerank response: expected ${expectedCount} scores, received ${covered.size} (可能被供应商 top_n 截断)，回退整批 embedding 排序。`,
+    );
+  }
+
+  const scores = new Array<number>(expectedCount);
+  for (let i = 0; i < expectedCount; i += 1) {
+    const score = covered.get(i);
+    if (score === undefined) {
+      throw new Error(`Incomplete rerank response: expected ${expectedCount} scores, received ${covered.size} (可能被供应商 top_n 截断)，回退整批 embedding 排序。`);
+    }
+    scores[i] = score;
+  }
   return scores;
 }

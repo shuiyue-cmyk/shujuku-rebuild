@@ -413,6 +413,16 @@ export function usePlotPresetManagement() {
 
   async function importFromJsonText(text: string): Promise<boolean> {
     const conflicts = store.listImportConflicts(text) || [];
+    // PW-13: single-object (vnext) imports previously bypassed the
+    // duplicate-name overwrite confirmation below (it only saw array
+    // payloads) and silently overwrote the existing preset. Detect the
+    // single-object name here too so BOTH shapes go through one confirm.
+    if (conflicts.length === 0) {
+      const vnextProbe = importPlotPresetJson(text);
+      if (vnextProbe.ok && store.presets.some(preset => preset.name === vnextProbe.preset.name)) {
+        conflicts.push(vnextProbe.preset.name);
+      }
+    }
     if (conflicts.length > 0) {
       const confirmed = await dialogStore.confirm({
         title: '覆盖同名预设',

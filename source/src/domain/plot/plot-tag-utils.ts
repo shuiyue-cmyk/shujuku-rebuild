@@ -8,6 +8,27 @@
 export const PLOT_MARKER_START = '<!-- UDB_PLOT_START -->';
 export const PLOT_MARKER_END = '<!-- UDB_PLOT_END -->';
 
+/** Master default final directive when a preset has neither template nor directive. */
+export const DEFAULT_PLOT_FINAL_DIRECTIVE =
+  '[SYSTEM_DIRECTIVE: You are a storyteller. The following <plot> block is your absolute script for this turn. You MUST follow the <directive> within it to generate the story.]';
+
+/**
+ * Normalizes a prompt-segment role the master way
+ * (`getNormalizedPlotMessageRole_ACU`): legacy `AI`/`ASSISTANT` become
+ * `assistant` (never `user`), `SYSTEM`/`USER` map by upper-case compare,
+ * anything else is lower-cased verbatim with `user` as the fallback.
+ */
+export function normalizePlotPromptRole(role: unknown): 'system' | 'user' | 'assistant' {
+  const raw = typeof role === 'string' ? role : '';
+  const upper = raw.trim().toUpperCase();
+  if (upper === 'AI' || upper === 'ASSISTANT') return 'assistant';
+  if (upper === 'SYSTEM') return 'system';
+  if (upper === 'USER') return 'user';
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === 'assistant' || lowered === 'system' || lowered === 'user') return lowered;
+  return 'user';
+}
+
 const LEGACY_MARKER_BLOCK_PATTERNS: readonly RegExp[] = [
   /<!--\s*UDB_PLOT_START\s*-->[\s\S]*?<!--\s*UDB_PLOT_END\s*-->/gi,
   /<!--\s*UDB_PLOT_INJECT_START\s*-->[\s\S]*?<!--\s*UDB_PLOT_INJECT_END\s*-->/gi,
@@ -237,6 +258,16 @@ export function formatMergedPlotInjection(
     readonly appendUnreferenced?: boolean;
     /** Raw task-response fallback used when no tags were extracted (legacy master parity). */
     readonly rawFallbackText?: string;
+    /**
+     * Master final-directive semantics: a referenced `{{tag}}` placeholder is
+     * replaced by its wrapped `<tag>content</tag>` block. Off by default so
+     * `injectTemplate`-style templates keep raw substitution.
+     */
+    readonly wrapTemplateTags?: boolean;
+    /** Preset `contextExcludeRules` applied to the `$8`/`{{userInput}}` value. */
+    readonly contextExcludeRules?: unknown;
+    /** Legacy preset `contextExcludeTags`, used when no explicit exclude rules. */
+    readonly contextExcludeTags?: string;
   },
 ): string {
   const entries: Array<[string, string]> = [];
@@ -262,7 +293,15 @@ export function formatMergedPlotInjection(
   }
 
   if (trimmedTemplate) {
-    const safeInput = options?.userInput !== undefined ? unwrapUserInput(options.userInput) : undefined;
+    // `$8` is one of the placeholders master's `contextExcludeRules` filter
+    // applies to (PW-06), so filter the unwrapped value before substitution.
+    let safeInput = options?.userInput !== undefined ? unwrapUserInput(options.userInput) : undefined;
+    if (safeInput !== undefined) {
+      const excludeRules = parseContextBoundaryRules(options?.contextExcludeRules, options?.contextExcludeTags);
+      if (excludeRules.length > 0) {
+        safeInput = applyExcludeRulesToText(safeInput, excludeRules);
+      }
+    }
     const referencedTags = new Set<string>();
 
     let rendered = trimmedTemplate;
@@ -276,11 +315,15 @@ export function formatMergedPlotInjection(
       const name = rawName.trim();
       if (!name) return '';
       referencedTags.add(name.toLowerCase());
+      let value = '';
       if (Object.prototype.hasOwnProperty.call(mergedTags, name)) {
         const direct = mergedTags[name];
-        return typeof direct === 'string' ? direct.trim() : '';
+        value = typeof direct === 'string' ? direct.trim() : '';
+      } else {
+        value = lowerLookup.get(name.toLowerCase()) ?? '';
       }
-      return lowerLookup.get(name.toLowerCase()) ?? '';
+      if (!value) return '';
+      return options?.wrapTemplateTags ? `<${name}>${value}</${name}>` : value;
     });
 
     if (options?.appendUnreferenced) {
@@ -700,3 +743,114 @@ export function buildPlotHistoryTextFromTaskResults(
 /** Legacy-named alias of {@link buildPlotHistoryTextFromTaskResults}. */
 export const buildPlotSaveContentFromTaskResults: typeof buildPlotHistoryTextFromTaskResults =
   buildPlotHistoryTextFromTaskResults;
+
+// ─── Master `$7` formatting + worldbook wrapping (PW-06) ─────────────────────
+
+/**
+ * HTML-sanitizes one AI message exactly like master's plot `sanitizeHtml`:
+ * `<br>` becomes a newline, remaining tags are stripped, and the common HTML
+ * entities are decoded (in master's order).
+ */
+export function sanitizePlotHtmlText(text: string): string {
+  if (!text) return '';
+  return String(text)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/?[^>]+(>|$)/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .trim();
+}
+
+/** Alias matching the master helper's naming (`sanitizeHtml` in plot context). */
+export const sanitizeHtmlForPlot: typeof sanitizePlotHtmlText = sanitizePlotHtmlText;
+
+/** Header prefix master prepends to the formatted `$7` history text. */
+export const PLOT_RECENT_HISTORY_HEADER = '以下是前文的故事发展（AI输出），给你用作参考：';
+
+/**
+ * Formats recent AI messages as master's `$7` injection text:
+ * `以下是前文的故事发展（AI输出），给你用作参考：\n assistant："<sanitized>"` blocks
+ * joined with `' \n '`. Already-formatted entries (a leading header or an
+ * `assistant："` prefix from a caller) pass through instead of double-wrapping.
+ * Returns `''` when there is nothing to format.
+ */
+export function formatRecentAiMessagesForPlot(messages: readonly string[] | undefined): string {
+  const entries = (messages ?? []).filter(message => typeof message === 'string' && message.trim().length > 0);
+  if (entries.length === 0) return '';
+  if (entries.length === 1 && entries[0]!.trim().startsWith(PLOT_RECENT_HISTORY_HEADER)) {
+    return entries[0]!.trim();
+  }
+  const parts = entries.map((message) => {
+    const trimmed = message.trim();
+    if (trimmed.startsWith('assistant：') || trimmed.startsWith('assistant:"')) {
+      return trimmed;
+    }
+    return `assistant："${sanitizePlotHtmlText(message)}"`;
+  });
+  return `${PLOT_RECENT_HISTORY_HEADER}\n ${parts.join(' \n ')}`;
+}
+
+/** Aliases for the `$7` formatter under other plausible call-site names. */
+export const formatPlotRecentMessages: typeof formatRecentAiMessagesForPlot = formatRecentAiMessagesForPlot;
+export const formatRecentMessagesForPlotContext: typeof formatRecentAiMessagesForPlot =
+  formatRecentAiMessagesForPlot;
+
+/**
+ * Wraps non-empty worldbook injection text in master's
+ * `<worldbook_context>...</worldbook_context>` shell (PW-06). Empty content
+ * yields `''` so `$1`/`$9` placeholders disappear rather than injecting an
+ * empty shell.
+ */
+export function wrapWorldbookContextForPlot(content: string): string {
+  return content ? `\n<worldbook_context>\n${content}\n</worldbook_context>\n` : '';
+}
+
+/** Alias under master's helper name. */
+export const wrapPlotWorldbookContext: typeof wrapWorldbookContextForPlot = wrapWorldbookContextForPlot;
+
+export interface CollectRecentUserMessagesOptions {
+  /** Number of recent user floors to keep (`preset.contextTurns`); default 3. */
+  readonly limit?: number;
+  /** Current user input; a trailing identical user floor is excluded (the active floor). */
+  readonly currentUserInput?: string;
+}
+
+/**
+ * Collects the most recent user floors from raw chat records (chronological
+ * order) for the task worldbook trigger window (PW-07), excluding a trailing
+ * active user floor that repeats `currentUserInput`.
+ */
+export function collectRecentUserMessages(
+  chat: readonly PlotChatMessageLike[],
+  options?: CollectRecentUserMessagesOptions,
+): string[] {
+  if (!Array.isArray(chat) || chat.length === 0) return [];
+  const limit = options?.limit === undefined
+    ? 3
+    : Math.max(0, Math.floor(options.limit) || 0);
+  if (limit === 0) return [];
+
+  let endIndex = chat.length - 1;
+  const currentInput = options?.currentUserInput ?? '';
+  if (endIndex >= 0 && currentInput) {
+    const tail = chat[endIndex] as PlotChatMessageLike;
+    if (tail && tail.is_user === true && typeof tail.mes === 'string' && tail.mes === currentInput) {
+      endIndex -= 1;
+    }
+  }
+
+  const collected: string[] = [];
+  for (let i = endIndex; i >= 0 && collected.length < limit; i -= 1) {
+    const message = chat[i] as PlotChatMessageLike;
+    if (!message || message.is_user !== true) continue;
+    if (message._qrf_from_planning === true) continue;
+    const text = typeof message.mes === 'string' ? message.mes : '';
+    if (!text.trim()) continue;
+    collected.unshift(text);
+  }
+  return collected;
+}

@@ -35,7 +35,7 @@ export const MIN_RERANK_BATCH_SIZE = 1;
 export const MAX_RERANK_BATCH_SIZE = 500;
 
 export const DEFAULT_RECENT_FIXED_INJECT_COUNT = 50;
-export const DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS = 100;
+export const DEFAULT_SUMMARY_INDEX_KEYWORD_MIN_ROWS = 200;
 export const DEFAULT_RECALL_CANDIDATE_LIMIT = 1000;
 export const DEFAULT_VECTOR_NAMESPACE = 'chat';
 /** Rewrite-era default namespace; canonicalized to {@link DEFAULT_VECTOR_NAMESPACE} everywhere. */
@@ -64,6 +64,20 @@ export const DEFAULT_KEYWORD_GENERATION_MAX_ATTEMPTS = 3;
 
 /** Baseline (`d681465c` defaults) rerank instruction sent when the user has not customized one. */
 export const DEFAULT_RERANK_INSTRUCTION = '请根据当前用户输入及关键词，判断每个候选纪要条目的相关性，并将最相关的条目按相关性从高到低降序排列。优先选择能够直接回答、延续或补全当前用户输入意图的条目。';
+
+/**
+ * Baseline (`d681465c` `shared/user-prefill.js`) trailing prefill segment of the
+ * default keyword prompt: two assistant `<thinking>` blocks kept verbatim as a
+ * single user-role segment (the inner `role` text is payload, not a message role).
+ */
+export const USER_PREFILL_CONTENT = String.raw`{
+                "role": "assistant",
+                "content": "<thinking>我已经完成了思考。\n</thinking>"
+            },
+{
+                "role": "assistant",
+                "content": "<thinking>让我开始我的任务。\n</thinking>"
+            }`;
 
 /** One keyword-generation prompt segment (baseline `VectorMemoryKeywordPromptSegment_ACU`). */
 export interface VectorKeywordPromptSegment {
@@ -99,7 +113,7 @@ export interface ExtendedVectorMemoryConfig extends VectorMemoryConfig {
   readonly summaryIndexContentPackWriteScopeAllowlist: readonly string[];
 }
 
-/** Fresh baseline keyword prompt group (system instruction + user template with `$RECENT_CONTEXT` / `$USER_INPUT`). */
+/** Fresh baseline keyword prompt group (system instruction + user template with `$RECENT_CONTEXT` / `$USER_INPUT` + trailing `USER_PREFILL` segment). */
 export function createDefaultKeywordPromptGroup(): VectorKeywordPromptSegment[] {
   return [
     {
@@ -129,6 +143,11 @@ export function createDefaultKeywordPromptGroup(): VectorKeywordPromptSegment[] 
     {
       role: 'user',
       content: '最近上下文：\n$RECENT_CONTEXT\n\n当前用户输入：\n$USER_INPUT\n\n请根据以上内容生成交火模式纪要索引召回关键词。先在 <thinking> 中分析，然后在 <keywords></keywords> 标签中输出关键词。',
+      deletable: true,
+    },
+    {
+      role: 'user',
+      content: USER_PREFILL_CONTENT,
       deletable: true,
     },
   ];

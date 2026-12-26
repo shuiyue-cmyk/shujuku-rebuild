@@ -49,9 +49,13 @@ export interface AcuV2ApiConfig {
   jsonFormatOutput?: boolean;
   contextLimitTokens?: number | '';
   maxConcurrency?: number | '';
+  topP?: number;
+  top_p?: number;
 }
 
 export interface AcuV2ApiPreset {
+  /** Canonical domain preset id (e.g. migrated `preset_*`); preserved across saves/renames. */
+  id?: string;
   name: string;
   apiMode: AcuV2ApiMode;
   apiConfig: AcuV2ApiConfig;
@@ -64,6 +68,7 @@ export interface AcuV2ApiPreset {
   jsonFormatOutput?: boolean;
   contextLimitTokens?: number;
   maxConcurrency?: number;
+  topP?: number;
   extraPrompts?: ExtraPromptsConfig;
 }
 
@@ -182,6 +187,7 @@ function fromVnextPreset(preset: ApiPresetConfig): AcuV2ApiPreset {
       : {}),
     ...(preset.contextLimitTokens > 0 ? { contextLimitTokens: preset.contextLimitTokens } : {}),
     ...(preset.maxConcurrency > 0 ? { maxConcurrency: preset.maxConcurrency } : {}),
+    ...(preset.topP !== undefined ? { topP: preset.topP, top_p: preset.topP } : {}),
   };
 
   // Mirror streamingEnabled, reasoningEffort, and extraPrompts on apiConfig so draft adapters read them losslessly.
@@ -189,8 +195,10 @@ function fromVnextPreset(preset: ApiPresetConfig): AcuV2ApiPreset {
   cfgRecord['streamingEnabled'] = preset.stream;
   cfgRecord['reasoningEffort'] = preset.reasoningEffort;
   cfgRecord['extraPrompts'] = preset.extraPrompts;
+  if (preset.topP !== undefined) cfgRecord['topP'] = preset.topP;
 
   return {
+    id: preset.id,
     name: preset.name,
     apiMode: 'custom',
     apiConfig,
@@ -202,6 +210,7 @@ function fromVnextPreset(preset: ApiPresetConfig): AcuV2ApiPreset {
     ...(preset.jsonFormatOutput !== undefined ? { jsonFormatOutput: preset.jsonFormatOutput } : {}),
     ...(preset.contextLimitTokens > 0 ? { contextLimitTokens: preset.contextLimitTokens } : {}),
     ...(preset.maxConcurrency > 0 ? { maxConcurrency: preset.maxConcurrency } : {}),
+    ...(preset.topP !== undefined ? { topP: preset.topP } : {}),
   };
 }
 
@@ -247,9 +256,19 @@ function toVnextPreset(preset: AcuV2ApiPreset): ApiPresetConfig {
     cfg.promptPostProcessing !== undefined
       ? cfg.promptPostProcessing
       : 'strict';
+  const rawTopP =
+    cfg.topP ?? cfg.top_p
+    ?? (typeof cfgRecord['topP'] === 'number' ? cfgRecord['topP'] : undefined)
+    ?? (typeof cfgRecord['top_p'] === 'number' ? cfgRecord['top_p'] : undefined)
+    ?? preset.topP;
+  const topP = typeof rawTopP === 'number' && Number.isFinite(rawTopP) ? rawTopP : undefined;
 
   return normalizeApiPreset({
-    id: preset.name,
+    // Preserve the preset's canonical domain id (e.g. a migrated
+    // `preset_*` id) across edits/saves/chat switches; rewriting it to the
+    // display name would orphan every `featurePresetIds` binding that still
+    // references the old id. Only brand-new presets fall back to the name.
+    id: typeof preset.id === 'string' && preset.id.trim() ? preset.id.trim() : preset.name,
     name: preset.name,
     protocol: protocolFromFormat(customApiFormat),
     customApiFormat,
@@ -287,6 +306,7 @@ function toVnextPreset(preset: AcuV2ApiPreset): ApiPresetConfig {
     ...(cfg.uniqueSessionHeaderName !== undefined
       ? { uniqueSessionHeaderName: cfg.uniqueSessionHeaderName }
       : {}),
+    ...(topP !== undefined ? { topP } : {}),
   });
 }
 
@@ -428,6 +448,7 @@ function applyPresetRefOpToDraft(
     featurePresetIds: Partial<Record<string, string>>;
   },
   op: PresetRefOp,
+  featurePresetIdReplacement?: string,
 ): void {
   const candidates = new Set<string>([op.oldName]);
   if (op.oldId && op.oldId !== op.oldName) candidates.add(op.oldId);
@@ -443,7 +464,9 @@ function applyPresetRefOpToDraft(
     const mapped = mapValue(draft.featurePresetIds[role]);
     if (mapped === undefined) continue;
     if (mapped === '') delete draft.featurePresetIds[role];
-    else draft.featurePresetIds[role] = mapped;
+    // `featurePresetIds` are id-semantic: a rename keeps the canonical id,
+    // so bindings stay byte-identical instead of being rewritten to the name.
+    else draft.featurePresetIds[role] = featurePresetIdReplacement ?? mapped;
   }
 
   const scalarKeys = ['tableApiPreset', 'plotApiPreset'] as const;
@@ -535,7 +558,31 @@ async function persistPresetsAndMeta(
   const nextPresets = clone(presets);
   const nextBindings = clone(bindings);
   const nextConfig = currentConfig ? clone(currentConfig) : undefined;
-  const vnextPresets = nextPresets.map(toVnextPreset);
+  // UI presets arriving without a canonical id (sections-mirror/fallback
+  // copies) borrow the existing domain preset's id by name, so a save can
+  // never rewrite a migrated `preset_*` id to the display name.
+  const existingIdByName = new Map<string, string>();
+  try {
+    if (typeof settings.listApiPresets === 'function') {
+      for (const existing of settings.listApiPresets()) {
+        if (existing.name && existing.id && !existingIdByName.has(existing.name)) {
+          existingIdByName.set(existing.name, existing.id);
+        }
+      }
+    }
+  } catch {
+    // A partial settings double must not block the write.
+  }
+  const vnextPresets = nextPresets.map(preset =>
+    typeof preset.id === 'string' && preset.id.trim()
+      ? toVnextPreset(preset)
+      : toVnextPreset({
+          ...preset,
+          ...(preset.name && existingIdByName.has(preset.name)
+            ? { id: existingIdByName.get(preset.name) }
+            : {}),
+        }),
+  );
 
   const refOp: PresetRefOp | undefined =
     options?.renamedPreset ??
@@ -583,6 +630,9 @@ async function persistPresetsAndMeta(
       profile.apiPresets = vnextPresets;
       profile.activeApiPresetId = resolvedActiveId;
       if (refOp) {
+        const renamedFeatureId = refOp.kind === 'rename'
+          ? vnextPresets.find(p => p.name === refOp.newName)?.id
+          : undefined;
         applyPresetRefOpToDraft(
           {
             globalMeta: draft.globalMeta as { vectorMemoryConfigGlobal: Record<string, unknown> | null },
@@ -590,6 +640,7 @@ async function persistPresetsAndMeta(
             featurePresetIds: profile.featurePresetIds as Partial<Record<string, string>>,
           },
           refOp,
+          renamedFeatureId,
         );
       }
       profile.sections[SECTION_API_PRESETS] = nextPresets;

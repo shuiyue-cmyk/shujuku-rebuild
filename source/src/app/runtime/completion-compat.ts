@@ -3,7 +3,8 @@
  * completion compatibility controller supporting both chat-completion (`openai`)
  * and text-completion (`textgenerationwebui`, etc.) modes without double-evaluation.
  *
- * - Gates template expansion on `promptTemplateSettings.enabled === true`.
+ * - Template expansion is always enabled (`promptTemplateSettings.enabled`
+ *   is normalized to `true` on settings load, matching baseline `d681465c`).
  * - Supports multimodal message arrays (`part.type === 'text'`).
  * - Expands `negative_prompt` & checks context budget via `host.getTokenCountAsync`.
  * - Supports `GROUP_WRAPPER_STARTED`/`GROUP_WRAPPER_FINISHED` batch approval reuse
@@ -491,13 +492,14 @@ export class CompletionCompatController implements Disposable {
   }
 
   private isPromptTemplateEnabled(): boolean {
-    // Enabled unless explicitly disabled (`enabled !== false` matches the
-    // legacy default-true semantics for profiles without the section).
-    if (typeof this.settings?.getActiveProfile !== 'function') return true;
-    const sections = this.settings.getActiveProfile().sections;
-    const raw = sections['promptTemplateSettings'];
-    if (!isRecord(raw)) return true;
-    return raw['enabled'] !== false;
+    // Baseline (`d681465c` settings-service load) forces
+    // `promptTemplateSettings.enabled = true` unconditionally — the UI switch
+    // was removed and conditional templates are always on. Settings load now
+    // normalizes legacy `false` the same way; enforce it here too so a
+    // profile still carrying the legacy flag (or a settings double that
+    // bypasses normalization) keeps expanding `$` variables / `<if>` /
+    // `<random>` instead of silently disabling the template layer.
+    return true;
   }
 
   private getPromptTemplateMaxNestingDepth(): number | undefined {

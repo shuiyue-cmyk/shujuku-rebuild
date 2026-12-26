@@ -73,11 +73,12 @@ export const DEFAULT_RECALL_SCORING_CONTENT: RecallScoringContent = 'full';
 export const MIN_LOCAL_FIXED_COUNT = 0;
 export const MAX_LOCAL_FIXED_COUNT = 5;
 export const MIN_MAX_RECALL_COUNT = 1;
-export const MAX_MAX_RECALL_COUNT = 100;
+/** Unified with the settings UI / master defaults: max total 50 minus the 5 fixed rows. */
+export const MAX_MAX_RECALL_COUNT = 45;
 export const MIN_CONTEXT_AI_FLOORS = 0;
-export const MAX_CONTEXT_AI_FLOORS = 20;
+export const MAX_CONTEXT_AI_FLOORS = 10;
 export const MIN_RECALL_BATCH_SIZE = 1;
-export const MAX_RECALL_BATCH_SIZE = 100;
+export const MAX_RECALL_BATCH_SIZE = 50;
 export const MIN_RECALL_CONCURRENCY = 1;
 export const MAX_RECALL_CONCURRENCY = 100;
 export const MIN_RECALL_JUDGE_RUNS = 1;
@@ -181,11 +182,22 @@ export function normalizeRecallWorldbookConfig(raw: unknown): RecallWorldbookCon
   };
 }
 
-/** Candidate `characterSettings` keys for a character key, bridging legacy `char:` keys and the bare-avatar keys written by current UI. */
+/** Legacy fallback scope keys (`d681465c` character-scope): chat filename is tried before these. */
+export const RECALL_CHARACTER_DEFAULT_KEYS: readonly string[] = ['default', '__default__'];
+
+/**
+ * Candidate `characterSettings` keys for a character key, bridging legacy
+ * `char:` keys and the bare-avatar keys written by current UI. Group keys
+ * (`group:<id>`) and the `default`/`__default__` fallbacks stay exactly as-is
+ * so group chats never collapse onto a single character's config.
+ */
 export function recallCharacterKeyCandidates(characterKey: string | null | undefined): string[] {
   const key = String(characterKey ?? '').trim();
   if (!key) return [];
   const candidates: string[] = [key];
+  if (key === 'default' || key === '__default__') {
+    return candidates;
+  }
   if (key.startsWith('char:')) {
     const bare = key.slice('char:'.length).trim();
     if (bare && !candidates.includes(bare)) candidates.push(bare);
@@ -194,6 +206,14 @@ export function recallCharacterKeyCandidates(characterKey: string | null | undef
     if (!candidates.includes(legacy)) candidates.push(legacy);
   }
   return candidates;
+}
+
+function withRecallDefaultFallbacks(candidates: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const candidate of [...candidates, ...RECALL_CHARACTER_DEFAULT_KEYS]) {
+    if (candidate && !out.includes(candidate)) out.push(candidate);
+  }
+  return out;
 }
 
 /**
@@ -209,7 +229,9 @@ export function extractCharacterRecallWorldbookConfig(
   if (!isRecord(sections)) return undefined;
   const charSettings = sections['characterSettings'];
   if (!isRecord(charSettings)) return undefined;
-  const candidates = [...recallCharacterKeyCandidates(characterKey), '__default__'];
+  // Legacy order: reliable card/group key first, then the chat-filename key
+  // itself when the caller resolved to it, finally 'default' / '__default__'.
+  const candidates = withRecallDefaultFallbacks(recallCharacterKeyCandidates(characterKey));
   for (const candidate of candidates) {
     const entry = charSettings[candidate];
     if (!isRecord(entry)) continue;
@@ -219,11 +241,27 @@ export function extractCharacterRecallWorldbookConfig(
   return undefined;
 }
 
+/** Character shape that may carry a group-chat identity (legacy `group:<id>` scope). */
+export interface RecallCharacterLike {
+  readonly name?: string;
+  readonly groupId?: string | number | null;
+  readonly group_id?: string | number | null;
+}
+
 /** Minimal host shape needed to resolve the current character's recall-config identity. */
 export interface RecallCharacterHostLike {
   readonly getCharacterAvatar?: () => string | null;
   readonly getCharacterId: () => string | null;
-  readonly getCurrentCharacter?: () => { readonly name?: string } | null;
+  readonly getCurrentCharacter?: () => RecallCharacterLike | null;
+  /** Group-chat id when the host is in a group chat (legacy scope priority 1). */
+  readonly getGroupId?: () => string | number | null;
+  readonly getCurrentGroupId?: () => string | number | null;
+  readonly groupId?: string | number | null;
+  /** Current chat filename/id — the legacy per-chat fallback scope key. */
+  readonly getChatId?: () => string | null;
+  readonly getCurrentChatId?: () => string | null;
+  readonly getChatFileIdentifier?: () => string | null;
+  readonly chatId?: string | null;
 }
 
 export interface RecallCharacterIdentity {
@@ -241,15 +279,52 @@ export interface RecallCharacterIdentity {
  * configs are not orphaned. Mirrors the ui-bridge identity resolution without
  * importing from `ui-bridge` (app → domain layering stays clean).
  */
+function readRecallHostString(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const text = String(value).trim();
+  return text === '' || text.toLowerCase() === 'null' || text.toLowerCase() === 'undefined' ? '' : text;
+}
+
+function resolveRecallGroupId(host: RecallCharacterHostLike): string {
+  const fromGetter = typeof host.getGroupId === 'function'
+    ? readRecallHostString(host.getGroupId())
+    : typeof host.getCurrentGroupId === 'function'
+      ? readRecallHostString(host.getCurrentGroupId())
+      : readRecallHostString(host.groupId);
+  if (fromGetter) return fromGetter.replace(/^group:/i, '').trim();
+  const character = typeof host.getCurrentCharacter === 'function' ? host.getCurrentCharacter() : null;
+  return readRecallHostString(character?.groupId ?? character?.group_id).replace(/^group:/i, '').trim();
+}
+
+function resolveRecallChatKey(host: RecallCharacterHostLike): string {
+  if (typeof host.getChatId === 'function') {
+    const chatId = readRecallHostString(host.getChatId());
+    if (chatId) return chatId;
+  }
+  if (typeof host.getCurrentChatId === 'function') {
+    const chatId = readRecallHostString(host.getCurrentChatId());
+    if (chatId) return chatId;
+  }
+  if (typeof host.getChatFileIdentifier === 'function') {
+    const chatId = readRecallHostString(host.getChatFileIdentifier());
+    if (chatId) return chatId;
+  }
+  return readRecallHostString(host.chatId);
+}
+
 export function resolveRecallCharacterIdentity(host: RecallCharacterHostLike): RecallCharacterIdentity {
   const avatar = typeof host.getCharacterAvatar === 'function'
     ? String(host.getCharacterAvatar() ?? '').trim()
     : '';
   const charId = String(host.getCharacterId() ?? '').trim();
-  const characterName = typeof host.getCurrentCharacter === 'function'
-    ? String(host.getCurrentCharacter()?.name ?? '').trim()
-    : '';
+  const character = typeof host.getCurrentCharacter === 'function' ? host.getCurrentCharacter() : null;
+  const characterName = readRecallHostString(character?.name);
+  const groupId = resolveRecallGroupId(host);
+  const groupKey = groupId ? `group:${groupId}` : '';
+  const chatKey = resolveRecallChatKey(host);
   const bases: string[] = [];
+  // Legacy priority (d681465c host-state-gateway): group > char avatar > charname.
+  if (groupKey) bases.push(groupKey);
   if (avatar) bases.push(avatar);
   if (characterName) bases.push(`charname:${characterName}`);
   if (charId) bases.push(charId);
@@ -259,10 +334,16 @@ export function resolveRecallCharacterIdentity(host: RecallCharacterHostLike): R
       if (!candidates.includes(candidate)) candidates.push(candidate);
     }
   }
-  if (!candidates.includes('__default__')) candidates.push('__default__');
+  // Chat-filename scope (legacy unreliable fallback) comes before the
+  // generic defaults, matching character-scope.ts getLegacyChatScopeKey.
+  if (chatKey && !candidates.includes(chatKey)) candidates.push(chatKey);
+  const withFallbacks = withRecallDefaultFallbacks(candidates);
   return {
-    canonicalKey: avatar || charId || '__default__',
-    candidateKeys: candidates,
+    // Group chats stay isolated under `group:<id>` when writing; single
+    // chats keep the bare-avatar write key; characterless chats fall back
+    // to the chat filename, then '__default__'.
+    canonicalKey: groupKey || avatar || charId || chatKey || '__default__',
+    candidateKeys: withFallbacks,
   };
 }
 

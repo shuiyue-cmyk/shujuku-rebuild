@@ -32,6 +32,8 @@ import {
 import { createContinuationWebResearchProvider } from '../../domain/continuation/agent/web-research-client';
 import { ContinuationHostGenerationBridge } from '../../domain/continuation/host-generation-bridge';
 import { OptimizationDomainService } from '../../domain/optimization/optimization-domain';
+import { VectorHttpClient } from '../../domain/vector/embedding-rerank-client';
+import { createStFilesVectorExternalStore } from '../../domain/vector/st-files-store';
 import { createDefaultVectorFileStore, type VectorIndexedDbFactoryLike } from '../../domain/vector/vector-index-store';
 import type { IExternalVectorFileStore } from '../../domain/m5-contracts';
 import { PlotDomainService } from '../../domain/plot/plot-domain';
@@ -44,7 +46,7 @@ import {
 import { SettingsDomainService } from '../../domain/settings/settings-domain';
 import { TableDomainService } from '../../domain/table/table-domain';
 import { createCrossfireCandidatePoolProvider } from '../../domain/recall/crossfire-candidate-pool';
-import { VectorDomainService, CROSSFIRE_SUMMARY_INDEX_ENTRY_NAME } from '../../domain/vector/vector-domain';
+import { VectorDomainService, getCrossfireSummaryIndexEntryComment } from '../../domain/vector/vector-domain';
 import { WorldbookDomainService } from '../../domain/worldbook/worldbook-domain';
 import { TauriTavernHostGateway } from '../../infra/host/host-gateway';
 import { SettingsStorageBridge } from '../../infra/host/storage-bridge';
@@ -180,6 +182,94 @@ function restoreGlobalProperty(record: MountedGlobalApiRecord): void {
       }
     }
   }
+}
+
+/**
+ * PW-24 detection: an ST/TT browser host exposes `SillyTavern.getContext()`
+ * and/or `TavernHelper` on `window`. Headless/test environments (no such
+ * markers and no injected `fetchFn`) fall back to the local IndexedDB/memory
+ * store cleanly.
+ */
+export function detectStFilesVectorStoreEnvironment(
+  win: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!win || typeof win !== 'object') return false;
+  try {
+    const st = win['SillyTavern'];
+    if (st !== null && typeof st === 'object') {
+      const rec = st as Record<string, unknown>;
+      if (typeof rec['getContext'] === 'function') return true;
+    }
+    return win['TavernHelper'] !== undefined && win['TavernHelper'] !== null;
+  } catch {
+    return false;
+  }
+}
+
+export interface BootstrapVectorStores {
+  readonly externalStore: IExternalVectorFileStore;
+  /** Local hot-cache tier, present only for the ST dual-tier composition. */
+  readonly hotCacheStore?: IExternalVectorFileStore;
+  readonly usesStFilesVectorStore: boolean;
+}
+
+/**
+ * Production vector persistence composition (PW-24):
+ * - explicit `vectorExternalStore` override always wins;
+ * - in an ST/TT browser (detected host markers, or an injected `fetchFn`),
+ *   the authoritative tier is `createStFilesVectorExternalStore` backed by
+ *   the host fetch + CSRF request headers, dual-tiered with the local
+ *   IndexedDB hot cache (remote failures degrade to the local copy);
+ * - otherwise the local IndexedDB/memory default store alone.
+ */
+export function createBootstrapVectorStores(options: {
+  readonly getWindow?: () => Record<string, unknown> | null;
+  readonly fetchFn?: typeof fetch;
+  readonly host?: { getRequestHeaders(): Record<string, string> };
+  readonly logger?: Logger;
+  readonly indexedDb?: IDBFactory | null;
+  readonly vectorExternalStore?: IExternalVectorFileStore;
+}): BootstrapVectorStores {
+  if (options.vectorExternalStore) {
+    return { externalStore: options.vectorExternalStore, usesStFilesVectorStore: false };
+  }
+  const logger = options.logger ?? NOOP_LOGGER;
+  const indexedDbOption = options.indexedDb !== undefined
+    ? { indexedDB: options.indexedDb as unknown as VectorIndexedDbFactoryLike | null }
+    : {};
+  const hotCacheStore = createDefaultVectorFileStore({ logger, ...indexedDbOption });
+
+  let win: Record<string, unknown> | null = null;
+  try {
+    win = options.getWindow?.() ?? null;
+  } catch {
+    win = null;
+  }
+  const useStFiles = detectStFilesVectorStoreEnvironment(win) || options.fetchFn !== undefined;
+  if (!useStFiles) {
+    return { externalStore: hotCacheStore, usesStFilesVectorStore: false };
+  }
+  const remoteStore = createStFilesVectorExternalStore({
+    logger,
+    ...(options.fetchFn ? { fetchFn: options.fetchFn as (input: string, init?: RequestInit) => Promise<Response> } : {}),
+    ...(options.host ? { host: options.host } : {}),
+  });
+  return { externalStore: remoteStore, hotCacheStore, usesStFilesVectorStore: true };
+}
+
+/**
+ * PW-21: finds the crossfire summary-index entry by its exact
+ * isolation-prefixed comment (`ACU-[iso]-TavernDB-ACU-CustomExport-纪要索引`,
+ * baseline `decision-recall-sources` rule) instead of the first entry whose
+ * comment merely includes `纪要索引`. Returns the entry content or `null`.
+ */
+export function findCrossfireIndexEntryContent(
+  entries: readonly { readonly comment: string; readonly content: string }[],
+  isolationKey?: string,
+): string | null {
+  const exactComment = getCrossfireSummaryIndexEntryComment(isolationKey);
+  const entry = entries.find(item => item.comment === exactComment);
+  return entry && typeof entry.content === 'string' ? entry.content : null;
 }
 
 function isSettingsRecord(value: unknown): value is Record<string, unknown> {
@@ -634,9 +724,9 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
               }
               if (!targetBook) return null;
               const entries = await host.getWorldbookEntries(targetBook);
-              const indexEntry = entries.find(entry =>
-                entry.comment.includes(CROSSFIRE_SUMMARY_INDEX_ENTRY_NAME) || entry.comment.includes('纪要索引'));
-              return indexEntry?.content ?? null;
+              // PW-21: exact isolation-prefixed comment in the target book,
+              // never the first entry merely mentioning 纪要索引.
+              return findCrossfireIndexEntryContent(entries, settings.getActiveIsolationCode());
             },
           }),
           clock: c.resolve(APP_TOKENS.Clock),
@@ -671,23 +761,46 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
   } else {
     container.register(
       APP_TOKENS.VectorDomain,
-      c =>
-        new VectorDomainService({
+      c => {
+        // PW-24: production persistence composes the ST-files remote tier
+        // (host fetch + CSRF, cross-device) with the IndexedDB hot cache
+        // in a real ST/TT browser, falling back to IndexedDB/memory in
+        // headless/test environments; injectable via vectorExternalStore.
+        const vectorStores = createBootstrapVectorStores({
+          getWindow,
+          fetchFn: options.fetchFn,
+          host: c.resolve(APP_TOKENS.HostGateway),
+          logger: c.resolve(APP_TOKENS.Logger),
+          indexedDb: options.indexedDb,
+          vectorExternalStore: options.vectorExternalStore,
+        });
+        return new VectorDomainService({
           settings: c.resolve(APP_TOKENS.SettingsDomain),
           recallDomain: c.resolve(APP_TOKENS.RecallDomain),
           host: c.resolve(APP_TOKENS.HostGateway),
           aiGateway: c.resolve(APP_TOKENS.AiGateway),
-          // Explicit IndexedDB-backed external store (legacy localStorage keys
-          // migrate once inside the store factory); injectable for tests/hosts.
-          externalStore: options.vectorExternalStore ?? createDefaultVectorFileStore({
+          externalStore: vectorStores.externalStore,
+          hotCacheStore: vectorStores.hotCacheStore ?? null,
+          // PW-31: forward embedding/rerank HTTP calls to the runtime API
+          // Call Log hook so they appear alongside chat completions.
+          httpClient: new VectorHttpClient({
             logger: c.resolve(APP_TOKENS.Logger),
-            ...(options.indexedDb
-              ? { indexedDB: options.indexedDb as unknown as VectorIndexedDbFactoryLike }
-              : {}),
+            ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+            onCallLogStart: options.onAiCallLog?.onStart
+              ? (event): void => {
+                  options.onAiCallLog?.onStart?.(event as unknown as AiCallLogStartEvent);
+                }
+              : undefined,
+            onCallLogFinish: options.onAiCallLog?.onFinish
+              ? (event): void => {
+                  options.onAiCallLog?.onFinish?.(event as unknown as AiCallLogFinishEvent);
+                }
+              : undefined,
           }),
           clock: c.resolve(APP_TOKENS.Clock),
           logger: c.resolve(APP_TOKENS.Logger),
-        }),
+        });
+      },
     );
   }
 
@@ -1115,6 +1228,31 @@ export function createUdbAppRuntime(options: CreateUdbAppOptions = {}): UdbAppRu
       );
       const sessionState = await services.table.loadChatSession();
       chatSpan.end({ ready: sessionState.ready, origin: sessionState.origin });
+
+      // PW-35/PW-36 startup recovery (best-effort, never breaks startup):
+      // restore temporary greenlights left by a crashed/reloaded takeover,
+      // then migrate legacy hidden-entry Agent config/snapshots when the
+      // worldbook domain provides that migration.
+      try {
+        const worldbookRecovery = services.worldbook as unknown as {
+          recoverPendingGreenlights?: () => Promise<unknown>;
+        };
+        await worldbookRecovery.recoverPendingGreenlights?.();
+      } catch (error: unknown) {
+        logger.warn(
+          `[UdbApp] Startup pending-greenlight recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      try {
+        const worldbookMigration = services.worldbook as unknown as {
+          migrateLegacyHiddenAgentEntriesIfNeeded?: () => Promise<unknown>;
+        };
+        await worldbookMigration.migrateLegacyHiddenAgentEntriesIfNeeded?.();
+      } catch (error: unknown) {
+        logger.warn(
+          `[UdbApp] Startup legacy hidden Agent entry migration failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
 
       // 4. Router & interceptor are already running (step 0); attach the
       // post-save draft settler and perform the initial chat sync that the

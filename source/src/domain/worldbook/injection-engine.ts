@@ -174,6 +174,26 @@ function isImportantPersonsTableSheet(sheet: TableSheet): boolean {
   return sheet.name.trim() === '重要人物表';
 }
 
+function isChronicleTableSheet(sheet: TableSheet): boolean {
+  return sheet.name.trim() === '纪要表';
+}
+
+/**
+ * Sheets whose fixed/outline/summary exports run on a special path in legacy
+ * `d681465c` (`pipeline.ts` calls the outline/summary/persons updaters
+ * unconditionally; the chronicle sheet is the default row-wise export).
+ * Those exports must not be dropped solely because the generic
+ * `exportConfig.enabled` flag is `false` (PW-33).
+ */
+function isSpecialExportSheet(sheet: TableSheet): boolean {
+  return (
+    isOutlineTableSheet(sheet) ||
+    isSummaryTableSheet(sheet) ||
+    isImportantPersonsTableSheet(sheet) ||
+    isChronicleTableSheet(sheet)
+  );
+}
+
 function renderMarkdownTable(headers: readonly string[], rows: readonly (readonly TableCellValue[])[]): string {
   if (headers.length === 0) return '';
   const headerLine = `| ${headers.join(' | ')} |`;
@@ -387,7 +407,10 @@ export class WorldbookInjectionEngine {
     options?: { readonly outlineEntryEnabled?: boolean },
   ): WorldbookEntryDraft[] {
     const cfg = sheet.exportConfig;
-    if (!cfg.enabled) {
+    // PW-33: special sheets (总体大纲/总结表/纪要表/重要人物表) keep their
+    // fixed/outline/summary exports even when generic `enabled` is false,
+    // matching legacy pipeline where those updaters run unconditionally.
+    if (!cfg.enabled && !isSpecialExportSheet(sheet)) {
       return [];
     }
     // `injectIntoWorldbook === false` suppresses only the main entries;
@@ -763,9 +786,41 @@ export class WorldbookInjectionEngine {
           content = applyTemplate(template, vars, this.logger);
         }
 
-        const keys = !constant && configuredKeywords.length === 0 && firstCell
-          ? [firstCell]
-          : configuredKeywords.slice();
+        // P0-17 (legacy `injection-engine-custom.ts` row-wise export): a
+        // configured keyword that names a column header (e.g. `"编码索引"`)
+        // resolves per-row from that row's cell value (`AM0001`, splitting
+        // comma/Chinese-comma separated values); any other keyword is kept
+        // literally. Copying the header name onto every row made AM-code
+        // triggering impossible.
+        let keys: string[];
+        if (configuredKeywords.length > 0) {
+          const resolvedKeys: string[] = [];
+          const seenKeys = new Set<string>();
+          const pushKey = (key: string): void => {
+            if (!key || seenKeys.has(key)) return;
+            seenKeys.add(key);
+            resolvedKeys.push(key);
+          };
+          for (const keyword of configuredKeywords) {
+            const colIdx = projected.headers.indexOf(keyword);
+            if (colIdx >= 0) {
+              for (const cellKey of splitKeywordsByComma(formatCell(row[colIdx]))) {
+                pushKey(cellKey);
+              }
+            } else {
+              pushKey(keyword);
+            }
+          }
+          keys = resolvedKeys;
+        } else if (!constant && firstCell) {
+          keys = [firstCell];
+        } else {
+          keys = [];
+        }
+        // Legacy: keyword entries with no resolvable keys are skipped.
+        if ((entryType === 'keyword' || entryType === 'selective') && keys.length === 0) {
+          continue;
+        }
 
         drafts.push({
           comment: `${prefix}${baseEntryName}-${rowLabel}`,
@@ -873,9 +928,15 @@ export class WorldbookInjectionEngine {
           cfg.extraIndexPlacement,
           isGlobalTable ? fixedDefaults.index : DEFAULT_EXTRA_INDEX_PLACEMENT,
         );
+        // P0-17: align the summary-index entry name with legacy recognition
+        // (`isSummaryIndexEntry` / crossfire lookup require the
+        // `TavernDB-ACU-CustomExport-纪要索引` form, not `TavernDB-ACU-纪要索引`).
+        const indexComment = indexEntryName === '纪要索引' || indexEntryName === 'CustomExport-纪要索引'
+          ? `${isoPrefix}TavernDB-ACU-CustomExport-纪要索引`
+          : `${prefix}${indexEntryName}`;
 
         drafts.push({
-          comment: `${prefix}${indexEntryName}`,
+          comment: indexComment,
           content: indexContent,
           keys: [],
           secondaryKeys: [],
@@ -1016,24 +1077,29 @@ export class WorldbookInjectionEngine {
 
     const desiredEntries: WorldbookEntryDraft[] = [];
     const combinedSections: string[] = [];
+    // PW-33: legacy pipeline always maintained the global readable table +
+    // wrapper trio on sync; only an explicit `false` opts out.
+    const includeCombinedReadableExport = options?.includeCombinedReadableExport !== false;
 
     for (const { sheet } of getSortedSheets(effectiveCatalog)) {
       const sheetDrafts = this.renderSheetEntries(sheet, isolationKey, {
         outlineEntryEnabled: options?.outlineEntryEnabled,
       });
-      if (sheetDrafts.length === 0) continue;
 
       if (
-        options?.includeCombinedReadableExport &&
+        includeCombinedReadableExport &&
         !isOutlineTableSheet(sheet) &&
         !isSummaryTableSheet(sheet) &&
-        !isImportantPersonsTableSheet(sheet)
+        !isImportantPersonsTableSheet(sheet) &&
+        sheet.exportConfig.injectIntoWorldbook !== false
       ) {
         const projected = this.projectSheetForWorldbook(sheet);
         if (projected.rows.length > 0) {
           combinedSections.push(`## ${sheet.name}\n${renderMarkdownTable(projected.headers, projected.rows)}`);
         }
       }
+
+      if (sheetDrafts.length === 0) continue;
 
       const rowDrafts = sheetDrafts.filter(d => d.raw.udbRole === 'row');
       const otherDrafts = sheetDrafts.filter(d => d.raw.udbRole !== 'row');
@@ -1113,7 +1179,7 @@ export class WorldbookInjectionEngine {
       }
     }
 
-    if (options?.includeCombinedReadableExport && combinedSections.length > 0) {
+    if (includeCombinedReadableExport && combinedSections.length > 0) {
       const isoPrefix = buildIsolationPrefix(isolationKey);
       const normalizedIso = (isolationKey ?? '').trim();
       const readablePlacement = normalizePlacement(

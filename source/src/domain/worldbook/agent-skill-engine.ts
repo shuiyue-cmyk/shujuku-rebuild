@@ -40,6 +40,7 @@ import {
   isProtectedAgentEntry,
   parseSkillMeta,
   parseTakeoverMeta,
+  stripIsolationPrefix,
   stripSkillMeta,
   stripTakeoverMetaStrict,
   type ExtendedAgentTakeoverMeta,
@@ -141,6 +142,11 @@ export const AGENT_DECISION_OUTPUT_SCHEMA = {
   selectedUids: ['<candidate uid as string>'],
   greenlight: true,
   reasoning: '<one-sentence reason>',
+  // Optional master channels (PW-39): parsed when present, ignored otherwise
+  // so legacy `{selectedUids, greenlight, reasoning}` responses stay valid.
+  taskPlan: [{ taskId: '<task id>', run: true, effectiveStage: 1, effectiveOrder: 0, mode: 'sequential', reason: '<one-sentence reason>' }],
+  plotGreenlights: { '<taskId>': [{ entries: ['<candidate uid>'], reason: '<one-sentence reason>' }] },
+  finalGenerationGreenlights: [{ entries: ['<candidate uid>'], reason: '<one-sentence reason>' }],
 } as const;
 
 /** Skillify output schema — the single source the default prompt and parser share. */
@@ -198,13 +204,55 @@ export function buildDefaultAgentSkillifyPromptSegments(): AiChatMessage[] {
   ];
 }
 
+export type AgentWorldbookSnapshotEntryStatus = 'pending' | 'applied';
+
 export interface AgentWorldbookControlSnapshotEntry {
   readonly uid: number | string;
-  readonly takeoverStatus: 'applied';
+  /**
+   * `pending` = snapshot persisted before host entries were disabled (a
+   * crash here leaves entries in their native state); `applied` = the host
+   * mutation actually happened. Legacy records without a status are read
+   * as `applied` (master semantics).
+   */
+  readonly takeoverStatus: AgentWorldbookSnapshotEntryStatus;
   readonly previousEnabled: boolean;
   readonly previousKeys: string[];
-  readonly previousType: 'constant' | 'selective';
+  readonly previousType: 'constant' | 'selective' | 'keyword' | 'vectorized';
   readonly commentHash?: string;
+}
+
+export interface AgentWorldbookRef {
+  readonly bookName: string;
+  readonly uid: number | string;
+  readonly reason?: string;
+  readonly index?: number;
+  readonly tk?: number;
+}
+
+export interface AgentTaskPlanItem {
+  readonly taskId: string;
+  readonly run: boolean;
+  readonly effectiveStage?: number;
+  readonly effectiveOrder?: number;
+  readonly mode?: string;
+  readonly reason?: string;
+}
+
+/** `AgentDecisionResult` plus the optional master plan/greenlight channels (PW-39). */
+export interface ExtendedAgentDecisionResult extends AgentDecisionResult {
+  readonly taskPlan?: readonly AgentTaskPlanItem[];
+  readonly plotGreenlights?: Readonly<Record<string, readonly AgentWorldbookRef[]>>;
+  readonly finalGenerationGreenlights?: readonly AgentWorldbookRef[];
+}
+
+export interface LegacyHiddenAgentMigrationResult {
+  readonly migrated: boolean;
+  readonly controlMigrated: boolean;
+  readonly snapshotMigrated: boolean;
+  readonly skillMetasMigrated: number;
+  readonly greenlightsRecovered: number;
+  readonly booksScanned: readonly string[];
+  readonly sourceBookName?: string;
 }
 
 export interface SkillifyEntriesOptions {
@@ -284,14 +332,18 @@ function readExistingSnapshotBooks(raw: unknown): {
         const uid = item['uid'];
         if (typeof uid !== 'number' && typeof uid !== 'string') continue;
         const previousTypeRaw = item['previousType'];
-        const previousType: 'constant' | 'selective' =
-          typeof previousTypeRaw === 'string' && previousTypeRaw.trim().toLowerCase() === 'constant'
-            ? 'constant'
+        const previousTypeLower = typeof previousTypeRaw === 'string' ? previousTypeRaw.trim().toLowerCase() : '';
+        const previousType: AgentWorldbookControlSnapshotEntry['previousType'] =
+          previousTypeLower === 'constant' || previousTypeLower === 'keyword' || previousTypeLower === 'vectorized'
+            ? previousTypeLower
             : 'selective';
         const commentHashRaw = item['commentHash'];
         valid.push({
           uid,
-          takeoverStatus: 'applied',
+          // PW-36: distinguish a not-yet-applied pending snapshot (written
+          // before host entries are disabled) from an applied one. Legacy
+          // records without a status default to `applied` (master).
+          takeoverStatus: item['takeoverStatus'] === 'pending' ? 'pending' : 'applied',
           previousEnabled: item['previousEnabled'] !== false,
           previousKeys: toStringArray(item['previousKeys']),
           previousType,
@@ -306,6 +358,90 @@ function readExistingSnapshotBooks(raw: unknown): {
     }
   }
   return { selectionSignature, books };
+}
+
+/** Hidden legacy Agent state entry comment (`d681465c` `AGENT_WORLDBOOK_CONFIG_COMMENT_ACU`). */
+export const LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT = 'TavernDB-ACU-AgentWorldbookConfig';
+export const LEGACY_AGENT_GREENLIGHT_ENTRY_PREFIX = 'TavernDB-ACU-AgentGreenlight';
+
+export interface ParsedLegacyAgentWorldbookState {
+  readonly control?: Record<string, unknown>;
+  readonly snapshot?: unknown;
+  readonly updatedAt: number;
+}
+
+/**
+ * Parses a hidden legacy Agent state entry's content (PW-35): the master
+ * v2 `{version:2, kind:'agent_worldbook_state', control, snapshot}` and v1
+ * `{version:1, kind:'agent_worldbook_config', control}` shapes, plus
+ * snapshot-only variants (`kind:'agent_worldbook_snapshot'` or a bare
+ * `{books: {...}}` snapshot record).
+ */
+export function parseLegacyAgentWorldbookStateMeta(content: unknown): ParsedLegacyAgentWorldbookState | null {
+  const text = typeof content === 'string' ? content.trim() : '';
+  if (!text.startsWith('{')) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(raw)) return null;
+  const updatedAtRaw = Number(raw['updatedAt']);
+  const updatedAt = Number.isFinite(updatedAtRaw) ? updatedAtRaw : 0;
+  const controlRaw = raw['control'];
+  const control = isPlainRecord(controlRaw) ? controlRaw : undefined;
+  const kind = typeof raw['kind'] === 'string' ? raw['kind'].trim() : '';
+  if (raw['version'] === 2 && kind === 'agent_worldbook_state') {
+    return { ...(control ? { control } : {}), snapshot: raw['snapshot'], updatedAt };
+  }
+  if (raw['version'] === 1 && kind === 'agent_worldbook_config') {
+    return { ...(control ? { control } : {}), updatedAt };
+  }
+  if (kind === 'agent_worldbook_snapshot') {
+    return { snapshot: isPlainRecord(raw['snapshot']) ? raw['snapshot'] : raw, updatedAt };
+  }
+  // Generic fallback: a record carrying control and/or a snapshot/books map.
+  if (control !== undefined || isPlainRecord(raw['snapshot']) || isPlainRecord(raw['books'])) {
+    return {
+      ...(control ? { control } : {}),
+      snapshot: isPlainRecord(raw['snapshot']) ? raw['snapshot'] : (isPlainRecord(raw['books']) ? raw : undefined),
+      updatedAt,
+    };
+  }
+  return null;
+}
+
+function legacyEntryBaseComment(comment: unknown): string {
+  const text = typeof comment === 'string' ? comment.trim() : '';
+  return stripIsolationPrefix(text).baseComment.trim();
+}
+
+function isLegacyAgentStateEntry(entry: WorldbookEntryRecord): boolean {
+  const base = legacyEntryBaseComment(entry.comment);
+  if (base === LEGACY_AGENT_WORLDBOOK_CONFIG_COMMENT) return true;
+  if (!isProtectedAgentEntry(entry)) return false;
+  return parseLegacyAgentWorldbookStateMeta(entry.content) !== null;
+}
+
+function isLegacyAgentGreenlightEntry(entry: WorldbookEntryRecord): boolean {
+  const base = legacyEntryBaseComment(entry.comment);
+  return base.startsWith(LEGACY_AGENT_GREENLIGHT_ENTRY_PREFIX);
+}
+
+/** Normalizes a legacy hidden control record for the settings sidecar. */
+function normalizeLegacyControlForSidecar(controlRaw: unknown): Record<string, unknown> | null {
+  if (!isPlainRecord(controlRaw)) return null;
+  const out: Record<string, unknown> = { ...controlRaw };
+  const modeRaw = out['mode'];
+  const mode = modeRaw === 'agent' || modeRaw === 'passive' || modeRaw === 'disabled'
+    ? modeRaw
+    : out['enabled'] === true
+      ? 'agent'
+      : 'disabled';
+  out['mode'] = mode;
+  out['enabled'] = mode !== 'disabled';
+  return out;
 }
 
 function parseCustomPromptMessages(raw: unknown): AiChatMessage[] | undefined {
@@ -519,10 +655,125 @@ function uidListFromValue(value: unknown): string[] {
   return [];
 }
 
+function parseFiniteNumberValue(value: unknown): number | undefined {
+  const num = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function refUidFromValue(value: unknown): number | string | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (isPlainRecord(value)) {
+    const uid = value['uid'] ?? value['id'] ?? value['entryUid'];
+    if (typeof uid === 'number' && Number.isFinite(uid)) return uid;
+    if (typeof uid === 'string' && uid.trim()) return uid.trim();
+  }
+  return null;
+}
+
+/**
+ * Normalizes one master greenlight channel value into refs. Accepts direct
+ * ref objects (`{bookName, uid}`), bare uids, and the grouped
+ * `{entries: [...], reason}` shape used by the master decision prompt.
+ * Unknown/invalid items are dropped; valid refs are always preserved.
+ */
+export function normalizeAgentWorldbookRefsValue(value: unknown): AgentWorldbookRef[] {
+  const out: AgentWorldbookRef[] = [];
+  const seen = new Set<string>();
+  const pushRef = (bookName: string, uid: number | string, reason?: string): void => {
+    const key = `${bookName}\u0000${String(uid)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      bookName,
+      uid,
+      ...(reason ? { reason } : {}),
+    });
+  };
+  const visit = (item: unknown, inheritedBookName: string, inheritedReason?: string): void => {
+    if (typeof item === 'number' || typeof item === 'string') {
+      const uid = refUidFromValue(item);
+      if (uid !== null) pushRef(inheritedBookName, uid, inheritedReason);
+      return;
+    }
+    if (!isPlainRecord(item)) return;
+    const bookNameRaw = item['bookName'] ?? item['book'];
+    const bookName = typeof bookNameRaw === 'string' && bookNameRaw.trim()
+      ? bookNameRaw.trim()
+      : inheritedBookName;
+    const reasonRaw = item['reason'] ?? item['reasoning'];
+    const reason = typeof reasonRaw === 'string' && reasonRaw.trim()
+      ? reasonRaw.trim()
+      : inheritedReason;
+    const entriesRaw = item['entries'] ?? item['uids'] ?? item['selectedUids'];
+    if (Array.isArray(entriesRaw)) {
+      for (const sub of entriesRaw) visit(sub, bookName, reason);
+      // A group object may also carry its own uid alongside `entries`.
+    }
+    const uid = refUidFromValue(item);
+    if (uid !== null && !Array.isArray(entriesRaw)) {
+      pushRef(bookName, uid, reason);
+    } else if (uid !== null && Array.isArray(entriesRaw) && entriesRaw.length === 0) {
+      pushRef(bookName, uid, reason);
+    }
+  };
+  if (Array.isArray(value)) {
+    for (const item of value) visit(item, '');
+  } else if (isPlainRecord(value)) {
+    visit(value, '');
+  } else if (typeof value === 'number' || typeof value === 'string') {
+    visit(value, '');
+  }
+  return out;
+}
+
+export function parseAgentTaskPlanValue(value: unknown): AgentTaskPlanItem[] {
+  if (!Array.isArray(value)) return [];
+  const out: AgentTaskPlanItem[] = [];
+  for (const item of value) {
+    if (!isPlainRecord(item)) continue;
+    const taskIdRaw = item['taskId'] ?? item['task_id'] ?? item['id'];
+    const taskId = typeof taskIdRaw === 'string' ? taskIdRaw.trim() : typeof taskIdRaw === 'number' ? String(taskIdRaw) : '';
+    if (!taskId) continue;
+    const runRaw = item['run'] ?? item['enabled'] ?? item['shouldRun'];
+    const run = typeof runRaw === 'boolean' ? runRaw : true;
+    const effectiveStage = parseFiniteNumberValue(item['effectiveStage'] ?? item['effective_stage'] ?? item['stage']);
+    const effectiveOrder = parseFiniteNumberValue(item['effectiveOrder'] ?? item['effective_order'] ?? item['order']);
+    const modeRaw = item['mode'];
+    const reasonRaw = item['reason'] ?? item['reasoning'];
+    out.push({
+      taskId,
+      run,
+      ...(effectiveStage !== undefined ? { effectiveStage } : {}),
+      ...(effectiveOrder !== undefined ? { effectiveOrder } : {}),
+      ...(typeof modeRaw === 'string' && modeRaw.trim() ? { mode: modeRaw.trim() } : {}),
+      ...(typeof reasonRaw === 'string' && reasonRaw.trim() ? { reason: reasonRaw.trim() } : {}),
+    });
+  }
+  return out;
+}
+
+export function parsePlotGreenlightsValue(
+  value: unknown,
+): Record<string, AgentWorldbookRef[]> {
+  const out: Record<string, AgentWorldbookRef[]> = {};
+  if (!isPlainRecord(value)) return out;
+  for (const [taskIdRaw, refsRaw] of Object.entries(value)) {
+    const taskId = taskIdRaw.trim();
+    if (!taskId) continue;
+    const refs = normalizeAgentWorldbookRefsValue(refsRaw);
+    if (refs.length > 0) out[taskId] = refs;
+  }
+  return out;
+}
+
 export interface ParsedAgentDecisionResponse {
   readonly selectedUids: ReadonlySet<string>;
   readonly greenlightGranted: boolean;
   readonly reasoning?: string;
+  readonly taskPlan?: readonly AgentTaskPlanItem[];
+  readonly plotGreenlights?: Readonly<Record<string, readonly AgentWorldbookRef[]>>;
+  readonly finalGenerationGreenlights?: readonly AgentWorldbookRef[];
 }
 
 /**
@@ -567,10 +818,24 @@ export function parseAgentDecisionResponseValue(value: unknown): ParsedAgentDeci
   const reasoning = typeof value['reasoning'] === 'string' && value['reasoning'].trim().length > 0
     ? value['reasoning'].trim()
     : undefined;
+  // PW-39: optional master channels. Only attached when the response actually
+  // carried them, so legacy callers see exactly the historic shape.
+  const taskPlan = parseAgentTaskPlanValue(value['taskPlan'] ?? value['task_plan']);
+  const plotGreenlights = parsePlotGreenlightsValue(value['plotGreenlights'] ?? value['plot_greenlights']);
+  const finalGenerationGreenlights = normalizeAgentWorldbookRefsValue(
+    value['finalGenerationGreenlights'] ?? value['final_generation_greenlights'],
+  );
+  const hasTaskPlan = value['taskPlan'] !== undefined || value['task_plan'] !== undefined;
+  const hasPlotGreenlights = value['plotGreenlights'] !== undefined || value['plot_greenlights'] !== undefined;
+  const hasFinalGreenlights = value['finalGenerationGreenlights'] !== undefined
+    || value['final_generation_greenlights'] !== undefined;
   return {
     selectedUids,
     greenlightGranted,
     ...(reasoning !== undefined ? { reasoning } : {}),
+    ...(hasTaskPlan ? { taskPlan } : {}),
+    ...(hasPlotGreenlights ? { plotGreenlights } : {}),
+    ...(hasFinalGreenlights ? { finalGenerationGreenlights } : {}),
   };
 }
 
@@ -734,6 +999,9 @@ export interface DecisionShardOutcome {
   readonly greenlightGranted: boolean;
   readonly reasoning?: string;
   readonly error?: string;
+  readonly taskPlan?: readonly AgentTaskPlanItem[];
+  readonly plotGreenlights?: Readonly<Record<string, readonly AgentWorldbookRef[]>>;
+  readonly finalGenerationGreenlights?: readonly AgentWorldbookRef[];
 }
 
 export interface AgentSkillCandidateLike {
@@ -967,14 +1235,108 @@ export class AgentWorldbookEngine {
     return undefined;
   }
 
-  /** Reads the persisted takeover snapshot books (primary section or legacy nesting). */
+  /**
+   * Reads the persisted APPLIED takeover snapshot books (primary section or
+   * legacy nesting). Pending records (PW-36, snapshot written but host
+   * entries not yet disabled) are excluded — they never took anything over.
+   */
   readSnapshotBooks(): Record<string, AgentWorldbookControlSnapshotEntry[]> {
+    const all = readExistingSnapshotBooks(this.readSnapshotSectionRaw()).books;
+    const out: Record<string, AgentWorldbookControlSnapshotEntry[]> = {};
+    for (const [bookName, entries] of Object.entries(all)) {
+      const applied = entries.filter(entry => entry.takeoverStatus !== 'pending');
+      if (applied.length > 0) out[bookName] = applied;
+    }
+    return out;
+  }
+
+  /** Snapshot books including `pending` records (takeover/recovery internals). */
+  readSnapshotBooksIncludingPending(): Record<string, AgentWorldbookControlSnapshotEntry[]> {
     return readExistingSnapshotBooks(this.readSnapshotSectionRaw()).books;
   }
 
   /** Book names with taken-over entries in the persisted snapshot. */
   getSnapshotBookNames(): string[] {
     return Object.keys(this.readSnapshotBooks());
+  }
+
+  /**
+   * Pre-takeover view of one entry (PW-38): when Agent takeover is active
+   * the live entry is disabled (or greenlit constant), but non-Agent
+   * readers (table fill / plot / recall) must still see it with its
+   * pre-takeover `enabled`/`constant`/`keys`. Returns the entry unchanged
+   * when it is not effectively taken over (stale snapshot records for
+   * externally restored entries never resurrect old state).
+   */
+  applyPreTakeoverSnapshotView(bookName: string, entry: WorldbookEntryRecord): WorldbookEntryRecord {
+    const parsed = parseTakeoverMeta(entry.comment);
+    const snapshotEntry = this.getSnapshotListForBookIncludingPending(bookName)
+      .find(item => String(item.uid) === String(entry.uid));
+    const isDisabledEntry = entry.enabled === false;
+    const isEnabledEntry = entry.enabled !== false;
+    const useSnapshot = snapshotEntry !== undefined
+      && snapshotEntry.takeoverStatus !== 'pending'
+      && (parsed.meta !== null
+        || parsed.unsupportedVersion
+        || isDisabledEntry
+        || (isEnabledEntry && entry.constant === true));
+    if (useSnapshot && snapshotEntry) {
+      const previousType = snapshotEntry.previousType;
+      const virtual: WorldbookEntryRecord = {
+        ...entry,
+        enabled: snapshotEntry.previousEnabled,
+        constant: previousType === 'constant',
+        selective: previousType === 'selective',
+        keys: snapshotEntry.previousKeys.slice(),
+      };
+      if (previousType === 'vectorized') {
+        virtual.raw = { ...(entry.raw ?? {}), type: 'vectorized' };
+      }
+      return virtual;
+    }
+    if (parsed.meta) {
+      const meta = parsed.meta;
+      const originalType = (meta.originalType ?? '').trim().toLowerCase();
+      const virtual: WorldbookEntryRecord = {
+        ...entry,
+        enabled: meta.originalEnabled,
+        constant: originalType ? originalType === 'constant' : meta.originalConstant,
+        selective: originalType ? originalType === 'selective' : !meta.originalConstant && Boolean(entry.selective),
+        keys: meta.originalKeys.slice(),
+      };
+      if (originalType === 'vectorized') {
+        virtual.raw = { ...(entry.raw ?? {}), type: 'vectorized' };
+      }
+      return virtual;
+    }
+    return entry;
+  }
+
+  /**
+   * PW-38 fallback: after an Agent decision failure, restore every
+   * taken-over entry (in `bookNames`, or every snapshot book when omitted)
+   * to its native pre-takeover state so managed entries are not left
+   * permanently disabled. Also recovers any stranded pending greenlights.
+   * Returns the takeover result (`updated` = entries restored).
+   */
+  async restoreNativeStateAfterAgentDecisionFailure(
+    bookNames?: readonly string[],
+  ): Promise<AgentTakeoverResultWithSkippedReasons> {
+    const targets = dedupeBookNames(bookNames && bookNames.length > 0 ? bookNames : this.getSnapshotBookNames());
+    if (targets.length === 0) {
+      await this.recoverPendingGreenlights();
+      return { ok: true, updated: 0, skipped: 0, failed: 0, errors: [] };
+    }
+    const result = await this.restoreWorldbooks(targets);
+    await this.recoverPendingGreenlights();
+    return result;
+  }
+
+  /** Alias mirroring the master `recoverAgentWorldbookAfterFailure_ACU` name. */
+  async recoverAgentWorldbookAfterDecisionFailure(
+    bookNames?: readonly string[],
+  ): Promise<AgentTakeoverResultWithSkippedReasons> {
+    return this.restoreNativeStateAfterAgentDecisionFailure(bookNames);
   }
 
   // ─── Sidecar Skill-meta storage (`agentWorldbookSkillMetas`) ──────────────
@@ -1114,8 +1476,240 @@ export class AgentWorldbookEngine {
     }
   }
 
+  /**
+   * PW-35: migrates hidden legacy Agent state (master `d681465c`) into the
+   * settings sidecar. Scans bound/known/listed worldbooks for hidden
+   * `TavernDB-ACU-AgentWorldbookConfig` state entries (v2 state JSON in
+   * `content`, v1 config-only), legacy greenlight entries, embedded Skill
+   * meta blocks, and embedded takeover metas. Writes `agentWorldbookControl`
+   * only when that sidecar section is empty, snapshot books only for
+   * missing book/uid records, Skill metas only when missing per entry, and
+   * greenlight refs into the pending-greenlight journal — so the migration
+   * is idempotent and never overwrites newer sidecar state. Hidden host
+   * entries are left in place (they are inert protected entries in the new
+   * architecture); the sidecar becomes the source of truth.
+   */
+  async migrateLegacyHiddenAgentEntriesIfNeeded(
+    bookNames?: readonly string[],
+  ): Promise<LegacyHiddenAgentMigrationResult> {
+    const emptyResult: LegacyHiddenAgentMigrationResult = {
+      migrated: false,
+      controlMigrated: false,
+      snapshotMigrated: false,
+      skillMetasMigrated: 0,
+      greenlightsRecovered: 0,
+      booksScanned: [],
+    };
+    if (!this.host.isWorldbookAvailable()) return emptyResult;
+
+    const sections = this.settings?.getActiveProfile().sections ?? {};
+    const primaryControl = sections['agentWorldbookControl'];
+    const controlSidecarEmpty = !isPlainRecord(primaryControl) || Object.keys(primaryControl).length === 0;
+    const existingSnapshotBooks = this.readSnapshotBooksIncludingPending();
+    const snapshotSidecarEmpty = Object.keys(existingSnapshotBooks).length === 0;
+
+    // Resolve the scan list: explicit > bound > snapshot/skill-known > listed.
+    const scanCandidates: string[] = [];
+    const pushCandidate = (name: string): void => {
+      const trimmed = name.trim();
+      if (trimmed && !scanCandidates.includes(trimmed)) scanCandidates.push(trimmed);
+    };
+    for (const name of bookNames ?? []) pushCandidate(name);
+    try {
+      const binding = await this.host.getCharacterWorldbookBinding();
+      if (binding.primary) pushCandidate(binding.primary);
+      for (const extra of binding.additional) pushCandidate(extra);
+    } catch {
+      // Binding is best-effort; known/listed books below still cover the scan.
+    }
+    for (const name of Object.keys(existingSnapshotBooks)) pushCandidate(name);
+    for (const name of Object.keys(this.readSkillMetasMapFromSettings())) pushCandidate(name);
+    try {
+      for (const name of await this.host.listWorldbooks()) pushCandidate(name);
+    } catch {
+      // Listing is best-effort.
+    }
+
+    const resolvedBooks: string[] = [];
+    for (const candidate of scanCandidates) {
+      const raw = await this.host.resolveRawWorldbookName(candidate).catch((): null => null);
+      const resolved = (raw ?? candidate).trim();
+      if (resolved && !resolvedBooks.includes(resolved)) resolvedBooks.push(resolved);
+    }
+    if (resolvedBooks.length === 0) return emptyResult;
+
+    interface StateCandidate {
+      bookName: string;
+      control?: Record<string, unknown>;
+      snapshot?: unknown;
+      updatedAt: number;
+      score: number;
+    }
+    let bestState: StateCandidate | undefined;
+    const legacyTakeoverByBook = new Map<string, Map<string, AgentWorldbookControlSnapshotEntry>>();
+    const skillMigrations: Array<{ bookName: string; uid: number | string; meta: AgentSkillMeta }> = [];
+    const greenlightSnapshots: TemporaryGreenlightSnapshot[] = [];
+
+    for (const bookName of resolvedBooks) {
+      let entries: WorldbookEntryRecord[] = [];
+      try {
+        entries = await this.host.getWorldbookEntries(bookName);
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (isLegacyAgentStateEntry(entry)) {
+          const parsed = parseLegacyAgentWorldbookStateMeta(entry.content);
+          if (parsed) {
+            const score = parsed.updatedAt + (parsed.snapshot !== undefined ? 1 : 0);
+            if (!bestState || score > bestState.score) {
+              bestState = {
+                bookName,
+                ...(parsed.control ? { control: parsed.control } : {}),
+                ...(parsed.snapshot !== undefined ? { snapshot: parsed.snapshot } : {}),
+                updatedAt: parsed.updatedAt,
+                score,
+              };
+            }
+          }
+          continue;
+        }
+        if (isLegacyAgentGreenlightEntry(entry)) {
+          // Legacy greenlights encoded their refs as JSON in `content`.
+          const refs = normalizeAgentWorldbookRefsValue(
+            (() => {
+              try {
+                const parsed: unknown = JSON.parse(entry.content.trim());
+                if (isPlainRecord(parsed) && Array.isArray(parsed['entries'])) return parsed['entries'];
+                if (isPlainRecord(parsed) && Array.isArray(parsed['greenlights'])) return parsed['greenlights'];
+                return parsed;
+              } catch {
+                return null;
+              }
+            })(),
+          );
+          for (const ref of refs) {
+            greenlightSnapshots.push({
+              bookName: ref.bookName.trim() || bookName,
+              uid: ref.uid,
+              previousEnabled: false,
+              previousConstant: false,
+            });
+          }
+          continue;
+        }
+        if (isProtectedAgentEntry(entry) || isDatabaseGeneratedEntry(entry)) continue;
+        const legacySkill = parseSkillMeta(entry.comment);
+        if (legacySkill && this.getStoredSkillMeta(bookName, entry.uid) === null) {
+          skillMigrations.push({ bookName, uid: entry.uid, meta: legacySkill });
+        }
+        const parsedTakeover = parseTakeoverMeta(entry.comment);
+        if (parsedTakeover.meta) {
+          const bucket = legacyTakeoverByBook.get(bookName) ?? new Map<string, AgentWorldbookControlSnapshotEntry>();
+          bucket.set(String(entry.uid), toSnapshotEntryRecord(entry.uid, parsedTakeover.meta));
+          legacyTakeoverByBook.set(bookName, bucket);
+        }
+      }
+    }
+
+    let controlMigrated = false;
+    if (controlSidecarEmpty && bestState?.control && this.settings) {
+      const normalized = normalizeLegacyControlForSidecar(bestState.control);
+      if (normalized) {
+        const isolationCode = this.settings.getActiveIsolationCode();
+        try {
+          const result = await this.settings.withWrite(draft => {
+            const profile = draft.profiles[isolationCode];
+            if (profile) profile.sections['agentWorldbookControl'] = normalized;
+          });
+          controlMigrated = result.ok === true;
+        } catch {
+          controlMigrated = false;
+        }
+      }
+    }
+
+    // Snapshot: hidden state snapshot first, then legacy takeover metas for
+    // any uid the hidden snapshot did not already cover.
+    const mergedSnapshotBooks: Record<string, AgentWorldbookControlSnapshotEntry[]> = {
+      ...existingSnapshotBooks,
+    };
+    let snapshotSignature = '';
+    if (bestState?.snapshot !== undefined) {
+      const snapshotRaw: unknown = isPlainRecord(bestState.snapshot) && isPlainRecord(bestState.snapshot['books'])
+        ? bestState.snapshot
+        : isPlainRecord(bestState.snapshot)
+          ? { books: bestState.snapshot }
+          : undefined;
+      if (snapshotRaw !== undefined) {
+        const parsedSnapshot = readExistingSnapshotBooks(snapshotRaw);
+        snapshotSignature = parsedSnapshot.selectionSignature;
+        for (const [bookName, entries] of Object.entries(parsedSnapshot.books)) {
+          const current = mergedSnapshotBooks[bookName] ?? [];
+          const currentUids = new Set(current.map(item => String(item.uid)));
+          mergedSnapshotBooks[bookName] = [...current, ...entries.filter(item => !currentUids.has(String(item.uid)))];
+        }
+      }
+    }
+    for (const [bookName, byUid] of legacyTakeoverByBook.entries()) {
+      const current = mergedSnapshotBooks[bookName] ?? [];
+      const currentUids = new Set(current.map(item => String(item.uid)));
+      const additions = [...byUid.values()].filter(item => !currentUids.has(String(item.uid)));
+      if (additions.length > 0) mergedSnapshotBooks[bookName] = [...current, ...additions];
+    }
+    let snapshotMigrated = false;
+    const snapshotBookCount = Object.values(mergedSnapshotBooks).reduce((sum, list) => sum + list.length, 0);
+    const existingSnapshotCount = Object.values(existingSnapshotBooks).reduce((sum, list) => sum + list.length, 0);
+    if (snapshotBookCount > existingSnapshotCount && this.settings) {
+      const signature = snapshotSignature || [...resolvedBooks].sort().join('|');
+      snapshotMigrated = await this.persistSnapshotBooks(mergedSnapshotBooks, signature);
+    } else if (snapshotSidecarEmpty && snapshotBookCount > 0 && !this.settings) {
+      // No settings domain: nothing can be persisted, so this is not a
+      // successful migration — the caller keeps the legacy entries as-is.
+      snapshotMigrated = false;
+    }
+
+    let skillMetasMigrated = 0;
+    for (const migration of skillMigrations) {
+      const ok = await this.persistSkillMetaSidecar(migration.bookName, migration.uid, migration.meta);
+      if (ok) skillMetasMigrated += 1;
+    }
+
+    let greenlightsRecovered = 0;
+    if (greenlightSnapshots.length > 0) {
+      const existingKeys = new Set(
+        this.readPendingGreenlightJournal().map(item => `${item.bookName}\u0000${String(item.uid)}`),
+      );
+      const fresh = greenlightSnapshots.filter(item => !existingKeys.has(`${item.bookName}\u0000${String(item.uid)}`));
+      if (fresh.length > 0) {
+        await this.addPendingGreenlights(fresh);
+        greenlightsRecovered = fresh.length;
+      }
+    }
+
+    return {
+      migrated: controlMigrated || snapshotMigrated || skillMetasMigrated > 0 || greenlightsRecovered > 0,
+      controlMigrated,
+      snapshotMigrated,
+      skillMetasMigrated,
+      greenlightsRecovered,
+      booksScanned: [...resolvedBooks],
+      ...(bestState ? { sourceBookName: bestState.bookName } : {}),
+    };
+  }
+
   private getSnapshotListForBook(bookName: string): AgentWorldbookControlSnapshotEntry[] {
-    const books = this.readSnapshotBooks();
+    return this.getSnapshotListForBookFrom(this.readSnapshotBooks(), bookName);
+  }
+
+  private getSnapshotListForBookIncludingPending(bookName: string): AgentWorldbookControlSnapshotEntry[] {
+    return this.getSnapshotListForBookFrom(this.readSnapshotBooksIncludingPending(), bookName);
+  }
+
+  private getSnapshotListForBookFrom(
+    books: Record<string, AgentWorldbookControlSnapshotEntry[]>,
+    bookName: string,
+  ): AgentWorldbookControlSnapshotEntry[] {
     const exact = books[bookName];
     if (exact) return exact;
     const trimmed = bookName.trim();
@@ -1125,31 +1719,96 @@ export class AgentWorldbookEngine {
     return [];
   }
 
+  /**
+   * Whether a snapshot record + live entry really represents a taken-over
+   * entry. Applied records always count; pending records only count when
+   * the live entry already looks taken over (disabled, or greenlit
+   * enabled+constant) — a pending record over a still-native entry means
+   * the takeover never reached the host (PW-36 crash window).
+   */
+  private isEffectivelyTakenOver(
+    entry: Pick<WorldbookEntryRecord, 'enabled' | 'constant'>,
+    snapshotEntry: AgentWorldbookControlSnapshotEntry | undefined,
+    hasLegacyMeta: boolean,
+  ): boolean {
+    if (hasLegacyMeta) return true;
+    if (!snapshotEntry) return false;
+    if (snapshotEntry.takeoverStatus !== 'pending') return true;
+    return entry.enabled === false || entry.constant === true;
+  }
+
+  private withSnapshotStatus(
+    entry: AgentWorldbookControlSnapshotEntry,
+    status: AgentWorldbookSnapshotEntryStatus,
+  ): AgentWorldbookControlSnapshotEntry {
+    return { ...entry, takeoverStatus: status };
+  }
+
+  /**
+   * Persists snapshot books and reports whether the settings write actually
+   * succeeded (`withWrite` result checked — PW-36). Returns `false` when no
+   * settings domain is wired or the write failed/threw.
+   */
   private async persistSnapshotBooks(
     books: Record<string, AgentWorldbookControlSnapshotEntry[]>,
     selectionSignature: string,
-  ): Promise<void> {
-    if (!this.settings) return;
+  ): Promise<boolean> {
+    if (!this.settings) return false;
     const isolationCode = this.settings.getActiveIsolationCode();
     const now = this.clock.now();
-    await this.settings.withWrite(draft => {
-      const profile = draft.profiles[isolationCode];
-      if (!profile) return;
-      const hasAnyEntries = Object.values(books).some(list => list.length > 0);
-      profile.sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY] = hasAnyEntries
-        ? {
-            active: true,
-            selectionSignature,
-            updatedAt: now,
-            books,
-          }
-        : {
-            active: false,
-            selectionSignature: '',
-            updatedAt: now,
-            books: {},
-          };
-    });
+    const cleanBooks: Record<string, AgentWorldbookControlSnapshotEntry[]> = {};
+    for (const [bookName, entries] of Object.entries(books)) {
+      if (entries.length > 0) cleanBooks[bookName] = entries;
+    }
+    try {
+      const result = await this.settings.withWrite(draft => {
+        const profile = draft.profiles[isolationCode];
+        if (!profile) return;
+        const hasAnyEntries = Object.values(cleanBooks).some(list => list.length > 0);
+        profile.sections[AGENT_WORLDBOOK_CONTROL_SNAPSHOT_SECTION_KEY] = hasAnyEntries
+          ? {
+              active: true,
+              selectionSignature,
+              updatedAt: now,
+              books: cleanBooks,
+            }
+          : {
+              active: false,
+              selectionSignature: '',
+              updatedAt: now,
+              books: {},
+            };
+      });
+      return result.ok === true;
+    } catch (error) {
+      this.logger.warn('[worldbook] Failed to persist Agent takeover snapshot:', formatErrorMessage(error));
+      return false;
+    }
+  }
+
+  /**
+   * Writes a `pending` takeover snapshot and verifies it by re-reading the
+   * settings section (PW-36). Callers MUST abort host mutations when this
+   * returns `false` — disabling entries without a persisted snapshot would
+   * strand them with no recovery record.
+   */
+  private async persistPendingSnapshotChecked(
+    books: Record<string, AgentWorldbookControlSnapshotEntry[]>,
+    selectionSignature: string,
+    expectedPending?: ReadonlyArray<{ bookName: string; uid: number | string }>,
+  ): Promise<boolean> {
+    const ok = await this.persistSnapshotBooks(books, selectionSignature);
+    if (!ok) return false;
+    if (expectedPending && expectedPending.length > 0) {
+      const persisted = this.readSnapshotBooksIncludingPending();
+      for (const expected of expectedPending) {
+        const list = this.getSnapshotListForBookFrom(persisted, expected.bookName);
+        const found = list.some(entry =>
+          String(entry.uid) === String(expected.uid) && entry.takeoverStatus === 'pending');
+        if (!found) return false;
+      }
+    }
+    return true;
   }
 
   private async removeSnapshotUids(resolvedBookName: string, uids: ReadonlySet<string>): Promise<void> {
@@ -1589,6 +2248,13 @@ export class AgentWorldbookEngine {
    * Skill/Takeover blocks from `entry.comment` so the visible entry title
    * stays 100% clean. Legacy embedded takeover meta is still recognised
    * (read-only fallback) for upgrading users.
+   *
+   * PW-36 safety: for newly taken-over entries the snapshot is first
+   * persisted with `takeoverStatus: 'pending'` and verified by re-reading
+   * settings; host entries are disabled only after that succeeds, and the
+   * records are then marked `applied`. If the settings write fails the
+   * book is aborted untouched — entries are never disabled without a
+   * persisted recovery snapshot.
    */
   async takeoverWorldbooks(
     bookNames: readonly string[],
@@ -1603,6 +2269,7 @@ export class AgentWorldbookEngine {
     let failed = 0;
     const errors: string[] = [];
     const skippedReasons: AgentWorldbookSkippedEntryReason[] = [];
+    const selectionSignature = [...targets].sort().join('|');
     const snapshotUpdates: Array<{
       readonly requestedName: string;
       readonly resolvedName: string;
@@ -1640,10 +2307,11 @@ export class AgentWorldbookEngine {
         const toUpdate: WorldbookEntryRecord[] = [];
         const existingTakenOver: AgentWorldbookControlSnapshotEntry[] = [];
         const newlyTakenOver: AgentWorldbookControlSnapshotEntry[] = [];
+        const reconciledSnapshotEntries: AgentWorldbookControlSnapshotEntry[] = [];
         const reconciledUids = new Set<string>();
         const localSkippedReasons: AgentWorldbookSkippedEntryReason[] = [];
         let localSkipped = 0;
-        const snapshotBefore = this.getSnapshotListForBook(rawBookName);
+        const snapshotBefore = this.getSnapshotListForBookIncludingPending(rawBookName);
 
         for (const entry of entries) {
           if (isProtectedAgentEntry(entry) || isDatabaseGeneratedEntry(entry)) {
@@ -1663,8 +2331,10 @@ export class AgentWorldbookEngine {
           const legacyMeta = parsed.meta;
           const effectiveMeta: ExtendedAgentTakeoverMeta | null = legacyMeta
             ?? (snapshotEntry ? snapshotEntryToTakeoverMeta(snapshotEntry) : null);
-          const isAlreadyTakenOver = legacyMeta !== null
-            || (snapshotEntry !== undefined && (entry.enabled === false || entry.constant === true));
+          // PW-36: a pending record over a still-native entry never reached
+          // the host — treat it as not taken over so it is re-evaluated (and
+          // re-taken-over cleanly) instead of being preserved as applied.
+          const isAlreadyTakenOver = this.isEffectivelyTakenOver(entry, snapshotEntry, legacyMeta !== null);
 
           if (isAlreadyTakenOver && effectiveMeta !== null) {
             if (!this.hasUsableSkillMetaForEntry(rawBookName, entry)) {
@@ -1678,23 +2348,26 @@ export class AgentWorldbookEngine {
                 this.logger.warn(
                   `[worldbook] Skipping takeover reconcile for entry ${String(entry.uid)}: missingCommentHash`,
                 );
-                existingTakenOver.push(snapshotEntry ?? toSnapshotEntryRecord(entry.uid, effectiveMeta));
+                existingTakenOver.push(snapshotEntry ? this.withSnapshotStatus(snapshotEntry, 'applied') : toSnapshotEntryRecord(entry.uid, effectiveMeta));
                 localSkipped += 1;
                 localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'missingCommentHash' });
                 continue;
               }
               if (!doesTakeoverCommentHashMatch(effectiveHash, entry.comment)) {
                 this.logger.warn('[worldbook] Skipping takeover reconcile for comment-edited entry:', entry.uid);
-                existingTakenOver.push(snapshotEntry ?? toSnapshotEntryRecord(entry.uid, effectiveMeta));
+                existingTakenOver.push(snapshotEntry ? this.withSnapshotStatus(snapshotEntry, 'applied') : toSnapshotEntryRecord(entry.uid, effectiveMeta));
                 localSkipped += 1;
                 localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'commentChanged' });
                 continue;
               }
               toUpdate.push(buildRestoredEntry(entry, effectiveMeta));
+              reconciledSnapshotEntries.push(
+                snapshotEntry ? this.withSnapshotStatus(snapshotEntry, 'applied') : toSnapshotEntryRecord(entry.uid, effectiveMeta),
+              );
               reconciledUids.add(String(entry.uid));
               continue;
             }
-            existingTakenOver.push(snapshotEntry ?? toSnapshotEntryRecord(entry.uid, effectiveMeta));
+            existingTakenOver.push(snapshotEntry ? this.withSnapshotStatus(snapshotEntry, 'applied') : toSnapshotEntryRecord(entry.uid, effectiveMeta));
             localSkipped += 1;
             // Clean any legacy embedded Skill/Takeover blocks from the title
             // (migrating the legacy Skill meta to sidecar storage first).
@@ -1763,6 +2436,42 @@ export class AgentWorldbookEngine {
           };
         }
 
+        // PW-36: persist + verify the pending snapshot BEFORE disabling any
+        // host entry. On failure abort this book untouched — the entries
+        // stay in their native state and no unrecoverable disabled residue
+        // is created. (Without a settings domain there is nowhere to
+        // persist to; the historic headless behaviour is kept.)
+        if (newlyTakenOver.length > 0 && this.settings) {
+          const pendingList: AgentWorldbookControlSnapshotEntry[] = [
+            ...existingTakenOver,
+            ...reconciledSnapshotEntries,
+            ...newlyTakenOver.map(entry => this.withSnapshotStatus(entry, 'pending')),
+          ];
+          const pendingBooks: Record<string, AgentWorldbookControlSnapshotEntry[]> = {
+            ...this.readSnapshotBooksIncludingPending(),
+            [rawBookName]: pendingList,
+          };
+          const pendingOk = await this.persistPendingSnapshotChecked(
+            pendingBooks,
+            selectionSignature,
+            newlyTakenOver.map(entry => ({ bookName: rawBookName, uid: entry.uid })),
+          );
+          if (!pendingOk) {
+            this.logger.warn(
+              `[worldbook] Aborting takeover for ${rawBookName}: pending snapshot persist failed`,
+            );
+            return {
+              updated: 0,
+              skipped: localSkipped,
+              failed: newlyTakenOver.length,
+              error: `Failed to persist takeover snapshot for ${rawBookName}`,
+              resolvedName: rawBookName,
+              snapshotEntries: existingTakenOver,
+              skippedReasons: localSkippedReasons,
+            };
+          }
+        }
+
         const saved = await this.host.setWorldbookEntries(rawBookName, toUpdate);
         if (!saved) {
           return {
@@ -1806,7 +2515,6 @@ export class AgentWorldbookEngine {
     }
 
     if (this.settings && snapshotUpdates.length > 0) {
-      const signature = [...targets].sort().join('|');
       const existing = readExistingSnapshotBooks(this.readSnapshotSectionRaw());
       const nextBooks: Record<string, AgentWorldbookControlSnapshotEntry[]> = {
         ...existing.books,
@@ -1821,7 +2529,16 @@ export class AgentWorldbookEngine {
           delete nextBooks[item.resolvedName];
         }
       }
-      await this.persistSnapshotBooks(nextBooks, signature);
+      // Marks the PW-36 pending records `applied` (and prunes reconciled
+      // ones). A failure here leaves the verified pending snapshot in
+      // place for the next takeover/recovery pass — surface it instead of
+      // silently reporting success.
+      const finalOk = await this.persistSnapshotBooks(nextBooks, selectionSignature);
+      if (!finalOk) {
+        this.logger.warn('[worldbook] Failed to finalise takeover snapshot; pending records retained for recovery');
+        errors.push('Failed to persist takeover snapshot');
+        failed += 1;
+      }
     }
 
     return {
@@ -1896,7 +2613,7 @@ export class AgentWorldbookEngine {
         const keptEntries: AgentWorldbookControlSnapshotEntry[] = [];
         const localSkippedReasons: AgentWorldbookSkippedEntryReason[] = [];
         let localSkipped = 0;
-        const snapshotBefore = this.getSnapshotListForBook(rawBookName);
+        const snapshotBefore = this.getSnapshotListForBookIncludingPending(rawBookName);
 
         for (const entry of entries) {
           const parsed = parseTakeoverMeta(entry.comment);
@@ -1919,6 +2636,16 @@ export class AgentWorldbookEngine {
             localSkipped += 1;
             continue;
           }
+          // PW-36: a pending record over a still-native entry means the
+          // takeover crashed before disabling anything — there is nothing
+          // to restore; drop the pending record from the snapshot (it is
+          // simply absent from `keptEntries`) and leave the entry untouched.
+          if (
+            snapshotEntry?.takeoverStatus === 'pending'
+            && !this.isEffectivelyTakenOver(entry, snapshotEntry, legacyMeta !== null)
+          ) {
+            continue;
+          }
 
           const effectiveHash = snapshotEntry?.commentHash ?? legacyMeta?.commentHash;
           if (!effectiveHash || effectiveHash.trim().length === 0) {
@@ -1929,7 +2656,8 @@ export class AgentWorldbookEngine {
             );
             keptEntries.push(
               snapshotEntry
-                ?? (legacyMeta ? toSnapshotEntryRecord(entry.uid, legacyMeta) : snapshotEntry!),
+                ? this.withSnapshotStatus(snapshotEntry, 'applied')
+                : (legacyMeta ? toSnapshotEntryRecord(entry.uid, legacyMeta) : snapshotEntry!),
             );
             localSkipped += 1;
             localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'missingCommentHash' });
@@ -1943,7 +2671,8 @@ export class AgentWorldbookEngine {
             this.logger.warn('[worldbook] Skipping restore for comment-edited taken-over entry:', entry.uid);
             keptEntries.push(
               snapshotEntry
-                ?? (legacyMeta ? toSnapshotEntryRecord(entry.uid, legacyMeta) : snapshotEntry!),
+                ? this.withSnapshotStatus(snapshotEntry, 'applied')
+                : (legacyMeta ? toSnapshotEntryRecord(entry.uid, legacyMeta) : snapshotEntry!),
             );
             localSkipped += 1;
             localSkippedReasons.push({ bookName: rawBookName, uid: entry.uid, reason: 'commentChanged' });
@@ -2154,14 +2883,13 @@ export class AgentWorldbookEngine {
       if (!target) return false;
 
       const parsedTakeover = parseTakeoverMeta(target.comment);
-      const snapshotEntry = this.getSnapshotListForBook(rawBookName)
+      const snapshotEntry = this.getSnapshotListForBookIncludingPending(rawBookName)
         .find(item => String(item.uid) === String(target.uid));
       const effectiveMeta: ExtendedAgentTakeoverMeta | null = parsedTakeover.meta
         ?? (!parsedTakeover.unsupportedVersion && snapshotEntry
           ? snapshotEntryToTakeoverMeta(snapshotEntry)
           : null);
-      const isTakenOver = parsedTakeover.meta !== null
-        || (snapshotEntry !== undefined && (target.enabled === false || target.constant === true));
+      const isTakenOver = this.isEffectivelyTakenOver(target, snapshotEntry, parsedTakeover.meta !== null);
       const stripped = stripSkillMeta(target.comment);
       const hasSkillMeta = this.getStoredSkillMeta(rawBookName, target.uid) !== null
         || parseSkillMeta(target.comment) !== null;
@@ -2175,7 +2903,14 @@ export class AgentWorldbookEngine {
         return true;
       }
 
-      if (!hasSkillMeta && stripped === target.comment) return true;
+      if (!hasSkillMeta && stripped === target.comment) {
+        // A pending-over-native record is stale (PW-36): drop it so it can
+        // never be mistaken for a real takeover later.
+        if (snapshotEntry?.takeoverStatus === 'pending') {
+          await this.removeSnapshotUids(rawBookName, new Set([String(target.uid)]));
+        }
+        return true;
+      }
       if (stripped !== target.comment) {
         const saved = await this.host.setWorldbookEntries(rawBookName, [{
           ...target,
@@ -2183,14 +2918,21 @@ export class AgentWorldbookEngine {
         }]);
         if (!saved) return false;
       }
-      return this.removeSkillMetaSidecar(rawBookName, target.uid);
+      const removed = await this.removeSkillMetaSidecar(rawBookName, target.uid);
+      if (removed && snapshotEntry?.takeoverStatus === 'pending') {
+        await this.removeSnapshotUids(rawBookName, new Set([String(target.uid)]));
+      }
+      return removed;
     });
   }
 
   /**
    * Removes `AgentSkillMeta` from all entries across `bookNames`, restoring
    * any currently taken-over entries to their pre-takeover baseline and
-   * cleaning their snapshot records. Returns entries modified.
+   * cleaning their snapshot records. PW-34: clears BOTH sidecar
+   * `agentWorldbookSkillMetas` entries (including orphan uids whose host
+   * entry no longer exists) AND legacy comment-embedded Skill blocks.
+   * Returns entries modified.
    */
   async clearSkillMetas(bookNames: readonly string[]): Promise<number> {
     const targets = dedupeBookNames(bookNames);
@@ -2206,7 +2948,7 @@ export class AgentWorldbookEngine {
         const updates: WorldbookEntryRecord[] = [];
         const restoredUids = new Set<string>();
         const clearedUids = new Set<string>();
-        const snapshotBefore = this.getSnapshotListForBook(rawBookName);
+        const snapshotBefore = this.getSnapshotListForBookIncludingPending(rawBookName);
         for (const entry of entries) {
           const parsedTakeover = parseTakeoverMeta(entry.comment);
           const snapshotEntry = snapshotBefore.find(item => String(item.uid) === String(entry.uid));
@@ -2214,8 +2956,7 @@ export class AgentWorldbookEngine {
             ?? (!parsedTakeover.unsupportedVersion && snapshotEntry
               ? snapshotEntryToTakeoverMeta(snapshotEntry)
               : null);
-          const isTakenOver = parsedTakeover.meta !== null
-            || (snapshotEntry !== undefined && (entry.enabled === false || entry.constant === true));
+          const isTakenOver = this.isEffectivelyTakenOver(entry, snapshotEntry, parsedTakeover.meta !== null);
           const stripped = stripSkillMeta(entry.comment);
           const hasSkillMeta = this.getStoredSkillMeta(rawBookName, entry.uid) !== null
             || parseSkillMeta(entry.comment) !== null;
@@ -2223,15 +2964,24 @@ export class AgentWorldbookEngine {
             updates.push(buildRestoredEntry(entry, effectiveMeta));
             restoredUids.add(String(entry.uid));
             clearedUids.add(String(entry.uid));
-          } else if (hasSkillMeta) {
-            clearedUids.add(String(entry.uid));
-            if (stripped !== entry.comment) {
+          } else if (hasSkillMeta || snapshotEntry?.takeoverStatus === 'pending') {
+            if (hasSkillMeta) clearedUids.add(String(entry.uid));
+            // Pending-over-native records are stale (PW-36): drop them.
+            if (snapshotEntry?.takeoverStatus === 'pending') restoredUids.add(String(entry.uid));
+            if (hasSkillMeta && stripped !== entry.comment) {
               updates.push({
                 ...entry,
                 comment: stripped,
               });
             }
           }
+        }
+        // PW-34: orphan sidecar metas (host entry deleted earlier) are
+        // cleared too — they must not survive a "clear all Skill metas".
+        const sidecarMap = this.readSkillMetasMapFromSettings();
+        for (const key of Object.keys(sidecarMap)) {
+          if (key !== rawBookName && key.trim() !== rawBookName.trim()) continue;
+          for (const uidKey of Object.keys(sidecarMap[key]!)) clearedUids.add(uidKey);
         }
         if (updates.length > 0) {
           const ok = await this.host.setWorldbookEntries(rawBookName, updates);
@@ -2582,11 +3332,30 @@ export class AgentWorldbookEngine {
       const selected = params.candidates.filter(item =>
         parsed.selectedUids.has(String(item.entry.uid)),
       );
+      // PW-39: fill in bookName for bare-uid refs from the shard candidates
+      // (refs that already name a book, or match no candidate, pass through
+      // unchanged so callers keep the model's full answer).
+      const resolveRefs = (refs: readonly AgentWorldbookRef[]): AgentWorldbookRef[] =>
+        refs.map(ref => {
+          if (ref.bookName.trim()) return ref;
+          const match = params.candidates.find(item => String(item.entry.uid) === String(ref.uid));
+          return match ? { ...ref, bookName: match.bookName } : ref;
+        });
+      const resolvedPlotGreenlights = parsed.plotGreenlights
+        ? Object.fromEntries(
+            Object.entries(parsed.plotGreenlights).map(([taskId, refs]) => [taskId, resolveRefs(refs)]),
+          )
+        : undefined;
       return {
         ok: true,
         selected,
         greenlightGranted: parsed.greenlightGranted,
         ...(parsed.reasoning !== undefined ? { reasoning: parsed.reasoning } : {}),
+        ...(parsed.taskPlan !== undefined ? { taskPlan: parsed.taskPlan } : {}),
+        ...(resolvedPlotGreenlights !== undefined ? { plotGreenlights: resolvedPlotGreenlights } : {}),
+        ...(parsed.finalGenerationGreenlights !== undefined
+          ? { finalGenerationGreenlights: resolveRefs(parsed.finalGenerationGreenlights) }
+          : {}),
       };
     } catch (error) {
       return { ok: false, selected: [], greenlightGranted: false, error: formatErrorMessage(error) };
@@ -2704,6 +3473,42 @@ export class AgentWorldbookEngine {
     let selectedCandidates: AgentSkillCandidateLike[] = [];
     let greenlightGranted = true;
     const reasonings: string[] = [];
+    // PW-39 optional channels, merged across shards (taskPlan from the
+    // first shard that carries one, mirroring master's authority shard).
+    let mergedTaskPlan: readonly AgentTaskPlanItem[] | undefined;
+    const mergedPlotGreenlights = new Map<string, AgentWorldbookRef[]>();
+    let hasPlotGreenlights = false;
+    const mergedFinalGreenlights: AgentWorldbookRef[] = [];
+    let hasFinalGreenlights = false;
+    const mergeOptionalChannels = (outcome: DecisionShardOutcome): void => {
+      if (mergedTaskPlan === undefined && outcome.taskPlan !== undefined) {
+        mergedTaskPlan = outcome.taskPlan;
+      }
+      if (outcome.plotGreenlights !== undefined) {
+        hasPlotGreenlights = true;
+        for (const [taskId, refs] of Object.entries(outcome.plotGreenlights)) {
+          const existing = mergedPlotGreenlights.get(taskId) ?? [];
+          const seen = new Set(existing.map(ref => `${ref.bookName}\u0000${String(ref.uid)}`));
+          for (const ref of refs) {
+            const key = `${ref.bookName}\u0000${String(ref.uid)}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            existing.push(ref);
+          }
+          mergedPlotGreenlights.set(taskId, existing);
+        }
+      }
+      if (outcome.finalGenerationGreenlights !== undefined) {
+        hasFinalGreenlights = true;
+        const seen = new Set(mergedFinalGreenlights.map(ref => `${ref.bookName}\u0000${String(ref.uid)}`));
+        for (const ref of outcome.finalGenerationGreenlights) {
+          const key = `${ref.bookName}\u0000${String(ref.uid)}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          mergedFinalGreenlights.push(ref);
+        }
+      }
+    };
 
     if (concurrency > 1 && limitedCandidates.length > 1) {
       const chunkSize = Math.ceil(limitedCandidates.length / concurrency);
@@ -2741,6 +3546,7 @@ export class AgentWorldbookEngine {
         if (!outcome.ok) continue;
         greenlightGranted = greenlightGranted && outcome.greenlightGranted;
         if (outcome.reasoning) reasonings.push(outcome.reasoning);
+        mergeOptionalChannels(outcome);
         for (const item of outcome.selected) {
           const key = `${item.bookName}\u0000${String(item.entry.uid)}`;
           if (seenKeys.has(key)) continue;
@@ -2771,6 +3577,7 @@ export class AgentWorldbookEngine {
       selectedCandidates = [...shard.selected];
       greenlightGranted = shard.greenlightGranted;
       if (shard.reasoning) reasonings.push(shard.reasoning);
+      mergeOptionalChannels(shard);
     }
 
     // Greenlight TK budget: never exceed the configured maximum (relevant
@@ -2808,10 +3615,15 @@ export class AgentWorldbookEngine {
       matchedBy: 'agent_skill' as const,
     }));
 
-    const result: AgentDecisionResult = {
+    const result: ExtendedAgentDecisionResult = {
       ok: true,
       selectedEntries,
       greenlightGranted,
+      ...(mergedTaskPlan !== undefined ? { taskPlan: mergedTaskPlan } : {}),
+      ...(hasPlotGreenlights
+        ? { plotGreenlights: Object.fromEntries(mergedPlotGreenlights.entries()) }
+        : {}),
+      ...(hasFinalGreenlights ? { finalGenerationGreenlights: [...mergedFinalGreenlights] } : {}),
     };
     const reasoning = reasonings.filter(Boolean).join(' | ');
     if (reasoning) {

@@ -20,6 +20,7 @@ import {
   PlotDomainService,
 } from '../../../src/domain/plot';
 import {
+  DEFAULT_TIME_RECALL_PROMPT_GROUP,
   LEGACY_TIME_RECALL_TAIL_CONTENT,
   USER_PREFILL_CONTENT,
   createBuiltinTimeRecallPreset,
@@ -27,6 +28,13 @@ import {
   upgradeTimeRecallPrefill,
   upgradeTimeRecallPromptGroup,
 } from '../../../src/domain/plot/plot-presets';
+
+/** Pristine built-in group with the tail flipped back to the legacy assistant form. */
+function pristineLegacyGroup(): Array<Record<string, unknown>> {
+  const group = DEFAULT_TIME_RECALL_PROMPT_GROUP.map(seg => ({ ...seg }) as Record<string, unknown>);
+  group[group.length - 1] = { role: 'assistant', content: LEGACY_TIME_RECALL_TAIL_CONTENT };
+  return group;
+}
 
 function createFakeClock(initial = 1_000): Clock & { advance(ms: number): void } {
   let now = initial;
@@ -403,13 +411,15 @@ describe('PlotDomainService', () => {
     expect(r1.status).toBe('ok');
     expect(r2.status).toBe('ok');
 
-    // Fail-fast on stage 1 error
+    // Fail-fast on stage 1 error (PW-03: `maxRetries` is the total attempt
+    // count — master parity — so 2 means two gateway calls, and API/transport
+    // exhaustion is what sets `apiRetriesExhausted`).
     let stage2Called = false;
     const failGateway = createMockAiGateway(async (req) => {
       if (req.messages[0]?.content.includes('STAGE2')) {
         stage2Called = true;
       }
-      return 'missing expected tags';
+      throw new Error('API unavailable');
     });
     const failService = new PlotDomainService({ aiGateway: failGateway });
     const failResult = await failService.runPlotProgression({
@@ -418,7 +428,7 @@ describe('PlotDomainService', () => {
         id: 'fail_fast',
         name: 'FailFast',
         tasks: [
-          { id: 's1', name: 'S1', enabled: true, stage: 1, order: 0, prompt: 'STAGE1', extractTags: 'plot', maxRetries: 1 },
+          { id: 's1', name: 'S1', enabled: true, stage: 1, order: 0, prompt: 'STAGE1', extractTags: 'plot', maxRetries: 2 },
           { id: 's2', name: 'S2', enabled: true, stage: 2, order: 0, prompt: 'STAGE2', extractTags: 'out', maxRetries: 0 },
         ],
       },
@@ -427,7 +437,7 @@ describe('PlotDomainService', () => {
     expect(failResult.failedStage).toBe(1);
     expect(failResult.apiRetriesExhausted).toBe(true);
     expect(stage2Called).toBe(false);
-    expect(failGateway.calls).toHaveLength(2); // 1 initial + 1 retry
+    expect(failGateway.calls).toHaveLength(2); // maxRetries = total attempts
   });
 
   it('reads/writes both plotPresets and plotSettings.promptPresets and supports deletion by name', async () => {
@@ -521,23 +531,24 @@ describe('time-recall user prefill upgrade (W6-B #68)', () => {
     expect(group.map(seg => seg.content)).not.toContain(LEGACY_TIME_RECALL_TAIL_CONTENT);
   });
 
-  it('upgradeTimeRecallPromptGroup rewrites only the legacy tail and preserves metadata', () => {
-    const group = [
-      { role: 'system' as const, content: 'SYS' },
-      { ...legacyTail, deletable: true },
-    ];
-    const upgraded = upgradeTimeRecallPromptGroup(group);
+  it('upgradeTimeRecallPromptGroup rewrites only the legacy tail of a pristine built-in group and preserves metadata', () => {
+    const group = pristineLegacyGroup();
+    group[group.length - 1] = { ...legacyTail, deletable: true };
+    const upgraded = upgradeTimeRecallPromptGroup(
+      group as Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+    );
     expect(upgraded).not.toBeNull();
-    expect(upgraded?.[0]).toEqual({ role: 'system', content: 'SYS' });
-    expect(upgraded?.[1]?.role).toBe('user');
-    expect(upgraded?.[1]?.content).toBe(USER_PREFILL_CONTENT);
-    expect((upgraded?.[1] as Record<string, unknown>)['deletable']).toBe(true);
+    expect(upgraded?.[0]).toEqual(DEFAULT_TIME_RECALL_PROMPT_GROUP[0]);
+    const tail = upgraded?.[upgraded.length - 1];
+    expect(tail?.role).toBe('user');
+    expect(tail?.content).toBe(USER_PREFILL_CONTENT);
+    expect((tail as Record<string, unknown>)['deletable']).toBe(true);
     // Original untouched; re-running is a no-op (idempotent null).
-    expect(group[1]?.role).toBe('assistant');
+    expect(group[group.length - 1]?.['role']).toBe('assistant');
     expect(upgraded && upgradeTimeRecallPromptGroup(upgraded)).toBeNull();
   });
 
-  it('does not upgrade non-legacy tails or locked main-slot tails', () => {
+  it('does not upgrade non-legacy tails, locked main-slot tails, or customized groups (PW-12)', () => {
     expect(upgradeTimeRecallPromptGroup([
       { role: 'system', content: 'SYS' },
       { role: 'assistant', content: '收到，我将充分描绘主人的意志' },
@@ -545,6 +556,17 @@ describe('time-recall user prefill upgrade (W6-B #68)', () => {
     expect(upgradeTimeRecallPromptGroup([
       { role: 'system', content: 'SYS' },
       { role: 'assistant', content: LEGACY_TIME_RECALL_TAIL_CONTENT, mainSlot: 'B' },
+    ])).toBeNull();
+    // Customized user group ending with the legacy tail text: never rewritten.
+    const customized = pristineLegacyGroup();
+    customized[2] = { ...customized[2]!, content: '用户改写过的故事上下文' };
+    expect(upgradeTimeRecallPromptGroup(
+      customized as Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+    )).toBeNull();
+    expect(upgradeTimeRecallPromptGroup([
+      { role: 'system', content: 'SYS-RULES' },
+      { role: 'user', content: 'TASK-BODY' },
+      { role: 'assistant', content: LEGACY_TIME_RECALL_TAIL_CONTENT },
     ])).toBeNull();
   });
 
@@ -554,10 +576,7 @@ describe('time-recall user prefill upgrade (W6-B #68)', () => {
       tasks: [
         {
           id: 'defaultPlotTask',
-          promptGroup: [
-            { role: 'system', content: 'SYS' },
-            { role: 'assistant', content: LEGACY_TIME_RECALL_TAIL_CONTENT },
-          ],
+          promptGroup: pristineLegacyGroup(),
         },
       ],
     };
@@ -565,11 +584,12 @@ describe('time-recall user prefill upgrade (W6-B #68)', () => {
     expect(upgraded).not.toBeNull();
     const tasks = upgraded?.['tasks'] as Array<Record<string, unknown>>;
     const group = tasks[0]?.['promptGroup'] as Array<Record<string, unknown>>;
-    expect(group[1]?.['role']).toBe('user');
-    expect(group[1]?.['content']).toBe(USER_PREFILL_CONTENT);
+    const tail = group[group.length - 1]!;
+    expect(tail['role']).toBe('user');
+    expect(tail['content']).toBe(USER_PREFILL_CONTENT);
     const origTasks = holder['tasks'] as Array<Record<string, unknown>>;
     const origGroup = origTasks[0]?.['promptGroup'] as Array<Record<string, unknown>>;
-    expect(origGroup[1]?.['role']).toBe('assistant');
+    expect(origGroup[origGroup.length - 1]?.['role']).toBe('assistant');
     // Already-upgraded holder → null (legacy idempotent migration semantics).
     expect(upgraded && upgradeTimeRecallPrefill(upgraded)).toBeNull();
   });
@@ -580,10 +600,7 @@ describe('time-recall user prefill upgrade (W6-B #68)', () => {
       promptPresets: [
         {
           name: '时间召回',
-          promptGroup: [
-            { role: 'system', content: 'SYS' },
-            { role: 'assistant', content: USER_PREFILL_CONTENT },
-          ],
+          promptGroup: pristineLegacyGroup(),
         },
         { name: '别的预设', promptGroup: [{ role: 'user', content: 'hi' }] },
       ],
@@ -592,15 +609,39 @@ describe('time-recall user prefill upgrade (W6-B #68)', () => {
     expect(upgraded).not.toBeNull();
     const presets = upgraded?.['promptPresets'] as Array<Record<string, unknown>>;
     const group = presets[0]?.['promptGroup'] as Array<Record<string, unknown>>;
-    expect(group[1]?.['role']).toBe('user');
-    expect(group[1]?.['content']).toBe(USER_PREFILL_CONTENT);
+    const tail = group[group.length - 1]!;
+    expect(tail['role']).toBe('user');
+    expect(tail['content']).toBe(USER_PREFILL_CONTENT);
     expect(presets[1]).toBe((settingsHolder['promptPresets'] as unknown[])[1]);
   });
 
-  it('normalizePlotPreset automatically upgrades legacy presets and keeps prefill out of derived prompt', () => {
+  it('normalizePlotPreset automatically upgrades pristine legacy presets and keeps prefill out of derived prompt', () => {
     const normalized = normalizePlotPreset({
       id: 'legacy_recall',
       name: '时间召回',
+      tasks: [
+        {
+          id: 't1',
+          name: 'T1',
+          promptGroup: pristineLegacyGroup(),
+          extractTags: 'recall',
+        },
+      ],
+    });
+    expect(normalized).not.toBeNull();
+    const group = normalized?.tasks[0]?.promptGroup ?? [];
+    const tail = group[group.length - 1];
+    expect(tail?.role).toBe('user');
+    expect(tail?.content).toBe(USER_PREFILL_CONTENT);
+    // Derived legacy prompt contains task text, not the send-time prefill blob.
+    expect(normalized?.tasks[0]?.prompt).toContain('已发生的事件概览');
+    expect(normalized?.tasks[0]?.prompt).not.toContain('我已经完成了思考。');
+    expect(normalized?.tasks[0]?.prompt).not.toContain(LEGACY_TIME_RECALL_TAIL_CONTENT);
+
+    // PW-12: a customized group with the legacy tail is NOT auto-upgraded.
+    const customized = normalizePlotPreset({
+      id: 'custom_recall',
+      name: '自定义召回',
       tasks: [
         {
           id: 't1',
@@ -614,14 +655,8 @@ describe('time-recall user prefill upgrade (W6-B #68)', () => {
         },
       ],
     });
-    expect(normalized).not.toBeNull();
-    const group = normalized?.tasks[0]?.promptGroup ?? [];
-    const tail = group[group.length - 1];
-    expect(tail?.role).toBe('user');
-    expect(tail?.content).toBe(USER_PREFILL_CONTENT);
-    // Derived legacy prompt contains task text, not the send-time prefill blob.
-    expect(normalized?.tasks[0]?.prompt).toContain('TASK-BODY');
-    expect(normalized?.tasks[0]?.prompt).not.toContain('我已经完成了思考。');
-    expect(normalized?.tasks[0]?.prompt).not.toContain(LEGACY_TIME_RECALL_TAIL_CONTENT);
+    const customGroup = customized?.tasks[0]?.promptGroup ?? [];
+    expect(customGroup[customGroup.length - 1]?.role).toBe('assistant');
+    expect(customGroup[customGroup.length - 1]?.content).toBe(LEGACY_TIME_RECALL_TAIL_CONTENT);
   });
 });

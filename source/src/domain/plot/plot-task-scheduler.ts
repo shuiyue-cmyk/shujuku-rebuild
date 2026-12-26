@@ -17,23 +17,30 @@ import {
   type Logger,
 } from '../../core/contracts';
 import { getSortedSheets, type TableCatalog } from '../../core/table-model';
+import {
+  evaluateIfBlocks,
+  evaluateNumericTags,
+  TemplateEvalContext,
+} from '../../core/template-vars';
 import type { AiChatMessage, IAiGateway } from '../contracts';
 import type { IRecallDomain, PlotTaskConfig, PlotTaskLike, PlotTaskRunResult } from '../m4-contracts';
 import { DEFAULT_PLOT_MAX_RETRIES, DEFAULT_PLOT_RECALL_COUNT } from './plot-presets';
 import {
   applyContextTagFilters,
+  applyExcludeRulesToText,
   extractLastTagsFromText,
   formatMergedPlotInjection,
+  formatRecentAiMessagesForPlot,
   hasClosedTagBlock,
   mergeExtractedTags,
+  normalizePlotPromptRole,
   parseContextBoundaryRules,
   parseTagList,
   unwrapUserInput,
+  wrapWorldbookContextForPlot,
 } from './plot-tag-utils';
 
 export const DEFAULT_PLOT_CONCURRENCY = 3;
-
-const SUMMARY_SHEET_NAME_PATTERN = /纪要|大纲|总结|编年史|summary|chronicle|outline/i;
 
 export interface PlotStageGroup {
   readonly stage: number;
@@ -61,6 +68,61 @@ export interface PlotPromptContext {
   readonly recallCount?: number;
   readonly mergedTags: Readonly<Record<string, string>>;
   readonly knownTagNames?: readonly string[];
+  /** Raw preset `contextExcludeRules`, applied to interpolated `$1/$5/$6/$7/$8/$9/$U/$C` values (PW-06). */
+  readonly contextExcludeRules?: unknown;
+  /** Legacy preset `contextExcludeTags`, consulted when no explicit exclude rules. */
+  readonly contextExcludeTags?: string;
+  /** Seed text for `<if>` conditions; defaults to user input + recent messages. */
+  readonly seedContent?: string;
+  /** Shared template-variable store across one task's segments (PW-04). */
+  readonly templateEvalContext?: TemplateEvalContext;
+  /** Random source for `<random>` evaluation (defaults to `Math.random`). */
+  readonly rng?: () => number;
+  readonly logger?: Logger;
+}
+
+export interface PlotTemplateEvalOptions {
+  readonly catalog?: TableCatalog | null;
+  readonly seedContent?: string;
+  readonly plotContent?: string;
+  readonly ctx?: TemplateEvalContext;
+  readonly rng?: () => number;
+  readonly logger?: Logger;
+}
+
+/**
+ * Safely evaluates master's plot template syntax (PW-04) through
+ * `core/template-vars` with ZERO `eval`: `<random>`/`<calc>`/`<max>`/`<min>`
+ * definitions and `$random:`/`$calc:`/`$max:`/`$min:` references via
+ * {@link evaluateNumericTags}, then `<if>` conditional blocks via
+ * {@link evaluateIfBlocks}. Evaluation failures keep the original text.
+ */
+export function evaluatePlotTemplateText(
+  text: string,
+  options: PlotTemplateEvalOptions = {},
+): string {
+  if (!text) return '';
+  const logger = options.logger ?? NOOP_LOGGER;
+  try {
+    const ctx = options.ctx ?? new TemplateEvalContext();
+    let output = evaluateNumericTags(text, ctx, options.rng ?? Math.random, {
+      ...(options.catalog ? { catalog: options.catalog } : {}),
+      logger,
+    });
+    output = evaluateIfBlocks(output, {
+      seedContent: options.seedContent ?? '',
+      plotContent: options.plotContent ?? '',
+      ...(options.catalog ? { catalog: options.catalog } : {}),
+      ctx,
+      rng: options.rng ?? Math.random,
+      logger,
+    });
+    return output;
+  } catch (error) {
+    logger.warn('[plot] Template evaluation failed, keeping original text:',
+      error instanceof Error ? error.message : String(error));
+    return text;
+  }
 }
 
 export interface PlotApiPresetResolutionInputs {
@@ -99,11 +161,23 @@ export interface ExecutePlotStagesOptions {
   readonly contextExtractTags?: string;
   /** Legacy preset `contextExcludeTags` string, consulted when no explicit exclude rules. */
   readonly contextExcludeTags?: string;
+  /** Recent USER floors for the task worldbook trigger window (PW-07). */
+  readonly recentUserMessages?: readonly string[];
+  /** Previous round's raw plot content (`lastPlotContent`), for `{{tag}}` trigger extraction (PW-07). */
+  readonly lastPlotContent?: string;
+  /** Seed text for `<if>` evaluation; defaults to user input + recent messages. */
+  readonly seedContent?: string;
+  readonly rng?: () => number;
   readonly apiPresetResolution?: PlotApiPresetResolutionInputs;
   readonly collectWorldbookForTask?: (
     task: PlotTaskConfig,
     matchText: string,
-  ) => Promise<{ readonly worldbookText: string; readonly worldbookTextNoDb?: string }>;
+  ) => Promise<{
+    readonly worldbookText: string;
+    readonly worldbookTextNoDb?: string;
+    /** `CustomExport-纪要索引` worldbook entry content, when collected (PW-01). */
+    readonly summaryIndexText?: string;
+  }>;
   readonly concurrency?: number;
   readonly signal?: AbortSignal;
   readonly epochGuard?: EpochGuard;
@@ -134,6 +208,20 @@ function isEpochStale(epochGuard?: EpochGuard, expectedEpoch?: EpochToken): bool
 }
 
 /**
+ * Resolves a task's TOTAL attempt budget (PW-03): master's `maxRetries` is an
+ * attempt count, defaulting to {@link DEFAULT_PLOT_MAX_RETRIES} (3). An
+ * explicit non-positive value means a single attempt (no retry); a missing
+ * or non-finite value falls back to the default of 3 attempts.
+ */
+export function resolvePlotMaxAttempts(maxRetries: number | undefined): number {
+  if (maxRetries === undefined || maxRetries === null || !Number.isFinite(maxRetries)) {
+    return DEFAULT_PLOT_MAX_RETRIES;
+  }
+  const floored = Math.floor(maxRetries);
+  return floored > 0 ? floored : 1;
+}
+
+/**
  * Resolves the API preset ID for a plot task in exact precedence order:
  * `plotTaskApiPresetOverridesById[task.id]` > `task.presetId` > `sections.plotApiPreset`
  * > `featurePresetIds.plot` > active preset.
@@ -160,13 +248,19 @@ export function resolvePlotTaskPresetId(
   return undefined;
 }
 
+function cellText(cell: string | number | Uint8Array | null | undefined): string {
+  if (cell === null || cell === undefined) return '';
+  if (cell instanceof Uint8Array) return new TextDecoder().decode(cell).trim();
+  return String(cell).trim();
+}
+
 /** Formats a single table sheet into compact readable markdown lines. */
 function formatSheetAsText(content: readonly (readonly (string | number | Uint8Array | null)[])[]): string {
   if (!Array.isArray(content) || content.length === 0) return '';
   const lines: string[] = [];
   for (const row of content) {
     if (!Array.isArray(row)) continue;
-    const cells = row.map(cell => (cell === null || cell === undefined ? '' : String(cell).trim()));
+    const cells = row.map(cell => cellText(cell));
     if (cells.some(Boolean)) {
       lines.push(`| ${cells.join(' | ')} |`);
     }
@@ -174,13 +268,177 @@ function formatSheetAsText(content: readonly (readonly (string | number | Uint8A
   return lines.join('\n');
 }
 
-/** Extracts `$5` summary/chronicle index table text from a `TableCatalog`. */
+type SummarySheetEntry = ReturnType<typeof getSortedSheets>[number];
+
+/**
+ * Strict summary-sheet priority (PW-01, master `formatSummaryIndexForPlot_ACU`):
+ * exact `纪要表` beats exact `总结表`, which beat looser 纪要/总结 names — a
+ * `总体大纲` sheet earlier in catalog order is NEVER picked over a summary sheet.
+ */
+function pickSummarySheet(sheets: readonly SummarySheetEntry[]): SummarySheetEntry | undefined {
+  const exact = (name: string): SummarySheetEntry | undefined =>
+    sheets.find(entry => entry.sheet.name.trim() === name);
+  return exact('纪要表')
+    ?? exact('总结表')
+    ?? sheets.find(entry => entry.sheet.name.includes('纪要'))
+    ?? sheets.find(entry => entry.sheet.name.includes('总结'));
+}
+
+/** Outline-tier sheet: exact `总体大纲` first, then any 大纲-named sheet. */
+function pickOutlineSheet(sheets: readonly SummarySheetEntry[]): SummarySheetEntry | undefined {
+  return sheets.find(entry => entry.sheet.name.trim() === '总体大纲')
+    ?? sheets.find(entry => entry.sheet.name.includes('大纲'));
+}
+
+/**
+ * Formats one sheet as master's compact two-column summary index
+ * (`概要` + `编码索引` only, `- [idx] 概要: … | 编码索引: …` lines).
+ * Returns `null` when the sheet is empty or lacks either required column
+ * (master then falls back to the outline table).
+ */
+function formatSummarySheetAsIndex(entry: SummarySheetEntry): string | null {
+  const content = entry.sheet.content;
+  if (!Array.isArray(content) || content.length <= 1) return null;
+  const headerRow = Array.isArray(content[0]) ? content[0]! : [];
+  const summaryColIdx = headerRow.findIndex(cell => {
+    const name = cellText(cell);
+    return name === '概览' || name === '概要';
+  });
+  const indexColIdx = headerRow.findIndex(cell => cellText(cell) === '编码索引');
+  if (summaryColIdx === -1 || indexColIdx === -1) return null;
+
+  const rows = content.slice(1).filter(row => Array.isArray(row));
+  let out = '## 表格: 纪要索引\nColumns: 概要, 编码索引\n';
+  if (rows.length === 0) {
+    return `${out}(无数据行)\n`;
+  }
+  rows.forEach((row, idx) => {
+    const summary = cellText(row[summaryColIdx] ?? null);
+    const indexCode = cellText(row[indexColIdx] ?? null);
+    if (summary || indexCode) {
+      out += `- [${idx}] 概要: ${summary} | 编码索引: ${indexCode}\n`;
+    }
+  });
+  return out;
+}
+
+/**
+ * Formats the outline sheet exactly like master's
+ * `formatOutlineTableForPlot_ACU` (header row minus the index column, then
+ * `- [idx] header: value | …` lines, `(空行)` for empty rows).
+ */
+export function formatOutlineTableFromCatalog(catalog: TableCatalog | null | undefined): string {
+  if (!catalog || typeof catalog !== 'object') {
+    return '总体大纲表：未获取到表格数据。';
+  }
+  let sheets: SummarySheetEntry[];
+  try {
+    sheets = getSortedSheets(catalog);
+  } catch {
+    return '总体大纲表：未找到该表或表结构为空。';
+  }
+  const outline = pickOutlineSheet(sheets);
+  if (!outline || !Array.isArray(outline.sheet.content) || outline.sheet.content.length === 0) {
+    return '总体大纲表：未找到该表或表结构为空。';
+  }
+  const headerRow = Array.isArray(outline.sheet.content[0]) ? outline.sheet.content[0]! : [];
+  const headers = headerRow.slice(1).map(cell => cellText(cell)).filter(Boolean);
+  let out = '## 表格: 总体大纲\n';
+  out += headers.length > 0 ? `Columns: ${headers.join(', ')}\n` : 'Columns: (无表头)\n';
+  const rows = outline.sheet.content.slice(1).filter(row => Array.isArray(row));
+  if (rows.length === 0) {
+    return `${out}(无数据行)\n`;
+  }
+  rows.forEach((row, idx) => {
+    const cells = row.slice(1);
+    const parts: string[] = [];
+    for (let i = 0; i < headers.length; i += 1) {
+      const value = cellText(cells[i] ?? null);
+      if (value) parts.push(`${headers[i]}: ${value}`);
+    }
+    out += parts.length > 0 ? `- [${idx}] ${parts.join(' | ')}\n` : `- [${idx}] (空行)\n`;
+  });
+  return out;
+}
+
+/**
+ * Extracts `$5` summary/chronicle index text from a `TableCatalog` following
+ * master's chain (PW-01): strict-priority summary sheet (`纪要表 > 总结表`)
+ * formatted as the compact two-column AM-code index; on any summary failure
+ * the `总体大纲` outline format; explicit master messages when no data exists.
+ */
 export function formatSummaryIndexFromCatalog(catalog: TableCatalog | null | undefined): string {
-  if (!catalog) return '';
-  const sheets = getSortedSheets(catalog);
-  const summarySheet = sheets.find(entry => SUMMARY_SHEET_NAME_PATTERN.test(entry.sheet.name));
-  if (!summarySheet) return '';
-  return formatSheetAsText(summarySheet.sheet.content);
+  if (!catalog || typeof catalog !== 'object') {
+    return '纪要索引：当前未加载到数据库数据。';
+  }
+  let sheets: SummarySheetEntry[];
+  try {
+    sheets = getSortedSheets(catalog);
+  } catch {
+    return formatOutlineTableFromCatalog(catalog);
+  }
+  if (sheets.length === 0) {
+    return '总体大纲表：未找到该表或表结构为空。';
+  }
+  const summarySheet = pickSummarySheet(sheets);
+  if (summarySheet) {
+    const formatted = formatSummarySheetAsIndex(summarySheet);
+    if (formatted !== null) return formatted;
+    // Master: a summary sheet that cannot produce an index falls back to outline.
+    return formatOutlineTableFromCatalog(catalog);
+  }
+  return formatOutlineTableFromCatalog(catalog);
+}
+
+/** Master comment suffix of the exported summary-index worldbook entry. */
+export const SUMMARY_INDEX_WORLDBOOK_COMMENT_SUFFIX = 'CustomExport-纪要索引';
+
+function readWorldbookEntryParts(entry: unknown): { comment: string; content: string } {
+  if (entry === null || typeof entry !== 'object') return { comment: '', content: '' };
+  const rec = entry as Record<string, unknown>;
+  const inner = rec['entry'];
+  const source: Record<string, unknown> = inner !== null && typeof inner === 'object' && !Array.isArray(inner)
+    ? (inner as Record<string, unknown>)
+    : rec;
+  return {
+    comment: typeof source['comment'] === 'string' ? source['comment'].trim() : '',
+    content: typeof source['content'] === 'string' ? source['content'] : '',
+  };
+}
+
+/**
+ * Finds the `CustomExport-纪要索引` worldbook entry content (optionally
+ * isolation-prefixed, e.g. `TavernDB-ACU-CustomExport-纪要索引`) among
+ * collected/raw worldbook entries — master's preferred `$5` source (PW-01).
+ * Returns `''` when no such entry exists.
+ */
+export function findSummaryIndexWorldbookContent(entries: readonly unknown[] | undefined): string {
+  if (!entries) return '';
+  for (const entry of entries) {
+    const { comment, content } = readWorldbookEntryParts(entry);
+    if (comment && content.trim() && comment.endsWith(SUMMARY_INDEX_WORLDBOOK_COMMENT_SUFFIX)) {
+      return content;
+    }
+  }
+  return '';
+}
+
+/**
+ * Resolves the effective `$5` text: explicit caller text first, then the
+ * `CustomExport-纪要索引` worldbook entry, then the catalog chain
+ * (strict summary priority → outline fallback).
+ */
+export function resolveSummaryIndexText(options: {
+  readonly catalog?: TableCatalog | null;
+  readonly worldbookEntries?: readonly unknown[];
+  readonly summaryIndexText?: string;
+}): string {
+  if (typeof options.summaryIndexText === 'string' && options.summaryIndexText.trim()) {
+    return options.summaryIndexText;
+  }
+  const fromWorldbook = findSummaryIndexWorldbookContent(options.worldbookEntries);
+  if (fromWorldbook.trim()) return fromWorldbook;
+  return formatSummaryIndexFromCatalog(options.catalog);
 }
 
 function lookupTableByName(catalog: TableCatalog | null | undefined, name: string): string | undefined {
@@ -245,13 +503,27 @@ export function interpolatePlotPrompt(
 
   const previousTagsFormatted = formatMergedPlotInjection(context.mergedTags);
   const recentText = context.recentMessages?.filter(Boolean).join('\n\n') ?? '';
-  const safeUserInput = unwrapUserInput(context.userInput);
+  // PW-06: apply the preset's `contextExcludeRules` to every interpolated
+  // master placeholder value ($1/$5/$6/$7/$8/$9/$U/$C), exactly like master's
+  // `filterPlotInjectedContent`. Rules parse once per interpolation.
+  const excludeRules = parseContextBoundaryRules(
+    context.contextExcludeRules,
+    context.contextExcludeTags,
+  );
+  const filterInjected = (value: string): string =>
+    excludeRules.length > 0 ? applyExcludeRulesToText(value, excludeRules) : value;
+  const safeUserInput = filterInjected(unwrapUserInput(context.userInput));
   const worldbook = context.worldbookText ?? '';
   const worldbookNoDb = context.worldbookTextNoDb ?? worldbook;
-  const summaryIndex = context.summaryIndexText ?? formatSummaryIndexFromCatalog(context.catalog);
-  const prevHistory = context.previousPlotHistory ?? '';
-  const userPersona = context.userPersona ?? '';
-  const charDesc = context.characterDescription ?? '';
+  const summaryIndex = filterInjected(
+    context.summaryIndexText ?? formatSummaryIndexFromCatalog(context.catalog),
+  );
+  const prevHistory = filterInjected(context.previousPlotHistory ?? '');
+  // PW-06: `$7` uses master's `assistant："…"` + header-prefix formatting over
+  // the (already context-window-filtered) recent AI messages.
+  const recentFormatted = filterInjected(formatRecentAiMessagesForPlot(context.recentMessages));
+  const userPersona = filterInjected(context.userPersona ?? '');
+  const charDesc = filterInjected(context.characterDescription ?? '');
   const sulv1 = String(context.rates?.rateMain ?? 1);
   const sulv2 = String(context.rates?.ratePersonal ?? 1);
   const sulv3 = String(context.rates?.rateErotic ?? 1);
@@ -313,14 +585,19 @@ export function interpolatePlotPrompt(
     return match;
   });
 
-  // Replace legacy $ placeholders (using replacer functions so `$` inside content is never re-interpreted)
+  // Replace legacy $ placeholders (using replacer functions so `$` inside content is never re-interpreted).
+  // PW-06: `$1`/`$9` worldbook injections are exclude-filtered and wrapped in
+  // `<worldbook_context>…</worldbook_context>` when non-empty (master parity);
+  // the `{{worldbook}}` brace form above stays raw for backward compatibility.
+  const wrappedWorldbook = wrapWorldbookContextForPlot(filterInjected(worldbook));
+  const wrappedWorldbookNoDb = wrapWorldbookContextForPlot(filterInjected(worldbookNoDb));
   result = result
-    .replace(/\$1(?![0-9A-Za-z_])/g, () => worldbook)
+    .replace(/\$1(?![0-9A-Za-z_])/g, () => wrappedWorldbook)
     .replace(/\$5(?![0-9A-Za-z_])/g, () => summaryIndex)
     .replace(/\$6(?![0-9A-Za-z_])/g, () => prevHistory)
-    .replace(/\$7(?![0-9A-Za-z_])/g, () => recentText)
+    .replace(/\$7(?![0-9A-Za-z_])/g, () => recentFormatted)
     .replace(/\$8(?![0-9A-Za-z_])/g, () => safeUserInput)
-    .replace(/\$9(?![0-9A-Za-z_])/g, () => worldbookNoDb)
+    .replace(/\$9(?![0-9A-Za-z_])/g, () => wrappedWorldbookNoDb)
     .replace(/\$U(?![0-9A-Za-z_])/g, () => userPersona)
     .replace(/\$C(?![0-9A-Za-z_])/g, () => charDesc);
 
@@ -331,6 +608,19 @@ export function interpolatePlotPrompt(
     .replace(/\bsulv3\b/g, () => sulv3)
     .replace(/\bsulv4\b/g, () => sulv4)
     .replace(/\bzhaohui\b/g, () => zhaohui);
+
+  // PW-04: safely evaluate master's template syntax (`<random>`/`<calc>`/
+  // `<max>`/`<min>`, `$random:` references, `<if>` blocks) in the rendered
+  // task prompt via `core/template-vars` — zero `eval`.
+  result = evaluatePlotTemplateText(result, {
+    catalog: context.catalog,
+    seedContent: context.seedContent
+      ?? [context.userInput, ...(context.recentMessages ?? [])].filter(Boolean).join('\n'),
+    plotContent: context.previousPlotHistory ?? '',
+    ctx: context.templateEvalContext,
+    rng: context.rng,
+    logger: context.logger,
+  });
 
   return result;
 }
@@ -348,9 +638,20 @@ function collectAllTaskTagNames(task: PlotTaskConfig): string[] {
   return parseTagList(combined);
 }
 
+function escapeRegExpForPlot(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Collects the texts a task actually references via `{{tag}}` placeholders
+ * (PW-07 trigger window): this round's merged tags first, then — like
+ * master's `historyTagMap` — every matching `<tag>…</tag>` block extracted
+ * from the previous round's `lastPlotContent`.
+ */
 function collectReferencedTagTexts(
   task: PlotTaskConfig,
   mergedTags: Readonly<Record<string, string>>,
+  lastPlotContent?: string,
 ): string[] {
   const texts: string[] = [];
   const rawPromptText = [
@@ -367,21 +668,55 @@ function collectReferencedTagTexts(
   const pattern = /\{\{\s*([^{}]+?)\s*\}\}/g;
   let match: RegExpExecArray | null = pattern.exec(rawPromptText);
   while (match !== null) {
-    const key = (match[1] ?? '').trim().toLowerCase();
+    const rawKey = (match[1] ?? '').trim();
+    const key = rawKey.toLowerCase();
     const val = lowerLookup.get(key);
-    if (val) texts.push(val);
+    if (val) {
+      texts.push(val);
+    } else if (lastPlotContent && rawKey) {
+      const tagPattern = new RegExp(
+        `<${escapeRegExpForPlot(rawKey)}(?:\\s[^>]*)?>([\\s\\S]*?)</${escapeRegExpForPlot(rawKey)}\\s*>`,
+        'gi',
+      );
+      let tagMatch: RegExpExecArray | null = tagPattern.exec(lastPlotContent);
+      while (tagMatch !== null) {
+        const inner = (tagMatch[1] ?? '').trim();
+        if (inner) texts.push(`<${rawKey}>${inner}</${rawKey}>`);
+        tagMatch = tagPattern.exec(lastPlotContent);
+      }
+    }
     match = pattern.exec(rawPromptText);
   }
   return texts;
 }
 
+/**
+ * True when any of the task's prompt texts references the database-excluded
+ * worldbook placeholder `$9` (master only collects the `$9` variant then).
+ */
+export function taskReferencesDatabaseExcludedWorldbook(task: PlotTaskConfig): boolean {
+  const text = [
+    task.systemPrompt ?? '',
+    task.prompt,
+    ...(task.promptGroup?.map(seg => seg.content) ?? []),
+  ].join('\n');
+  return /(?<!\\)\$9(?![0-9A-Za-z_])/.test(text);
+}
+
 function buildTaskMessages(task: PlotTaskConfig, promptCtx: PlotPromptContext): AiChatMessage[] {
+  // One template-variable store per task render (PW-04): `<random>`/`<calc>`
+  // definitions in an earlier segment are visible to later segments of the
+  // SAME task, but never leak into other tasks.
+  const sharedCtx = promptCtx.templateEvalContext ?? new TemplateEvalContext();
+  const taskCtx: PlotPromptContext = { ...promptCtx, templateEvalContext: sharedCtx };
+
   if (task.promptGroup && task.promptGroup.length > 0) {
     const messages = task.promptGroup
       .filter(segment => segment.content.trim().length > 0)
       .map(segment => ({
-        role: segment.role,
-        content: interpolatePlotPrompt(segment.content, promptCtx),
+        // Master role normalization: legacy `AI` segments stay assistant (PW-12).
+        role: normalizePlotPromptRole(segment.role),
+        content: interpolatePlotPrompt(segment.content, taskCtx),
       }));
     if (messages.length > 0) {
       return messages;
@@ -393,12 +728,12 @@ function buildTaskMessages(task: PlotTaskConfig, promptCtx: PlotPromptContext): 
   if (task.systemPrompt && task.systemPrompt.trim()) {
     messages.push({
       role: 'system',
-      content: interpolatePlotPrompt(task.systemPrompt, promptCtx),
+      content: interpolatePlotPrompt(task.systemPrompt, taskCtx),
     });
   }
   messages.push({
     role: 'user',
-    content: interpolatePlotPrompt(task.prompt, promptCtx),
+    content: interpolatePlotPrompt(task.prompt, taskCtx),
   });
   return messages;
 }
@@ -485,12 +820,16 @@ export async function executePlotStages(
     rates,
     recallCount,
     aiFloorCount,
+    recentUserMessages,
+    lastPlotContent,
     apiPresetResolution,
     collectWorldbookForTask,
     signal,
     epochGuard,
     expectedEpoch,
   } = options;
+  // Previous round's raw content: explicit `lastPlotContent` wins, then `$6`.
+  const lastPlotContentSource = lastPlotContent ?? previousPlotHistory ?? '';
   // `$7` source: preset extract/exclude rules + contextTurns window.
   const effectiveRecentMessages = filterRecentMessagesForContext(recentMessages, {
     contextTurns: options.contextTurns,
@@ -618,14 +957,30 @@ export async function executePlotStages(
           }
 
           // Task-level worldbook collection with referenced {{tag}} text expansion.
-          // Runs when either variant is missing: a globally forced `worldbookText`
-          // ($1) no longer suppresses the per-task database-excluded ($9) collection.
+          // Runs when a needed variant is missing: a globally forced `worldbookText`
+          // ($1) no longer suppresses the per-task database-excluded ($9) collection
+          // when the task actually references `$9` (master parity, PW-02).
           // Explicitly provided variants always win over collected ones per-field.
           let taskWorldbookText = worldbookText;
           let taskWorldbookNoDb = worldbookTextNoDb;
-          if (collectWorldbookForTask && (taskWorldbookText === undefined || taskWorldbookNoDb === undefined)) {
-            const extraTagTexts = collectReferencedTagTexts(task, stagePreviousTagsSnapshot);
-            const matchText = [userInput, ...(effectiveRecentMessages ?? []), ...extraTagTexts].filter(Boolean).join('\n');
+          let taskSummaryIndexText = summaryIndexText;
+          const needsNoDbWorldbook = taskWorldbookNoDb === undefined
+            && taskReferencesDatabaseExcludedWorldbook(task);
+          if (collectWorldbookForTask && (taskWorldbookText === undefined || needsNoDbWorldbook)) {
+            const extraTagTexts = collectReferencedTagTexts(
+              task,
+              stagePreviousTagsSnapshot,
+              lastPlotContentSource,
+            );
+            // PW-07 trigger window: current input + recent user floors + recent
+            // AI floors + referenced {{tag}} contents (this round's tags, then
+            // previous round `lastPlotContent` tag blocks).
+            const matchText = [
+              userInput,
+              ...(recentUserMessages ?? []),
+              ...(effectiveRecentMessages ?? []),
+              ...extraTagTexts,
+            ].filter(Boolean).join('\n');
             const collected = await collectWorldbookForTask(task, matchText);
             if (taskWorldbookText === undefined) {
               taskWorldbookText = collected.worldbookText;
@@ -633,13 +988,16 @@ export async function executePlotStages(
             if (taskWorldbookNoDb === undefined) {
               taskWorldbookNoDb = collected.worldbookTextNoDb ?? collected.worldbookText;
             }
+            if (collected.summaryIndexText !== undefined && collected.summaryIndexText.trim()) {
+              taskSummaryIndexText = collected.summaryIndexText;
+            }
           }
 
           const promptCtx: PlotPromptContext = {
             userInput,
             ...(taskWorldbookText !== undefined ? { worldbookText: taskWorldbookText } : {}),
             ...(taskWorldbookNoDb !== undefined ? { worldbookTextNoDb: taskWorldbookNoDb } : {}),
-            ...(summaryIndexText !== undefined ? { summaryIndexText } : {}),
+            ...(taskSummaryIndexText !== undefined ? { summaryIndexText: taskSummaryIndexText } : {}),
             ...(previousPlotHistory !== undefined ? { previousPlotHistory } : {}),
             ...(userPersona !== undefined ? { userPersona } : {}),
             ...(characterDescription !== undefined ? { characterDescription } : {}),
@@ -647,6 +1005,11 @@ export async function executePlotStages(
             catalog,
             ...(rates !== undefined ? { rates } : {}),
             ...(recallCount !== undefined ? { recallCount } : {}),
+            contextExcludeRules: options.contextExcludeRules,
+            contextExcludeTags: options.contextExcludeTags,
+            ...(options.seedContent !== undefined ? { seedContent: options.seedContent } : {}),
+            ...(options.rng !== undefined ? { rng: options.rng } : {}),
+            logger,
             mergedTags: stagePreviousTagsSnapshot,
             knownTagNames: knownTagNamesSnapshot,
           };
@@ -658,11 +1021,18 @@ export async function executePlotStages(
             extractTagNames.length === 1 && extractTagNames[0]!.toLowerCase() === 'recall';
           const allowEmptyRecallEarly = isSingleRecallTask && (aiFloorCount ?? 99) <= 1;
 
-          const maxRetries = Math.max(0, Math.floor(task.maxRetries ?? DEFAULT_PLOT_MAX_RETRIES));
+          // PW-03 (master parity): `maxRetries` is the TOTAL attempt count
+          // (master loops `attemptIndex < maxRetries`), defaulting to 3 —
+          // not 3 retries after a first attempt (which made 4 calls).
+          const maxAttempts = resolvePlotMaxAttempts(task.maxRetries);
           let lastError = 'Plot task failed';
           let lastRawResponse = '';
+          // Distinguish transport/API failures (gateway threw) from content
+          // quality failures (too short / missing tags): only exhaustion
+          // after API errors sets `apiRetriesExhausted` (master `apiErrorSeen`).
+          let sawApiError = false;
 
-          for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+          for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
             if (activeSignal?.aborted || isEpochStale(epochGuard, expectedEpoch)) {
               return buildAbortedTaskResult(task, elapsed());
             }
@@ -730,8 +1100,9 @@ export async function executePlotStages(
               if (isAbortError(error, activeSignal) || error instanceof StaleEpochError || isEpochStale(epochGuard, expectedEpoch)) {
                 return buildAbortedTaskResult(task, elapsed());
               }
+              sawApiError = true;
               lastError = error instanceof Error ? error.message : String(error);
-              logger.warn(`[plot] Plot task "${task.name}" attempt ${attempt + 1}/${maxRetries + 1} failed:`, lastError);
+              logger.warn(`[plot] Plot task "${task.name}" attempt ${attempt + 1}/${maxAttempts} failed:`, lastError);
             }
           }
 
@@ -744,7 +1115,8 @@ export async function executePlotStages(
             extractedTags: {},
             durationMs: elapsed(),
             error: lastError,
-          };
+            ...(sawApiError ? { apiRetriesExhausted: true } : {}),
+          } as PlotTaskRunResult & { readonly apiRetriesExhausted?: boolean };
         },
         signal,
       );
@@ -767,8 +1139,14 @@ export async function executePlotStages(
       return { aborted: true, staleEpoch: false, taskResults: allTaskResults, mergedTags, injectOnlyTags };
     }
 
-    // Fail-fast: if ANY task in the current stage failed after exhausting retries, abort subsequent stages
+    // Fail-fast: if ANY task in the current stage failed after exhausting retries, abort subsequent stages.
+    // PW-03: `apiRetriesExhausted` is only set when a failed task actually
+    // exhausted API/transport retries — content-quality failures (too short,
+    // missing tags) fail the stage without it.
     if (stageResults.some(result => result.status === 'error')) {
+      const apiExhausted = stageResults.some(
+        result => (result as PlotTaskRunResult & { readonly apiRetriesExhausted?: boolean }).apiRetriesExhausted === true,
+      );
       return {
         aborted: false,
         staleEpoch: false,
@@ -776,7 +1154,7 @@ export async function executePlotStages(
         mergedTags,
         injectOnlyTags,
         failedStage: group.stage,
-        apiRetriesExhausted: true,
+        ...(apiExhausted ? { apiRetriesExhausted: true } : {}),
       };
     }
 

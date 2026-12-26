@@ -45,7 +45,8 @@ const DEFAULT_PLOT_RATES: Record<PlotRateField, number> = {
   ratePersonal: 1,
   rateErotic: 0,
   rateCuckold: 1,
-  recallCount: 20,
+  // Master default for new presets (PW-10): 25, not 20.
+  recallCount: 25,
 };
 
 const BUILTIN_DEFAULT_PRESET = createBuiltinTimeRecallPreset();
@@ -718,7 +719,19 @@ export const usePlotPresetStore = defineStore('acu-v2-plot-presets', {
         return null;
       }
       const presetPayloads = normalizeImportedPresetPayloads(parsed);
-      if (presetPayloads.length === 0) return null;
+      // PW-13: a single-object (vnext export) payload must report its name
+      // conflict too, so callers run the same overwrite confirmation as for
+      // array imports instead of silently overwriting the existing preset.
+      if (presetPayloads.length === 0) {
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const singleName = String((parsed as Record<string, unknown>)['name'] ?? '').trim();
+          if (singleName) {
+            const existing = new Set(readPresetList().map(preset => preset.name));
+            return existing.has(singleName) ? [singleName] : [];
+          }
+        }
+        return null;
+      }
       const existing = new Set(readPresetList().map(preset => preset.name));
       return [...new Set(presetPayloads.map(preset => String(preset['name'] || '').trim()))]
         .filter(name => name && existing.has(name));

@@ -7,6 +7,7 @@
  */
 import { ref, shallowRef } from 'vue';
 import {
+  getUiBridge,
   getUiLogger,
   readSectionFromSettings,
   writeSectionToSettings,
@@ -45,14 +46,146 @@ export type FormFillEntryLoadStatus = 'idle' | 'loading' | 'success' | 'error';
 export type WorldbookEntriesConfigReader = () => Record<string, unknown>;
 
 const WORLDBOOK_CONFIG_SECTION_KEY = 'worldbookConfig';
+const CHARACTER_SETTINGS_SECTION_KEY = 'characterSettings';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function readDefaultConfig(): Record<string, unknown> {
+interface CharacterIdentity {
+  readonly candidates: readonly string[];
+  readonly reliableCandidates: readonly string[];
+  readonly canonicalKey: string;
+  readonly chatId: string;
+  readonly hasReliable: boolean;
+}
+
+/** See `useFormFillWorldbookConfig` — same candidate-key resolution. */
+function resolveCharacterIdentity(): CharacterIdentity {
+  const bridge = getUiBridge();
+  const host = bridge?.runtime.services.host;
+  let avatar = '';
+  let characterName = '';
+  let charId = '';
+  let chatId = '';
+  if (host) {
+    try {
+      avatar = typeof host.getCharacterAvatar === 'function'
+        ? String(host.getCharacterAvatar() ?? '').trim()
+        : '';
+    } catch { /* identity is best-effort */ }
+    try {
+      const character = typeof host.getCurrentCharacter === 'function' ? host.getCurrentCharacter() : null;
+      characterName = String(character?.name ?? '').trim();
+      if (!avatar) {
+        const rawAvatar = character?.raw?.['avatar'];
+        avatar = typeof rawAvatar === 'string' ? rawAvatar.trim() : '';
+      }
+    } catch { /* identity is best-effort */ }
+    try {
+      charId = typeof host.getCharacterId === 'function' ? String(host.getCharacterId() ?? '').trim() : '';
+    } catch { /* identity is best-effort */ }
+    try {
+      chatId = typeof host.getChatId === 'function' ? String(host.getChatId() ?? '').trim() : '';
+    } catch { /* identity is best-effort */ }
+  }
+
+  const reliable: string[] = [];
+  const pushReliable = (key: string): void => {
+    if (key && !reliable.includes(key)) reliable.push(key);
+  };
+  if (avatar) pushReliable(`char:${avatar}`);
+  if (avatar) pushReliable(avatar);
+  if (characterName) pushReliable(`charname:${characterName}`);
+  if (charId) pushReliable(charId);
+  if (charId) pushReliable(`group:${charId}`);
+
+  const candidates = [...reliable];
+  const pushCandidate = (key: string): void => {
+    if (key && !candidates.includes(key)) candidates.push(key);
+  };
+  if (chatId) pushCandidate(chatId);
+  pushCandidate('__default__');
+  pushCandidate('default');
+
+  const canonicalKey = avatar
+    ? `char:${avatar}`
+    : characterName
+      ? `charname:${characterName}`
+      : charId || chatId || '__default__';
+  return {
+    candidates,
+    reliableCandidates: reliable,
+    canonicalKey,
+    chatId,
+    hasReliable: reliable.length > 0,
+  };
+}
+
+function readCharacterSettingsRecord(): Record<string, unknown> {
+  const raw = readSectionFromSettings<unknown>(CHARACTER_SETTINGS_SECTION_KEY, undefined);
+  return isPlainRecord(raw) ? raw : {};
+}
+
+function readProfileWideWorldbookConfig(): Record<string, unknown> | undefined {
   const raw = readSectionFromSettings<unknown>(WORLDBOOK_CONFIG_SECTION_KEY, null);
-  return isPlainRecord(raw) ? { ...raw } : { source: 'character', manualSelection: [], enabledEntries: {} };
+  return isPlainRecord(raw) ? { ...raw } : undefined;
+}
+
+function pickPerCharacterWorldbookConfig(
+  charSettings: Readonly<Record<string, unknown>>,
+  identity: CharacterIdentity,
+): Record<string, unknown> | undefined {
+  for (const candidate of identity.candidates) {
+    const entry = charSettings[candidate];
+    if (!isPlainRecord(entry)) continue;
+    const cfg = entry['worldbookConfig'];
+    if (isPlainRecord(cfg)) return { ...cfg };
+  }
+  return undefined;
+}
+
+function resolveWriteKey(
+  charSettings: Readonly<Record<string, unknown>>,
+  identity: CharacterIdentity,
+): { readonly key: string; readonly moveFrom?: string } {
+  for (const candidate of identity.reliableCandidates) {
+    if (isPlainRecord(charSettings[candidate])) return { key: candidate };
+  }
+  if (
+    identity.hasReliable
+    && identity.chatId
+    && identity.chatId !== identity.canonicalKey
+    && isPlainRecord(charSettings[identity.chatId])
+  ) {
+    return { key: identity.canonicalKey, moveFrom: identity.chatId };
+  }
+  for (const candidate of identity.candidates) {
+    if (isPlainRecord(charSettings[candidate])) return { key: candidate };
+  }
+  return { key: identity.canonicalKey };
+}
+
+function cloneEnabledEntriesMap(value: unknown): Record<string, unknown> {
+  if (!isPlainRecord(value)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [bookName, uids] of Object.entries(value)) {
+    out[bookName] = Array.isArray(uids) ? [...uids] : uids;
+  }
+  return out;
+}
+
+function readDefaultConfig(): Record<string, unknown> {
+  // Per-character config wins; profile-wide config is only a fallback.
+  const identity = resolveCharacterIdentity();
+  const raw = pickPerCharacterWorldbookConfig(readCharacterSettingsRecord(), identity)
+    ?? readProfileWideWorldbookConfig();
+  if (!raw) return { source: 'character', manualSelection: [], enabledEntries: {} };
+  return {
+    ...raw,
+    manualSelection: Array.isArray(raw['manualSelection']) ? [...raw['manualSelection']] : raw['manualSelection'],
+    enabledEntries: cloneEnabledEntriesMap(raw['enabledEntries']),
+  };
 }
 
 function ensureEnabledEntriesMap(cfg: Record<string, unknown>): Record<string, number[]> {
@@ -75,18 +208,33 @@ function persistEnabledEntries(
     void saveDecisionRecallWorldbookConfig(cfg as unknown as DecisionRecallWorldbookConfig);
     return;
   }
+  const identity = resolveCharacterIdentity();
+  const fallbackCfg = readProfileWideWorldbookConfig()
+    ?? { source: 'character', manualSelection: [], enabledEntries: {} };
   void writeSectionToSettings<Record<string, unknown>>(
-    WORLDBOOK_CONFIG_SECTION_KEY,
+    CHARACTER_SETTINGS_SECTION_KEY,
     (current) => {
-      const next = isPlainRecord(current) ? { ...current } : {};
-      const existing = isPlainRecord(next.enabledEntries) ? { ...next.enabledEntries } : {};
+      const base: Record<string, unknown> = isPlainRecord(current) ? { ...current } : {};
+      const { key, moveFrom } = resolveWriteKey(base, identity);
+      const sourceEntry = moveFrom && isPlainRecord(base[moveFrom])
+        ? (base[moveFrom] as Record<string, unknown>)
+        : base[key];
+      const entry: Record<string, unknown> = isPlainRecord(sourceEntry) ? { ...sourceEntry } : {};
+      if (moveFrom) delete base[moveFrom];
+      const currentCfg = isPlainRecord(entry['worldbookConfig'])
+        ? { ...(entry['worldbookConfig'] as Record<string, unknown>) }
+        : { ...fallbackCfg };
+      const existing = isPlainRecord(currentCfg.enabledEntries)
+        ? { ...(currentCfg.enabledEntries as Record<string, unknown>) }
+        : {};
       for (const [bookName, uids] of Object.entries(bookMapUpdates)) {
         existing[bookName] = uids.slice();
       }
-      next.enabledEntries = existing;
-      return next;
+      entry['worldbookConfig'] = { ...currentCfg, enabledEntries: existing };
+      base[key] = entry;
+      return base;
     },
-    { source: 'character', manualSelection: [], enabledEntries: {} },
+    {},
   );
 }
 

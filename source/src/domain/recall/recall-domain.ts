@@ -9,6 +9,7 @@ import { NOOP_LOGGER, SYSTEM_CLOCK, type Clock, type Logger } from '../../core/c
 import type { TableCatalog } from '../../core/table-model';
 import type { IAiGateway, ISettingsDomain, ITableDomain } from '../contracts';
 import type {
+  ChronicleRecallRow,
   ChronicleRecallSettings,
   IRecallDomain,
   IWorldbookDomain,
@@ -19,7 +20,10 @@ import type {
   RecallRunResult,
   WorldbookReadConfig,
 } from '../m4-contracts';
-import type { DecisionApiClient } from './decision-api-client';
+import {
+  resolveDecisionRecallTotalTimeoutMs,
+  type DecisionApiClient,
+} from './decision-api-client';
 import {
   cleanFloorTextForRecall,
   collectRecentAiFloors,
@@ -35,12 +39,15 @@ import {
 } from './model-recall-engine';
 import {
   buildDecisionRecallFinalMessage,
+  buildEmptyRecallPlotTaskResponse,
   buildRecallPlotTaskResponse,
   buildRecallTagBlock,
   canPlotTaskUseRecall,
+  resolveRecallPlotTaskWarning,
 } from './recall-plot-bridge';
 import {
   createDefaultRecallSettings,
+  DEFAULT_MODEL_FIXED_COUNT,
   extractCharacterRecallWorldbookConfig,
   isRecallReplacingPlotTasks,
   isStandaloneRecallActive,
@@ -66,8 +73,10 @@ export interface RecallDomainDeps {
   readonly decisionClient?: DecisionApiClient;
   readonly fetchFn?: typeof fetch;
   /**
-   * Crossfire/vector candidate-pool narrowing. Returning `undefined`/empty
-   * (or throwing) falls back to scoring all chronicle rows — never an error.
+   * Crossfire/vector candidate-pool narrowing. Returning `undefined` (or
+   * throwing) falls back to scoring all chronicle rows — never an error.
+   * Returning codes that only match fixed rows narrows the scoring pool to
+   * empty: scoring is then skipped entirely (legacy `planDecisionRecall`).
    * See `createCrossfireCandidatePoolProvider`.
    */
   readonly candidatePoolProvider?: (
@@ -123,6 +132,7 @@ export interface RecallRunDetail {
   readonly worldbookChars: number;
   readonly missingKey: boolean;
   readonly missingField?: string;
+  readonly endpointError?: string;
   readonly providerLabel?: string;
   readonly errors: readonly string[];
   readonly unscoredCount: number;
@@ -140,6 +150,20 @@ export type ExtendedRecallRunResult = RecallRunResult & RecallRunDetail;
 export interface RecallDetailedRunResult extends Omit<RecallRunResult, 'status'>, RecallRunDetail {
   readonly status: RecallRunStatusEx;
 }
+
+/**
+ * `runForPlotTask` outcome with the recall warning carried in result
+ * metadata (also present on the extended `result`, and forwarded via the
+ * `reportWarning` option). Structurally a `RecallPlotTaskOutcome`.
+ */
+export type RecallPlotTaskOutcomeEx =
+  | { readonly kind: 'aborted' }
+  | {
+    readonly kind: 'done';
+    readonly rawResponse: string;
+    readonly result: ExtendedRecallRunResult;
+    readonly warning?: string;
+  };
 
 /** One recent context floor with explicit authorship (AI floors only are used for scoring). */
 export interface RecallContextFloor {
@@ -190,6 +214,63 @@ export type { RecallProgressCallback, RecallProgressEvent };
 function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
   return error instanceof Error && error.name === 'AbortError';
+}
+
+function createAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  const error = new Error(
+    typeof reason === 'string' && reason.length > 0 ? reason : 'Operation aborted',
+  );
+  error.name = 'AbortError';
+  return error;
+}
+
+/** Races `promise` against `signal` so a host read that ignores its AbortSignal can never stall past the run deadline. */
+function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(createAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value: T) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
+/**
+ * Resolves the whole-run deadline for model recall: explicit override, else
+ * 90s × judgeRuns (legacy `resolveDecisionRecallTotalTimeoutMs_ACU`).
+ */
+function resolveRunTotalTimeoutMs(options: RunRecallOptions, judgeRuns: number): number {
+  return options.totalTimeoutMs !== undefined && Number.isFinite(options.totalTimeoutMs) && options.totalTimeoutMs > 0
+    ? Math.floor(options.totalTimeoutMs)
+    : resolveDecisionRecallTotalTimeoutMs(judgeRuns);
+}
+
+/** Deduplicates chronicle rows by normalized index code (latest row wins), ascending — for deadline-degraded fixed rows. */
+function dedupeChronicleRowsForFixed<T extends { readonly indexCode: string; readonly rowIndex: number }>(
+  rows: readonly T[],
+): readonly T[] {
+  const byCode = new Map<string, T>();
+  for (const row of rows) {
+    const code = row.indexCode.normalize('NFKC').toLowerCase().trim();
+    if (!code) continue;
+    const existing = byCode.get(code);
+    if (!existing || existing.rowIndex < row.rowIndex) byCode.set(code, row);
+  }
+  return Array.from(byCode.values()).sort((a, b) => a.rowIndex - b.rowIndex);
 }
 
 function sliceRecentMessages(
@@ -301,6 +382,7 @@ export function buildRecallWorldbookReadConfig(
 export interface RecallWarningDetail {
   readonly missingKey?: boolean;
   readonly missingField?: string;
+  readonly endpointError?: string;
   readonly providerLabel?: string;
   readonly batchCount?: number;
   readonly failedBatchCount?: number;
@@ -311,10 +393,19 @@ export interface RecallWarningDetail {
   readonly timedOut?: boolean;
 }
 
-/** Legacy warning texts for degraded model recall (missing key / failed batches / missing answers). */
+/**
+ * Legacy warning texts for degraded model recall (missing endpoint/key/model,
+ * invalid endpoint, failed batches, missing answers). Endpoint problems are
+ * reported FIRST — a missing/invalid endpoint must never be misreported as
+ * 「决策模型漏答了 N 条纪要」 (legacy `endpoint.missing` gate wins over
+ * `unscoredCount`).
+ */
 export function describeDecisionRecallWarning(detail: RecallWarningDetail): string {
   const fixedCount = detail.fixedCount ?? 0;
-  if (detail.missingKey) {
+  if (detail.endpointError) {
+    return `决策召回接口地址无效：${detail.endpointError}，本次只带上最新 ${fixedCount} 条纪要。`;
+  }
+  if (detail.missingKey || detail.missingField) {
     return `决策召回还没填 ${detail.providerLabel ?? '决策接口'} ${detail.missingField || 'Key'}，本次只带上最新 ${fixedCount} 条纪要。`;
   }
   if (detail.timedOut) {
@@ -409,7 +500,10 @@ export class RecallDomainService implements IRecallDomain {
    */
   getSettings(): ExtendedChronicleRecallSettings {
     if (!this.settingsDomain) {
-      return normalizeRecallSettings(createDefaultRecallSettings());
+      return {
+        ...normalizeRecallSettings(createDefaultRecallSettings()),
+        decisionRecallWorldbookConfig: { source: 'active', enabledEntries: {} },
+      };
     }
     const profile = this.settingsDomain.getActiveProfile();
     const rawSection = profile?.sections?.[RECALL_SETTINGS_SECTION_KEY];
@@ -418,7 +512,16 @@ export class RecallDomainService implements IRecallDomain {
     if (characterConfig) {
       return { ...normalized, decisionRecallWorldbookConfig: characterConfig };
     }
-    return normalized;
+    if (normalized.decisionRecallWorldbookConfig) {
+      return normalized;
+    }
+    // Legacy default (`decision-recall-worldbook.ts`): nothing saved means
+    // the active （正文接收） worldbook, exactly like test recall — never an
+    // absent config that silently sends worldbookChars = 0.
+    return {
+      ...normalized,
+      decisionRecallWorldbookConfig: { source: 'active', enabledEntries: {} },
+    };
   }
 
   private readCharacterWorldbookConfigFromProfile(
@@ -556,67 +659,115 @@ export class RecallDomainService implements IRecallDomain {
       // Decision-model recall engine. Endpoint problems (missing key/url/
       // model, unreachable gateway) degrade inside the engine to the fixed
       // latest rows with a warning — they never become `status: 'error'`.
-      const candidateRowKeys = await this.resolveCandidateRowKeys(options);
+      //
+      // One run controller + total-deadline timer is armed BEFORE any async
+      // host read (legacy `runDecisionRecall_ACU`): its signal bounds the
+      // crossfire candidate-pool load and the attached-worldbook load, so a
+      // slow/hung host read can neither block the send forever nor ignore
+      // stop. The engine receives the caller's original signal (preserving
+      // its partial-result-on-deadline semantics) plus the REMAINING budget,
+      // so both timers share the same absolute deadline.
+      const runTotalTimeoutMs = resolveRunTotalTimeoutMs(options, settings.judgeRuns);
+      const runDeadlineAt = Date.now() + runTotalTimeoutMs;
+      const runController = new AbortController();
+      let runTimedOut = false;
+      let runStopError = '';
+      const stopRunOnTimeout = (): void => {
+        runTimedOut = true;
+        runStopError = `决策召回总时长超过时限，未打完分的组已跳过（${Math.round(runTotalTimeoutMs / 1000)} 秒）`;
+        if (!runController.signal.aborted) runController.abort(new Error(runStopError));
+      };
+      const onExternalAbort = (): void => {
+        if (!runController.signal.aborted) {
+          runController.abort(options.signal?.reason);
+        }
+      };
+      options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+      const runTimer = setTimeout(stopRunOnTimeout, runTotalTimeoutMs);
+      try {
+        let candidateRowKeys: ReadonlySet<string> | undefined;
+        try {
+          candidateRowKeys = await this.resolveCandidateRowKeys(options, runController.signal);
+        } catch (error) {
+          if (runTimedOut && !options.signal?.aborted) {
+            return this.buildTimedOutFixedResult(parsedRows.rows, engine, startedAt, settings, options.userInput, runStopError);
+          }
+          throw error;
+        }
+        if (runTimedOut && !options.signal?.aborted) {
+          return this.buildTimedOutFixedResult(parsedRows.rows, engine, startedAt, settings, options.userInput, runStopError);
+        }
+        if (options.signal?.aborted) {
+          return this.buildResult('aborted', engine, [], startedAt, settings, options.userInput);
+        }
 
-      const modelResult = await runModelChronicleRecall({
-        userInput: options.userInput,
-        recentMessages,
-        rows: parsedRows.rows,
-        settings,
-        worldbookTextLoader: () => this.loadRecallWorldbookText(options, settings, recentMessages, cleanOptions),
-        ...(candidateRowKeys !== undefined ? { candidateRowKeys } : {}),
-        ...(options.candidateSource ? { candidateSource: options.candidateSource } : {}),
-        ...(this.aiGateway ? { aiGateway: this.aiGateway } : {}),
-        ...(this.decisionClient ? { decisionClient: this.decisionClient } : {}),
-        ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
-        signal: options.signal,
-        onProgress: options.onProgress,
-        ...(options.totalTimeoutMs !== undefined ? { totalTimeoutMs: options.totalTimeoutMs } : {}),
-        ...(cleanOptions?.excludeRules !== undefined ? { contextExcludeRules: cleanOptions.excludeRules } : {}),
-        ...(cleanOptions?.excludeTags !== undefined ? { contextExcludeTags: cleanOptions.excludeTags } : {}),
-      });
+        const remainingTimeoutMs = Math.max(1, runDeadlineAt - Date.now());
+        const modelResult = await runModelChronicleRecall({
+          userInput: options.userInput,
+          recentMessages,
+          rows: parsedRows.rows,
+          settings,
+          worldbookTextLoader: () => this.loadRecallWorldbookText(options, settings, recentMessages, cleanOptions, runController.signal),
+          ...(candidateRowKeys !== undefined ? { candidateRowKeys } : {}),
+          ...(options.candidateSource ? { candidateSource: options.candidateSource } : {}),
+          ...(this.aiGateway ? { aiGateway: this.aiGateway } : {}),
+          ...(this.decisionClient ? { decisionClient: this.decisionClient } : {}),
+          ...(this.fetchFn ? { fetchFn: this.fetchFn } : {}),
+          signal: options.signal,
+          onProgress: options.onProgress,
+          totalTimeoutMs: remainingTimeoutMs,
+          ...(cleanOptions?.excludeRules !== undefined ? { contextExcludeRules: cleanOptions.excludeRules } : {}),
+          ...(cleanOptions?.excludeTags !== undefined ? { contextExcludeTags: cleanOptions.excludeTags } : {}),
+        });
 
-      const warning = describeDecisionRecallWarning({
-        missingKey: modelResult.missingKey,
-        missingField: modelResult.missingField,
-        providerLabel: modelResult.providerLabel,
-        batchCount: modelResult.batchCount,
-        failedBatchCount: modelResult.failedBatchCount,
-        failedRunCount: modelResult.failedRunCount,
-        judgeRuns: settings.judgeRuns,
-        unscoredCount: modelResult.unscoredCount,
-        fixedCount: modelResult.fixed?.length ?? modelResult.hits.filter(hit => hit.pinned).length,
-        timedOut: modelResult.timedOut,
-      });
-      const detail = emptyRecallDetail({
-        candidateSource: modelResult.candidateSource ?? 'all',
-        candidateCount: modelResult.candidateCount ?? 0,
-        scored: modelResult.scored ?? [],
-        unscored: modelResult.unscored ?? [],
-        fixed: modelResult.fixed ?? [],
-        batchCount: modelResult.batchCount ?? 0,
-        failedBatchCount: modelResult.failedBatchCount ?? 0,
-        failedRunCount: modelResult.failedRunCount ?? 0,
-        worldbookChars: modelResult.worldbookChars ?? 0,
-        missingKey: modelResult.missingKey ?? false,
-        ...(modelResult.missingField !== undefined ? { missingField: modelResult.missingField } : {}),
-        ...(modelResult.providerLabel !== undefined ? { providerLabel: modelResult.providerLabel } : {}),
-        errors: modelResult.errors ?? (modelResult.error ? [modelResult.error] : []),
-        unscoredCount: modelResult.unscoredCount ?? 0,
-        ...(modelResult.timedOut ? { timedOut: true } : {}),
-        ...(warning ? { warning } : {}),
-      });
+        const effectiveTimedOut = modelResult.timedOut === true || runTimedOut;
+        const warning = describeDecisionRecallWarning({
+          missingKey: modelResult.missingKey,
+          missingField: modelResult.missingField,
+          endpointError: modelResult.endpointError,
+          providerLabel: modelResult.providerLabel,
+          batchCount: modelResult.batchCount,
+          failedBatchCount: modelResult.failedBatchCount,
+          failedRunCount: modelResult.failedRunCount,
+          judgeRuns: settings.judgeRuns,
+          unscoredCount: modelResult.unscoredCount,
+          fixedCount: modelResult.fixed?.length ?? modelResult.hits.filter(hit => hit.pinned).length,
+          timedOut: effectiveTimedOut,
+        });
+        const detail = emptyRecallDetail({
+          candidateSource: modelResult.candidateSource ?? 'all',
+          candidateCount: modelResult.candidateCount ?? 0,
+          scored: modelResult.scored ?? [],
+          unscored: modelResult.unscored ?? [],
+          fixed: modelResult.fixed ?? [],
+          batchCount: modelResult.batchCount ?? 0,
+          failedBatchCount: modelResult.failedBatchCount ?? 0,
+          failedRunCount: modelResult.failedRunCount ?? 0,
+          worldbookChars: modelResult.worldbookChars ?? 0,
+          missingKey: modelResult.missingKey ?? false,
+          ...(modelResult.missingField !== undefined ? { missingField: modelResult.missingField } : {}),
+          ...(modelResult.endpointError !== undefined ? { endpointError: modelResult.endpointError } : {}),
+          ...(modelResult.providerLabel !== undefined ? { providerLabel: modelResult.providerLabel } : {}),
+          errors: modelResult.errors ?? (modelResult.error ? [modelResult.error] : []),
+          unscoredCount: modelResult.unscoredCount ?? 0,
+          ...(effectiveTimedOut ? { timedOut: true } : {}),
+          ...(warning ? { warning } : {}),
+        });
 
-      if (modelResult.hits.length === 0) {
-        return this.buildResult('empty', engine, [], startedAt, settings, options.userInput, {
+        if (modelResult.hits.length === 0) {
+          return this.buildResult('empty', engine, [], startedAt, settings, options.userInput, {
+            error: modelResult.error,
+            detail,
+          });
+        }
+        return this.buildResult('ok', engine, modelResult.hits, startedAt, settings, options.userInput, {
           error: modelResult.error,
           detail,
         });
+      } finally {
+        clearTimeout(runTimer);
+        options.signal?.removeEventListener('abort', onExternalAbort);
       }
-      return this.buildResult('ok', engine, modelResult.hits, startedAt, settings, options.userInput, {
-        error: modelResult.error,
-        detail,
-      });
     } catch (error) {
       if (isAbortError(error, options.signal)) {
         this.logger.debug('[RecallDomain] Recall aborted');
@@ -642,26 +793,96 @@ export class RecallDomainService implements IRecallDomain {
       catalog?: TableCatalog | null;
       signal?: AbortSignal;
       onProgress?: RecallProgressCallback;
+      /** Receives the recall warning (missing key/endpoint, partial batch failure, …) for caller/report surfacing. */
+      reportWarning?: (warning: string) => void;
+      /** Alias for `reportWarning`. */
+      onWarning?: (warning: string) => void;
       decisionRecallWorldbookConfig?: RecallWorldbookConfigRaw;
       characterWorldbookConfig?: RecallWorldbookConfigRaw;
       worldbookConfig?: RecallWorldbookConfigRaw;
       characterKey?: string;
+      totalTimeoutMs?: number;
+      candidateRowKeys?: ReadonlySet<string>;
+      candidateSource?: 'crossfire_index' | 'all';
     },
   ): Promise<RecallPlotTaskOutcome> {
-    const result = await this.runRecall(options);
+    const reportWarning = (warning: string): void => {
+      const reporter = options.reportWarning ?? options.onWarning;
+      if (!reporter) return;
+      try {
+        reporter(warning);
+      } catch {
+        // Warning observers must never break plot progression.
+      }
+    };
+
+    let result: ExtendedRecallRunResult;
+    try {
+      result = await this.runRecall(options);
+    } catch (error) {
+      if (isAbortError(error, options.signal)) {
+        return { kind: 'aborted' };
+      }
+      // Legacy plot-task behaviour: a non-abort recall failure must not fail
+      // the task/stage — return an empty recall block and keep going, with
+      // the failure forwarded as a warning.
+      const message = error instanceof Error ? error.message : String(error);
+      let engineLabel = '决策召回';
+      let engineType: RecallEngineType = 'model';
+      let plotSettings: ExtendedChronicleRecallSettings | undefined;
+      try {
+        plotSettings = this.getSettings();
+        engineType = plotSettings.engine;
+        engineLabel = engineType === 'local' ? '本地召回' : '决策召回';
+      } catch {
+        plotSettings = undefined;
+      }
+      const warning = `${engineLabel}出错，本轮不带召回的纪要：${message}`;
+      this.logger.warn('[RecallDomain] Plot-task recall failed, continuing with empty recall block:', message);
+      reportWarning(warning);
+      const fallbackSettings = plotSettings ?? normalizeRecallSettings(createDefaultRecallSettings());
+      const errorResult = this.buildResult('error', engineType, [], this.clock.now(), fallbackSettings, options.userInput, {
+        error: message,
+        detail: emptyRecallDetail({ errors: [message], warning }),
+      }) as ExtendedRecallRunResult;
+      const outcome: RecallPlotTaskOutcomeEx = {
+        kind: 'done',
+        rawResponse: buildEmptyRecallPlotTaskResponse(task),
+        result: errorResult,
+        warning,
+      };
+      return outcome;
+    }
 
     if (result.status === 'aborted') {
       return { kind: 'aborted' };
     }
 
+    const warning = resolveRecallPlotTaskWarning(result);
+    if (warning) reportWarning(warning);
+
+    if (result.status === 'error') {
+      // Graceful degradation (legacy): errored recall yields a safe empty
+      // recall block so the plot task completes with no recalled rows.
+      const outcome: RecallPlotTaskOutcomeEx = {
+        kind: 'done',
+        rawResponse: buildEmptyRecallPlotTaskResponse(task),
+        result,
+        ...(warning ? { warning } : {}),
+      };
+      return outcome;
+    }
+
     const codes = result.status === 'ok' ? result.codes : [];
     const rawResponse = buildRecallPlotTaskResponse(task, codes);
 
-    return {
+    const outcome: RecallPlotTaskOutcomeEx = {
       kind: 'done',
       rawResponse,
       result,
+      ...(warning ? { warning } : {}),
     };
+    return outcome;
   }
 
   dispose(): void {
@@ -695,17 +916,36 @@ export class RecallDomainService implements IRecallDomain {
 
   private async resolveCandidateRowKeys(
     options: RunRecallOptions,
+    runSignal?: AbortSignal,
   ): Promise<ReadonlySet<string> | undefined> {
     if (options.candidateRowKeys !== undefined) {
-      return options.candidateRowKeys.size > 0 ? options.candidateRowKeys : undefined;
+      // Preserve an explicitly empty crossfire narrowing (keys empty, source
+      // crossfire): the engine then scores nothing instead of all rows.
+      return options.candidateRowKeys.size > 0 || options.candidateSource === 'crossfire_index'
+        ? options.candidateRowKeys
+        : undefined;
     }
     if (!this.candidatePoolProvider) return undefined;
+    const effectiveSignal = runSignal ?? options.signal;
     try {
-      const keys = await this.candidatePoolProvider(options.userInput, options.signal);
+      const providerPromise = Promise.resolve().then(
+        () => this.candidatePoolProvider?.(options.userInput, effectiveSignal),
+      );
+      const keys = effectiveSignal
+        ? await raceWithAbortSignal(providerPromise, effectiveSignal)
+        : await providerPromise;
+      // A non-empty key set is narrowing even when every key matches only
+      // fixed rows (the narrowed pool is then empty — engine skips scoring).
+      // An empty/missing result means the index was unavailable: full pool.
       return keys && keys.size > 0 ? keys : undefined;
     } catch (error) {
-      // A broken crossfire index provider falls back to the full pool.
-      if (isAbortError(error, options.signal)) throw error;
+      // A broken crossfire index provider falls back to the full pool;
+      // aborts (caller stop or the run deadline) propagate to the caller.
+      if (isAbortError(error, effectiveSignal) || isAbortError(error, options.signal)) {
+        if (error instanceof Error && error.name === 'AbortError') throw error;
+        const abortSignal = effectiveSignal ?? options.signal;
+        throw abortSignal ? createAbortError(abortSignal) : error;
+      }
       this.logger.warn('[RecallDomain] Candidate pool provider failed, using all rows:', String(error));
       return undefined;
     }
@@ -714,7 +954,8 @@ export class RecallDomainService implements IRecallDomain {
   private async resolveEffectiveWorldbookConfig(
     options: RunRecallOptions,
     settings: ExtendedChronicleRecallSettings,
-  ): Promise<RecallWorldbookConfigRaw | undefined> {
+    runSignal?: AbortSignal,
+  ): Promise<RecallWorldbookConfigRaw> {
     const explicit =
       options.decisionRecallWorldbookConfig
       ?? options.characterWorldbookConfig
@@ -725,11 +966,16 @@ export class RecallDomainService implements IRecallDomain {
         const provided = await this.characterWorldbookConfigProvider();
         if (provided) return provided;
       } catch (error) {
-        if (isAbortError(error, options.signal)) throw error;
+        if (isAbortError(error, runSignal) || isAbortError(error, options.signal)) throw error;
         this.logger.warn('[RecallDomain] Character worldbook config provider failed:', String(error));
       }
     }
-    return settings.decisionRecallWorldbookConfig;
+    if (settings.decisionRecallWorldbookConfig) return settings.decisionRecallWorldbookConfig;
+    // Legacy default (`decision-recall-worldbook.ts`): with nothing saved,
+    // scoring still attaches the active （正文接收） worldbook — real sends
+    // must not silently drop it (worldbookChars = 0) while test recall,
+    // which passes the default explicitly, shows it attached.
+    return { source: 'active', enabledEntries: {} };
   }
 
   /**
@@ -742,15 +988,14 @@ export class RecallDomainService implements IRecallDomain {
     settings: ExtendedChronicleRecallSettings,
     recentMessages: readonly string[],
     cleanOptions?: CleanFloorTextForRecallOptions,
+    runSignal?: AbortSignal,
   ): Promise<string | undefined> {
     if (!this.worldbookDomain) return undefined;
-    if (options.signal?.aborted) {
-      const abortError = new Error('Aborted');
-      abortError.name = 'AbortError';
-      throw abortError;
+    const effectiveSignal = runSignal ?? options.signal;
+    if (effectiveSignal?.aborted) {
+      throw createAbortError(effectiveSignal);
     }
-    const wbConfig = await this.resolveEffectiveWorldbookConfig(options, settings);
-    if (!wbConfig) return undefined;
+    const wbConfig = await this.resolveEffectiveWorldbookConfig(options, settings, runSignal);
     if (wbConfig.source === 'manual' && (!wbConfig.manualSelection || wbConfig.manualSelection.length === 0)) {
       return undefined;
     }
@@ -759,14 +1004,66 @@ export class RecallDomainService implements IRecallDomain {
     const cleanedFloors = recentMessages.map(text => cleanFloorTextForRecall(text, cleanOptions)).filter(Boolean);
     const matchText = [options.userInput, ...cleanedFloors].join('\n');
     try {
-      const collected = await this.worldbookDomain.collectWorldbookContext(readConfig, matchText);
+      const collectedPromise = this.worldbookDomain.collectWorldbookContext(readConfig, matchText);
+      // The run signal bounds a slow/hung host worldbook read (legacy
+      // `runWithAbortSignal_ACU` around `loadWorldbookContent`).
+      const collected = effectiveSignal
+        ? await raceWithAbortSignal(collectedPromise, effectiveSignal)
+        : await collectedPromise;
       const text = collected.formattedText.trim();
       return text ? collected.formattedText : undefined;
     } catch (error) {
-      if (isAbortError(error, options.signal)) throw error;
+      if (isAbortError(error, effectiveSignal) || isAbortError(error, options.signal)) {
+        if (error instanceof Error && error.name === 'AbortError') throw error;
+        const abortSignal = effectiveSignal ?? options.signal;
+        throw abortSignal ? createAbortError(abortSignal) : error;
+      }
       this.logger.warn('[RecallDomain] Attached worldbook load failed, scoring without it:', String(error));
       return undefined;
     }
+  }
+
+  /**
+   * Deadline fired before scoring could start (candidate-pool/worldbook host
+   * read): degrade to the latest fixed rows with a timeout warning — the
+   * send must proceed, never hang or fail.
+   */
+  private buildTimedOutFixedResult(
+    rows: readonly ChronicleRecallRow[],
+    engine: RecallEngineType,
+    startedAt: number,
+    settings: ExtendedChronicleRecallSettings,
+    userInput: string,
+    stopError: string,
+  ): RecallDetailedRunResult {
+    const ordered = dedupeChronicleRowsForFixed(rows);
+    const splitIndex = Math.max(0, ordered.length - DEFAULT_MODEL_FIXED_COUNT);
+    const fixedRows = ordered.slice(splitIndex);
+    const fixedHits: RecallHit[] = fixedRows.map(row => ({
+      row,
+      score: 0,
+      pinned: true,
+      reasons: ['近期固定'],
+    }));
+    const warning = describeDecisionRecallWarning({
+      timedOut: true,
+      fixedCount: fixedHits.length,
+    });
+    const detail = emptyRecallDetail({
+      candidateSource: 'all',
+      candidateCount: Math.max(0, ordered.length - fixedRows.length),
+      scored: [],
+      unscored: [],
+      fixed: fixedHits,
+      timedOut: true,
+      errors: stopError ? [stopError] : [],
+      unscoredCount: Math.max(0, ordered.length - fixedRows.length),
+      ...(warning ? { warning } : {}),
+    });
+    return this.buildResult('ok', engine, fixedHits, startedAt, settings, userInput, {
+      ...(stopError ? { error: stopError } : {}),
+      detail,
+    });
   }
 
   private buildResult(

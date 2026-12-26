@@ -392,6 +392,11 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
   const rawTemp = readFiniteNumberFromSources(record, nested, ['temperature']);
   const temperature = rawTemp !== undefined ? Math.min(2, Math.max(0, rawTemp)) : 1.0;
 
+  // Sampling top-p: preserve legacy `topP` / `top_p` instead of stripping it
+  // (baseline normalization kept non-whitelist sampling fields; adapters fall
+  // back to their default only when this is genuinely unset).
+  const topP = readFiniteNumberFromSources(record, nested, ['topP', 'top_p']);
+
   const rawMaxTokens = readFiniteNumberFromSources(record, nested, ['maxTokens', 'max_tokens']);
   const maxTokens = rawMaxTokens !== undefined ? Math.max(0, Math.trunc(rawMaxTokens)) : 60000;
 
@@ -523,6 +528,7 @@ export function normalizeApiPreset(raw: unknown, fallbackId?: string): ApiPreset
     ...(jsonFormatOutput !== undefined ? { jsonFormatOutput } : {}),
     ...(uniqueSessionHeaderEnabled !== undefined ? { uniqueSessionHeaderEnabled } : {}),
     ...(uniqueSessionHeaderName ? { uniqueSessionHeaderName } : {}),
+    ...(topP !== undefined ? { topP } : {}),
   };
 
   return normalized;
@@ -935,6 +941,7 @@ export function buildLegacyApiConfigMirror(preset: ApiPresetConfig): Record<stri
     ...(requestHeaders ? { requestHeaders } : {}),
     ...(preset.bodyParams ? { bodyParams: preset.bodyParams } : {}),
     ...(preset.excludeBodyParams ? { excludeBodyParams: preset.excludeBodyParams } : {}),
+    ...(preset.topP !== undefined ? { topP: preset.topP, top_p: preset.topP } : {}),
   };
 }
 

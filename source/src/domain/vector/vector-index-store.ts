@@ -838,7 +838,7 @@ export interface VectorScopeInspection {
 
 interface VectorScopeRegistry {
   readonly version: 1;
-  readonly scopes: Record<string, { readonly packHashes: readonly string[]; readonly manifestPath?: string }>;
+  readonly scopes: Record<string, { readonly packHashes: readonly string[]; readonly manifestPath?: string; readonly scopeKey?: string }>;
 }
 
 export interface VectorIndexStoreOptions {
@@ -896,6 +896,8 @@ export class VectorIndexStore {
   private readonly logger: Logger;
 
   private readonly scopes = new Map<string, ScopeCacheEntry>();
+  /** Every scope key this instance has ever loaded/written (survives LRU eviction; enables chat-wide deletion). */
+  private readonly knownScopeKeys = new Set<string>();
   private readonly knownPackPaths = new Map<string, string>();
   private readonly writtenPackHashes = new Set<string>();
   private readonly scopeManifestPaths = new Map<string, string>();
@@ -1289,6 +1291,187 @@ export class VectorIndexStore {
     return orderedChunks;
   }
 
+  private decodeSerializedPack(pack: SerializedVectorPack): VectorChunkRecord[] {
+    const chunks: VectorChunkRecord[] = [];
+    for (const item of pack.chunks) {
+      const chunk: VectorChunkRecord & ChronicleDisplayFields = {
+        chunkId: item.chunkId,
+        rowKey: item.rowKey,
+        rowOrder: item.rowOrder,
+        text: item.text,
+        textHash: item.textHash,
+        vector: decodeFloat32Base64(item.f32b64),
+        ...(typeof item.timeSpan === 'string' && item.timeSpan ? { timeSpan: item.timeSpan } : {}),
+        ...(typeof item.location === 'string' && item.location ? { location: item.location } : {}),
+        ...(typeof item.summary === 'string' && item.summary ? { summary: item.summary } : {}),
+        ...(typeof item.indexCode === 'string' && item.indexCode ? { indexCode: item.indexCode } : {}),
+      };
+      chunks.push(chunk);
+    }
+    return chunks;
+  }
+
+  /**
+   * Recovers a scope from a migrated `vectorMirror` frame ref (PW-24): loads
+   * the referenced manifest (when readable) and its content-addressed packs
+   * through the effective external store (ST remote files / IndexedDB hot
+   * cache), so an upgraded or copied chat reuses its existing vectors instead
+   * of forcing a full re-embed. Any missing/corrupt pack makes recovery fail
+   * soft (`[]`, nothing cached) so callers can fall back to re-embedding.
+   */
+  async loadScopeFromMirrorRef(
+    scopeKey: string,
+    mirrorRef: UdbV3VectorMirrorRef,
+  ): Promise<readonly VectorChunkRecord[]> {
+    const cached = this.scopes.get(scopeKey)?.chunks ?? [];
+    if (cached.length > 0) return cached;
+    if (!this.externalStore || !mirrorRef) return [];
+    const store = this.externalStore;
+
+    let packRefs: readonly UdbV3VectorPackRef[] = mirrorRef.packRefs ?? [];
+    let sourceTableKey = typeof mirrorRef.sourceTableKey === 'string' ? mirrorRef.sourceTableKey : '';
+    let identity: VectorEmbeddingIdentity | null = null;
+    let manifestPath = typeof mirrorRef.manifestPath === 'string' ? mirrorRef.manifestPath : undefined;
+
+    try {
+      if (manifestPath) {
+        const manifest = await store.readJson<SerializedVectorManifest>(manifestPath);
+        if (manifest && manifest.version === 1 && Array.isArray(manifest.packRefs)) {
+          packRefs = manifest.packRefs;
+          sourceTableKey = manifest.sourceTableKey || sourceTableKey;
+          identity = manifest.identity ?? null;
+        }
+      }
+      if (packRefs.length === 0) return [];
+
+      const loadedChunks: VectorChunkRecord[] = [];
+      for (const ref of packRefs) {
+        const pack = await store.readJson<SerializedVectorPack>(ref.path);
+        if (!pack || pack.version !== 1 || !Array.isArray(pack.chunks)) {
+          this.logger.warn(`[VectorIndexStore] Mirror recovery for scope "${scopeKey}" missing pack: ${ref.path}`);
+          return [];
+        }
+        this.knownPackPaths.set(ref.packHash, ref.path);
+        this.writtenPackHashes.add(ref.packHash);
+        loadedChunks.push(...this.decodeSerializedPack(pack));
+      }
+      if (loadedChunks.length === 0) return [];
+
+      const orderedChunks = loadedChunks
+        .slice()
+        .sort((a, b) => a.rowOrder - b.rowOrder || a.rowKey.localeCompare(b.rowKey));
+      const recoveredMirrorRef: UdbV3VectorMirrorRef = {
+        sourceTableKey,
+        ...(mirrorRef.manifestHash ? { manifestHash: mirrorRef.manifestHash } : {}),
+        ...(manifestPath ? { manifestPath } : {}),
+        ...(mirrorRef.vectorRevision ? { vectorRevision: mirrorRef.vectorRevision } : {}),
+        packRefs,
+      };
+      if (manifestPath) this.scopeManifestPaths.set(scopeKey, manifestPath);
+      this.scopePackRefs.set(scopeKey, packRefs);
+      this.setScopeEntry(scopeKey, {
+        chunks: orderedChunks,
+        packRefs,
+        sourceTableKey,
+        identity,
+        mirrorRef: recoveredMirrorRef,
+      });
+      return orderedChunks;
+    } catch (error) {
+      this.logger.warn(
+        `[VectorIndexStore] Mirror recovery failed for scope "${scopeKey}": ${errorText(error)}`,
+      );
+      return [];
+    }
+  }
+
+  /** Every scope key this instance has loaded or written (including LRU-evicted persisted scopes). */
+  listKnownScopeKeys(): readonly string[] {
+    return Array.from(this.knownScopeKeys);
+  }
+
+  /**
+   * Collects every scope key belonging to `chatKey` across all isolation
+   * slots: instance-known scopes, the persisted registry (recorded scope
+   * keys or manifest `scopeKey`s), and — when the store can list paths —
+   * persisted scope pointers. Used by chat-deletion GC (PR-13) so deleting a
+   * chat cleans ALL of its isolation slots, not just the active one.
+   */
+  async collectScopeKeysForChatKey(chatKey: string): Promise<string[]> {
+    const normalizedChatKey = String(chatKey ?? '').trim();
+    if (!normalizedChatKey) return [];
+    const found = new Set<string>();
+    const consider = (scopeKey: string): void => {
+      if (parseVectorScopeKeyForLegacy(scopeKey).chatKey === normalizedChatKey) found.add(scopeKey);
+    };
+    for (const scopeKey of this.knownScopeKeys) consider(scopeKey);
+    for (const scopeKey of this.scopes.keys()) consider(scopeKey);
+
+    if (this.externalStore) {
+      const store = this.externalStore;
+      try {
+        const registry = await this.readRegistry();
+        for (const entry of Object.values(registry.scopes)) {
+          if (typeof entry.scopeKey === 'string' && entry.scopeKey) {
+            consider(entry.scopeKey);
+            continue;
+          }
+          if (typeof entry.manifestPath === 'string' && entry.manifestPath) {
+            try {
+              const manifest = await store.readJson<SerializedVectorManifest>(entry.manifestPath);
+              if (manifest && typeof manifest.scopeKey === 'string') consider(manifest.scopeKey);
+            } catch {
+              // Unreadable manifest: registry scopeKey coverage remains.
+            }
+          }
+        }
+      } catch {
+        // Registry unreadable: known-scope coverage remains.
+      }
+      const listingStore = store as VectorFileStoreWithListing;
+      if (typeof listingStore.listPaths === 'function') {
+        try {
+          const pointerPaths = await listingStore.listPaths(`${this.pathPrefix}/scopes/`);
+          for (const pointerPath of pointerPaths) {
+            try {
+              const manifest = await store.readJson<SerializedVectorManifest>(pointerPath);
+              if (manifest && typeof manifest.scopeKey === 'string') consider(manifest.scopeKey);
+            } catch {
+              // Unreadable pointer: other coverage remains.
+            }
+          }
+        } catch {
+          // Listing unavailable: registry/known coverage remains.
+        }
+      }
+    }
+    return Array.from(found);
+  }
+
+  /**
+   * Deletes every scope belonging to `chatKey` (all isolation slots):
+   * in-memory entries, hot cache, persisted pointers/manifests and
+   * unreferenced packs. Returns the scope keys that were targeted.
+   */
+  async deleteScopesForChatKey(
+    chatKey: string,
+  ): Promise<{ readonly deletedScopeKeys: readonly string[]; readonly ok: boolean }> {
+    const scopeKeys = await this.collectScopeKeysForChatKey(chatKey);
+    let ok = true;
+    for (const scopeKey of scopeKeys) {
+      try {
+        const deleted = await this.deleteScope(scopeKey);
+        if (!deleted) ok = false;
+      } catch (error) {
+        ok = false;
+        this.logger.warn(
+          `[VectorIndexStore] Failed to delete scope "${scopeKey}" for chat "${chatKey}": ${errorText(error)}`,
+        );
+      }
+    }
+    return { deletedScopeKeys: scopeKeys, ok };
+  }
+
   /**
    * Inspects persisted (and in-memory) scope state without mutating the
    * cache: whether packs are present, counts, sizes, timestamps, identity.
@@ -1398,6 +1581,7 @@ export class VectorIndexStore {
     const trackedManifest = cached?.mirrorRef?.manifestPath ?? this.scopeManifestPaths.get(scopeKey);
 
     this.scopes.delete(scopeKey);
+    this.knownScopeKeys.delete(scopeKey);
     this.scopeManifestPaths.delete(scopeKey);
     this.scopePackRefs.delete(scopeKey);
 
@@ -1510,6 +1694,7 @@ export class VectorIndexStore {
    */
   clearAll(): void {
     this.scopes.clear();
+    this.knownScopeKeys.clear();
     this.scopeManifestPaths.clear();
     this.scopePackRefs.clear();
     this.knownPackPaths.clear();
@@ -1583,13 +1768,14 @@ export class VectorIndexStore {
     if (!this.externalStore) return;
     try {
       const registry = await this.readRegistry();
-      const scopes: Record<string, { packHashes: readonly string[]; manifestPath?: string }> = { ...registry.scopes };
+      const scopes: Record<string, { packHashes: readonly string[]; manifestPath?: string; scopeKey?: string }> = { ...registry.scopes };
       const key = computeFingerprintHex(scopeKey);
       if (packHashes === null) {
         delete scopes[key];
       } else {
         scopes[key] = {
           packHashes: [...packHashes],
+          scopeKey,
           ...(manifestPath ? { manifestPath } : {}),
         };
       }
@@ -1625,6 +1811,7 @@ export class VectorIndexStore {
   }
 
   private setScopeEntry(scopeKey: string, entry: ScopeCacheEntry): void {
+    this.knownScopeKeys.add(scopeKey);
     if (this.scopes.has(scopeKey)) {
       this.scopes.delete(scopeKey);
     }

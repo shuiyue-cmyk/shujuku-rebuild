@@ -183,7 +183,9 @@ describe('worldbook/injection-engine', () => {
     const result = await engine.syncCatalogToWorldbook(catalog, 'MainBook');
     expect(result.ok).toBe(true);
     expect(result.updated).toBe(1);
-    expect(result.created).toBe(1);
+    // PW-33: the combined readable export + wrapper trio are created by
+    // default on sync (1 quest entry + WrapperStart/ReadableDataTable/WrapperEnd).
+    expect(result.created).toBe(4);
     expect(result.deleted).toBe(1);
 
     const finalEntries = state.books.get('MainBook')!;
@@ -216,11 +218,12 @@ describe('worldbook/injection-engine', () => {
     const catalog = makeCatalog({ sheet_status: sheet });
     const res = await engine.syncCatalogToWorldbook(catalog, 'MainBook', { suppressInGreeting: true });
     expect(res.ok).toBe(true);
-    expect(res.created).toBe(1);
+    // PW-33 default combined export: main entry + wrapper trio.
+    expect(res.created).toBe(4);
 
     const entries = state.books.get('MainBook')!;
-    expect(entries).toHaveLength(1);
-    expect(entries[0]?.enabled).toBe(false);
+    expect(entries).toHaveLength(4);
+    expect(entries.every(e => e.enabled === false)).toBe(true);
   });
 
   it('deletes only DB-generated entries matching isolationKey in deleteAllGeneratedEntries', async () => {
@@ -662,5 +665,137 @@ describe('per-table fixed placement defaults & codec decode (W6-D #41)', () => {
       depth: 9999,
       order: 777,
     });
+  });
+});
+
+describe('W10-B P0-17/PW-33 worldbook export regressions', () => {
+  it('P0-17 resolves a column-name keyword per row (编码索引 -> AM codes) and names 纪要索引 with the legacy CustomExport form', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const chronicle = createEmptySheet({
+      uid: 's-chron',
+      name: '纪要表',
+      headers: ['row_id', '编码索引', '时间跨度', '概览'],
+    });
+    chronicle.content.push(['r1', 'AM0001', '2026-01-01', '开局']);
+    chronicle.content.push(['r2', 'AM0002，AM0003', '2026-01-02', '转折']);
+    chronicle.content.push(['r3', '', '2026-01-03', '无编码行']);
+    chronicle.exportConfig.enabled = true;
+    chronicle.exportConfig.splitByRow = true;
+    chronicle.exportConfig.entryName = '纪要';
+    chronicle.exportConfig.entryType = 'keyword';
+    chronicle.exportConfig.keywords = '编码索引';
+    chronicle.exportConfig.extraIndexEnabled = true;
+    chronicle.exportConfig.extraIndexEntryName = '纪要索引';
+    chronicle.exportConfig.extraIndexColumns = ['编码索引', '概览'];
+
+    const drafts = engine.renderSheetEntries(chronicle);
+    const rowDrafts = drafts.filter(d => d.raw.udbRole === 'row');
+    // Empty-code keyword row is skipped (legacy), codes split on Chinese commas.
+    expect(rowDrafts).toHaveLength(2);
+    expect(rowDrafts[0]?.keys).toEqual(['AM0001']);
+    expect(rowDrafts[1]?.keys).toEqual(['AM0002', 'AM0003']);
+    for (const draft of drafts) {
+      expect(draft.keys).not.toContain('编码索引');
+    }
+    const indexDraft = drafts.find(d => d.raw.udbRole === 'extra_index')!;
+    expect(indexDraft.comment).toBe('TavernDB-ACU-CustomExport-纪要索引');
+  });
+
+  it('P0-17 keeps non-column keywords literal alongside resolved column values', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const sheet = createEmptySheet({
+      uid: 's-mixed',
+      name: '事件表',
+      headers: ['row_id', '编码索引', '标题'],
+    });
+    sheet.content.push(['r1', 'AM0010,AM0011', '出事了']);
+    sheet.exportConfig.enabled = true;
+    sheet.exportConfig.splitByRow = true;
+    sheet.exportConfig.entryName = '事件';
+    sheet.exportConfig.entryType = 'keyword';
+    sheet.exportConfig.keywords = '编码索引，共同词';
+
+    const drafts = engine.renderSheetEntries(sheet);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.keys).toEqual(['AM0010', 'AM0011', '共同词']);
+  });
+
+  it('PW-33 special sheets still export when generic exportConfig.enabled is false, generic sheets do not', () => {
+    const { host } = createMockHost({ books: { MainBook: [] } });
+    const engine = new WorldbookInjectionEngine({ host });
+
+    const outline = createEmptySheet({ uid: 's-out', name: '总体大纲', headers: ['row_id', '章节'] });
+    outline.content.push([1, '第一章']);
+    outline.exportConfig.enabled = false;
+    const outlineDrafts = engine.renderSheetEntries(outline);
+    expect(outlineDrafts.map(d => d.comment)).toContain('TavernDB-ACU-OutlineTable');
+
+    const summary = createEmptySheet({ uid: 's-sum', name: '总结表', headers: ['row_id', '编码索引', '内容'] });
+    summary.content.push([1, 'AM0001', '初入宗门']);
+    summary.exportConfig.enabled = false;
+    const summaryDrafts = engine.renderSheetEntries(summary);
+    expect(summaryDrafts.map(d => d.comment)).toContain('TavernDB-ACU-MemoryStart');
+    expect(summaryDrafts.map(d => d.comment)).toContain('总结条目1');
+    expect(summaryDrafts.map(d => d.comment)).toContain('TavernDB-ACU-MemoryEnd');
+    expect(summaryDrafts.find(d => d.raw.udbRole === 'row')?.keys).toEqual(['AM0001']);
+
+    const persons = createEmptySheet({ uid: 's-per', name: '重要人物表', headers: ['row_id', '姓名', '身份'] });
+    persons.content.push([1, '林风', '主角']);
+    persons.exportConfig.enabled = false;
+    const personDrafts = engine.renderSheetEntries(persons);
+    expect(personDrafts.map(d => d.comment)).toContain('重要人物条目1');
+    expect(personDrafts.map(d => d.comment)).toContain('TavernDB-ACU-ImportantPersonsIndex');
+
+    const chronicle = createEmptySheet({ uid: 's-chron', name: '纪要表', headers: ['row_id', '编码索引', '内容'] });
+    chronicle.content.push(['r1', 'AM0001', '开局纪要']);
+    chronicle.exportConfig.enabled = false;
+    chronicle.exportConfig.splitByRow = true;
+    chronicle.exportConfig.entryName = '纪要';
+    chronicle.exportConfig.entryType = 'keyword';
+    chronicle.exportConfig.keywords = '编码索引';
+    const chronicleDrafts = engine.renderSheetEntries(chronicle);
+    expect(chronicleDrafts).toHaveLength(1);
+    expect(chronicleDrafts[0]?.keys).toEqual(['AM0001']);
+
+    const generic = createEmptySheet({ uid: 's-gen', name: 'NPC表', headers: ['row_id', '名字'] });
+    generic.content.push(['r1', 'Bob']);
+    generic.exportConfig.enabled = false;
+    expect(engine.renderSheetEntries(generic)).toEqual([]);
+  });
+
+  it('PW-33 combined readable export + wrapper trio are generated by default and omitted only on explicit false', async () => {
+    const buildCatalog = (): TableCatalog => {
+      const normal = createEmptySheet({ uid: 's-norm', name: '背包表', headers: ['row_id', '物品'] });
+      normal.content.push([1, '飞剑']);
+      normal.exportConfig.enabled = true;
+      return makeCatalog({ sheet_normal: normal });
+    };
+
+    const defaultHost = createMockHost({ books: { MainBook: [] } });
+    const defaultEngine = new WorldbookInjectionEngine({ host: defaultHost.host });
+    const defaultRes = await defaultEngine.syncCatalogToWorldbook(buildCatalog(), 'MainBook');
+    expect(defaultRes.ok).toBe(true);
+    const defaultComments = defaultHost.state.books.get('MainBook')!.map(e => e.comment);
+    expect(defaultComments).toContain('TavernDB-ACU-WrapperStart');
+    expect(defaultComments).toContain('TavernDB-ACU-ReadableDataTable');
+    expect(defaultComments).toContain('TavernDB-ACU-WrapperEnd');
+    expect(defaultHost.state.books.get('MainBook')!
+      .find(e => e.comment === 'TavernDB-ACU-ReadableDataTable')?.content).toContain('飞剑');
+
+    const optedOutHost = createMockHost({ books: { MainBook: [] } });
+    const optedOutEngine = new WorldbookInjectionEngine({ host: optedOutHost.host });
+    const optedOutRes = await optedOutEngine.syncCatalogToWorldbook(buildCatalog(), 'MainBook', {
+      includeCombinedReadableExport: false,
+    });
+    expect(optedOutRes.ok).toBe(true);
+    const optedOutComments = optedOutHost.state.books.get('MainBook')!.map(e => e.comment);
+    expect(optedOutComments).not.toContain('TavernDB-ACU-ReadableDataTable');
+    expect(optedOutComments).not.toContain('TavernDB-ACU-WrapperStart');
+    expect(optedOutComments).not.toContain('TavernDB-ACU-WrapperEnd');
+    expect(optedOutComments).toContain('TavernDB-ACU-背包表');
   });
 });

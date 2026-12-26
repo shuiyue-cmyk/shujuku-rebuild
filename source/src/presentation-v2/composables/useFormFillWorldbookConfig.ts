@@ -19,9 +19,139 @@ export type FormFillWorldbookSource = 'character' | 'manual' | 'active';
 export type WorldbookSourceConfigReader = () => Record<string, unknown>;
 
 const WORLDBOOK_CONFIG_SECTION_KEY = 'worldbookConfig';
+const CHARACTER_SETTINGS_SECTION_KEY = 'characterSettings';
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+interface CharacterIdentity {
+  /** Every key this character's config may live under, most-specific first. */
+  readonly candidates: readonly string[];
+  /** Reliable character-derived keys only (no chat/default fallbacks). */
+  readonly reliableCandidates: readonly string[];
+  readonly canonicalKey: string;
+  readonly chatId: string;
+  readonly hasReliable: boolean;
+}
+
+/**
+ * Resolves the current character's `characterSettings` keys, mirroring
+ * baseline `character-scope` (`char:<avatar>`, `charname:<name>`) while also
+ * honouring the bare-avatar / bare-id keys the current UI writes and the
+ * legacy per-chat key, so migrated per-character configs are found instead
+ * of being shadowed by a single profile-wide config.
+ */
+function resolveCharacterIdentity(): CharacterIdentity {
+  const bridge = getUiBridge();
+  const host = bridge?.runtime.services.host;
+  let avatar = '';
+  let characterName = '';
+  let charId = '';
+  let chatId = '';
+  if (host) {
+    try {
+      avatar = typeof host.getCharacterAvatar === 'function'
+        ? String(host.getCharacterAvatar() ?? '').trim()
+        : '';
+    } catch { /* identity is best-effort */ }
+    try {
+      const character = typeof host.getCurrentCharacter === 'function' ? host.getCurrentCharacter() : null;
+      characterName = String(character?.name ?? '').trim();
+      if (!avatar) {
+        const rawAvatar = character?.raw?.['avatar'];
+        avatar = typeof rawAvatar === 'string' ? rawAvatar.trim() : '';
+      }
+    } catch { /* identity is best-effort */ }
+    try {
+      charId = typeof host.getCharacterId === 'function' ? String(host.getCharacterId() ?? '').trim() : '';
+    } catch { /* identity is best-effort */ }
+    try {
+      chatId = typeof host.getChatId === 'function' ? String(host.getChatId() ?? '').trim() : '';
+    } catch { /* identity is best-effort */ }
+  }
+
+  const reliable: string[] = [];
+  const pushReliable = (key: string): void => {
+    if (key && !reliable.includes(key)) reliable.push(key);
+  };
+  if (avatar) pushReliable(`char:${avatar}`);
+  if (avatar) pushReliable(avatar);
+  if (characterName) pushReliable(`charname:${characterName}`);
+  if (charId) pushReliable(charId);
+  if (charId) pushReliable(`group:${charId}`);
+
+  const candidates = [...reliable];
+  const pushCandidate = (key: string): void => {
+    if (key && !candidates.includes(key)) candidates.push(key);
+  };
+  if (chatId) pushCandidate(chatId);
+  pushCandidate('__default__');
+  pushCandidate('default');
+
+  const canonicalKey = avatar
+    ? `char:${avatar}`
+    : characterName
+      ? `charname:${characterName}`
+      : charId || chatId || '__default__';
+  return {
+    candidates,
+    reliableCandidates: reliable,
+    canonicalKey,
+    chatId,
+    hasReliable: reliable.length > 0,
+  };
+}
+
+function readCharacterSettingsRecord(): Record<string, unknown> {
+  const raw = readSectionFromSettings<unknown>(CHARACTER_SETTINGS_SECTION_KEY, undefined);
+  return isPlainRecord(raw) ? raw : {};
+}
+
+function readProfileWideWorldbookConfig(): Record<string, unknown> | undefined {
+  const raw = readSectionFromSettings<unknown>(WORLDBOOK_CONFIG_SECTION_KEY, null);
+  return isPlainRecord(raw) ? { ...raw } : undefined;
+}
+
+/** First per-character `worldbookConfig` found under any candidate key. */
+function pickPerCharacterWorldbookConfig(
+  charSettings: Readonly<Record<string, unknown>>,
+  identity: CharacterIdentity,
+): Record<string, unknown> | undefined {
+  for (const candidate of identity.candidates) {
+    const entry = charSettings[candidate];
+    if (!isPlainRecord(entry)) continue;
+    const cfg = entry['worldbookConfig'];
+    if (isPlainRecord(cfg)) return { ...cfg };
+  }
+  return undefined;
+}
+
+/**
+ * Chooses the entry key to write under: an existing reliable-character
+ * entry first (preserving its key format and sibling fields), then a move
+ * of the legacy per-chat entry to the reliable canonical key, then any
+ * existing chat/default entry, then the canonical key itself.
+ */
+function resolveWriteKey(
+  charSettings: Readonly<Record<string, unknown>>,
+  identity: CharacterIdentity,
+): { readonly key: string; readonly moveFrom?: string } {
+  for (const candidate of identity.reliableCandidates) {
+    if (isPlainRecord(charSettings[candidate])) return { key: candidate };
+  }
+  if (
+    identity.hasReliable
+    && identity.chatId
+    && identity.chatId !== identity.canonicalKey
+    && isPlainRecord(charSettings[identity.chatId])
+  ) {
+    return { key: identity.canonicalKey, moveFrom: identity.chatId };
+  }
+  for (const candidate of identity.candidates) {
+    if (isPlainRecord(charSettings[candidate])) return { key: candidate };
+  }
+  return { key: identity.canonicalKey };
 }
 
 function normalizeSelection(names: unknown): string[] {
@@ -35,15 +165,37 @@ function normalizeSelection(names: unknown): string[] {
 }
 
 function readDefaultWorldbookConfig(): Record<string, unknown> {
-  const raw = readSectionFromSettings<unknown>(WORLDBOOK_CONFIG_SECTION_KEY, null);
-  return isPlainRecord(raw) ? { ...raw } : { source: 'character', manualSelection: [], enabledEntries: {} };
+  // Per-character config wins; the profile-wide `sections.worldbookConfig`
+  // is only a fallback for characters with no saved config of their own.
+  const identity = resolveCharacterIdentity();
+  const perCharacter = pickPerCharacterWorldbookConfig(readCharacterSettingsRecord(), identity);
+  if (perCharacter) return perCharacter;
+  return readProfileWideWorldbookConfig()
+    ?? { source: 'character', manualSelection: [], enabledEntries: {} };
 }
 
 function persistDefaultWorldbookConfig(updater: (current: Record<string, unknown>) => Record<string, unknown>): Promise<boolean> {
+  const identity = resolveCharacterIdentity();
+  const fallbackCfg = readProfileWideWorldbookConfig()
+    ?? { source: 'character', manualSelection: [], enabledEntries: {} };
   return writeSectionToSettings<Record<string, unknown>>(
-    WORLDBOOK_CONFIG_SECTION_KEY,
-    (current) => updater(isPlainRecord(current) ? { ...current } : {}),
-    { source: 'character', manualSelection: [], enabledEntries: {} },
+    CHARACTER_SETTINGS_SECTION_KEY,
+    (current) => {
+      const base: Record<string, unknown> = isPlainRecord(current) ? { ...current } : {};
+      const { key, moveFrom } = resolveWriteKey(base, identity);
+      const sourceEntry = moveFrom && isPlainRecord(base[moveFrom])
+        ? (base[moveFrom] as Record<string, unknown>)
+        : base[key];
+      const entry: Record<string, unknown> = isPlainRecord(sourceEntry) ? { ...sourceEntry } : {};
+      if (moveFrom) delete base[moveFrom];
+      const currentCfg = isPlainRecord(entry['worldbookConfig'])
+        ? { ...(entry['worldbookConfig'] as Record<string, unknown>) }
+        : { ...fallbackCfg };
+      entry['worldbookConfig'] = updater(currentCfg);
+      base[key] = entry;
+      return base;
+    },
+    {},
   );
 }
 

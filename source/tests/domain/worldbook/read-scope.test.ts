@@ -15,7 +15,7 @@ function baseConfig(overrides: Partial<WorldbookReadConfig> = {}): WorldbookRead
 }
 
 describe('worldbook/read-scope', () => {
-  it('treats empty/missing enabledEntriesByBook as select-all in character mode (never an empty whitelist)', async () => {
+  it('treats missing enabledEntriesByBook as select-all but an explicit empty list as exclude-all in character mode (P0-18)', async () => {
     const { host } = createMockHost({
       binding: { primary: 'MainBook', additional: [] },
       books: {
@@ -29,11 +29,23 @@ describe('worldbook/read-scope', () => {
     const missing = await collectWorldbookEntries(host, baseConfig());
     expect(missing.entries.map(e => e.entry.uid)).toEqual([1, 2]);
 
+    // Explicit `[]` = user unchecked every entry in this book = ZERO (P0-18).
     const emptyList = await collectWorldbookEntries(
       host,
       baseConfig({ enabledEntriesByBook: { MainBook: [] } }),
     );
-    expect(emptyList.entries.map(e => e.entry.uid)).toEqual([1, 2]);
+    expect(emptyList.entries.map(e => e.entry.uid)).toEqual([]);
+
+    // A runtime `null` list is "not configured", same as a missing key.
+    const nullList = await collectWorldbookEntries(
+      host,
+      baseConfig({
+        enabledEntriesByBook: {
+          MainBook: null as unknown as readonly (number | string)[],
+        },
+      }),
+    );
+    expect(nullList.entries.map(e => e.entry.uid)).toEqual([1, 2]);
 
     const emptyMap = await collectWorldbookEntries(host, baseConfig({ enabledEntriesByBook: {} }));
     expect(emptyMap.entries.map(e => e.entry.uid)).toEqual([1, 2]);
@@ -125,6 +137,95 @@ describe('worldbook/read-scope', () => {
     );
     expect(collected.entries.map(e => e.entry.uid)).toEqual([2]);
     expect(collected.entries[0]?.bookName).toBe('RawBook');
+  });
+
+  it('P0-18: explicit empty list excludes only that book while unconfigured books send all', async () => {
+    const { host } = createMockHost({
+      binding: { primary: null, additional: [] },
+      books: {
+        BookA: [
+          makeEntry({ uid: 1, comment: '甲设定', content: 'A body', constant: true }),
+        ],
+        BookB: [
+          makeEntry({ uid: 2, comment: '乙设定', content: 'B body', constant: true }),
+          makeEntry({ uid: 3, comment: '丙设定', content: 'C body', constant: true }),
+        ],
+      },
+    });
+
+    const collected = await collectWorldbookEntries(
+      host,
+      baseConfig({
+        sourceMode: 'manual',
+        manualBookNames: ['BookA', 'BookB'],
+        enabledEntriesByBook: { BookA: [] },
+      }),
+    );
+    expect(collected.entries.map(e => `${e.bookName}:${e.entry.uid}`)).toEqual(['BookB:2', 'BookB:3']);
+  });
+
+  it('P0-18: active source merges host global active books (getActiveWorldbooks/getGlobalWorldbooks) with the character binding', async () => {
+    const { host } = createMockHost({
+      binding: { primary: 'BoundBook', additional: ['BoundExtra'] },
+      books: {
+        GlobalBook: [
+          makeEntry({ uid: 1, comment: '全局设定', content: 'Global body', constant: true }),
+        ],
+        ExtraGlobalBook: [
+          makeEntry({ uid: 2, comment: '额外全局设定', content: 'Extra global body', constant: true }),
+        ],
+        BoundBook: [
+          makeEntry({ uid: 3, comment: '绑定设定', content: 'Bound body', constant: true }),
+        ],
+        BoundExtra: [
+          makeEntry({ uid: 4, comment: '附加绑定设定', content: 'Bound extra body', constant: true }),
+        ],
+      },
+    });
+    Object.assign(host as unknown as Record<string, unknown>, {
+      getActiveWorldbooks: async () => ['GlobalBook'],
+      getGlobalWorldbooks: async () => ['ExtraGlobalBook'],
+    });
+
+    const activeConfig = baseConfig({
+      sourceMode: 'active' as WorldbookReadConfig['sourceMode'],
+    });
+    expect(await resolveTargetWorldbooks(host, activeConfig)).toEqual([
+      'GlobalBook',
+      'ExtraGlobalBook',
+      'BoundBook',
+      'BoundExtra',
+    ]);
+
+    const collected = await collectWorldbookEntries(host, activeConfig, '');
+    expect(collected.entries.map(e => e.bookName)).toEqual([
+      'GlobalBook',
+      'ExtraGlobalBook',
+      'BoundBook',
+      'BoundExtra',
+    ]);
+  });
+
+  it('P0-18: active source falls back to getActiveWorldbookNamesForFill when newer host methods are absent', async () => {
+    const { host } = createMockHost({
+      binding: { primary: 'BoundBook', additional: [] },
+      books: {
+        GlobalBook: [
+          makeEntry({ uid: 1, comment: '全局设定', content: 'Global body', constant: true }),
+        ],
+        BoundBook: [
+          makeEntry({ uid: 2, comment: '绑定设定', content: 'Bound body', constant: true }),
+        ],
+      },
+    });
+    Object.assign(host as unknown as Record<string, unknown>, {
+      getActiveWorldbookNamesForFill: async () => ['GlobalBook'],
+    });
+
+    const activeConfig = baseConfig({
+      sourceMode: 'active' as WorldbookReadConfig['sourceMode'],
+    });
+    expect(await resolveTargetWorldbooks(host, activeConfig)).toEqual(['GlobalBook', 'BoundBook']);
   });
 
   it('always excludes protected Agent-internal entries and other-isolation generated entries', async () => {

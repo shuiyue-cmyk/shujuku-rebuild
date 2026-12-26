@@ -794,6 +794,231 @@ describe('HostEventRouter', () => {
     expect(h.vector.clearScopeCache).toHaveBeenCalledWith('deleted_group_2', 'branch_a');
   });
 
+  it('W10-F PR-13: CHAT_DELETED normalizes .jsonl and cleans ALL isolation slots, but skips the current chat', async () => {
+    const h = createHarness({
+      settingsMutator: snap => ({
+        ...snap,
+        activeIsolationCode: 'branch_a',
+        globalMeta: {
+          ...snap.globalMeta,
+          activeIsolationCode: 'branch_a',
+          isolationCodeList: ['branch_a', 'branch_b'],
+        },
+        profiles: { ...snap.profiles, branch_b: snap.profile },
+      }),
+    });
+    h.router.start();
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    h.host.emitHostEvent(HOST_EVENT_NAMES.CHAT_DELETED, 'deleted_chat_1.jsonl');
+    await flush();
+    expect(h.vector.clearScopeCache).toHaveBeenCalledWith('deleted_chat_1', 'branch_a');
+    expect(h.vector.clearScopeCache).toHaveBeenCalledWith('deleted_chat_1', 'branch_b');
+    expect(h.vector.clearScopeCache).not.toHaveBeenCalledWith('deleted_chat_1.jsonl', 'branch_a');
+
+    vi.mocked(h.vector.clearScopeCache).mockClear();
+    h.host.emitHostEvent(HOST_EVENT_NAMES.CHAT_DELETED, 'chat_001.jsonl');
+    await flush();
+    expect(h.vector.clearScopeCache).not.toHaveBeenCalledWith('chat_001', 'branch_a');
+    expect(h.vector.clearScopeCache).not.toHaveBeenCalledWith('chat_001.jsonl', 'branch_a');
+  });
+
+  it('W10-F PW-18: standalone recall error warns and proceeds (never stops send or deletes the user floor)', async () => {
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '我们出发去山谷。' }],
+      standaloneRecall: true,
+      onNotice,
+    });
+    vi.mocked(h.recall.runRecall).mockResolvedValueOnce({
+      status: 'error',
+      engine: 'model',
+      selected: [],
+      codes: [],
+      formattedBlock: '',
+      durationMs: 1,
+      error: 'judge exploded',
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(onNotice).toHaveBeenCalledWith(
+      'warning',
+      '决策召回出错，本次没带召回纪要、照常发送。详情见运行日志。',
+      '决策召回',
+    );
+    expect(h.host.stopGeneration).not.toHaveBeenCalled();
+    expect(h.host.deleteLastMessage).not.toHaveBeenCalled();
+    expect(h.host.getChat()[0]?.mes).toBe('我们出发去山谷。');
+  });
+
+  it('W10-F PW-18: standalone recall throwing warns and proceeds with the send', async () => {
+    const onNotice = vi.fn();
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '我们出发去山谷。' }],
+      standaloneRecall: true,
+      onNotice,
+    });
+    vi.mocked(h.recall.runRecall).mockRejectedValueOnce(new Error('recall exploded'));
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(onNotice).toHaveBeenCalledWith(
+      'warning',
+      '决策召回出错，本次没带召回纪要、照常发送。详情见运行日志。',
+      '决策召回',
+    );
+    expect(h.host.stopGeneration).not.toHaveBeenCalled();
+    expect(h.host.deleteLastMessage).not.toHaveBeenCalled();
+    expect(h.host.getChat()[0]?.mes).toBe('我们出发去山谷。');
+  });
+
+  it('W10-F PW-18: standalone manual abort still stops the send', async () => {
+    const h = createHarness({
+      chat: [{ name: 'User', is_user: true, mes: '我们出发去山谷。' }],
+      standaloneRecall: true,
+    });
+    vi.mocked(h.recall.runRecall).mockResolvedValueOnce({
+      status: 'aborted',
+      engine: 'model',
+      selected: [],
+      codes: [],
+      formattedBlock: '',
+      durationMs: 1,
+    } as never);
+    h.router.start();
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(h.host.stopGeneration).toHaveBeenCalledTimes(1);
+  });
+
+  function createW10ChronicleCatalog(): TableCatalog {
+    const sheet = createEmptySheet({
+      uid: 'sheet_chronicle',
+      name: '纪要表',
+      headers: [null, '时间跨度', '地点', '概要', '编码索引', '纪要'],
+      orderNo: 1,
+    });
+    sheet.content = [
+      [null, '时间跨度', '地点', '概要', '编码索引', '纪要'],
+      ['r1', '晨', '森林', '拾起怀表', 'E001', '主角拾起银色怀表'],
+      ['r2', '夜', '码头', '灯塔信号', 'E002', '海边灯塔亮起信号灯'],
+    ];
+    return {
+      mate: {
+        type: 'chatSheets',
+        version: 1,
+        updateConfigUiSentinel: -1,
+        globalInjectionConfig: {
+          readableEntryPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+          wrapperPlacement: { position: 'at_depth_as_system', depth: 2, order: 10000 },
+        },
+      },
+      sheet_chronicle: sheet,
+    };
+  }
+
+  function setupW10CrossfireHarness(recentFixedInjectCount: number) {
+    const h = createHarness({
+      chat: [{ name: 'AI', is_user: false, mes: '上一楼' }],
+      catalog: createW10ChronicleCatalog(),
+      settingsMutator: snap => ({
+        ...snap,
+        globalMeta: { ...snap.globalMeta, summaryVectorIndexModeGlobal: true, plotEnabledGlobal: false },
+        profile: {
+          ...snap.profile,
+          sections: {
+            ...snap.profile.sections,
+            worldbookConfig: { autoSync: true, targetBook: 'main_wb' },
+          },
+        },
+      }),
+    });
+    vi.mocked(h.vector.getConfig).mockReturnValue({
+      enabled: true,
+      autoRetrieve: false,
+      embeddingEndpoint: 'https://api.example.com/v1',
+      embeddingApiKey: '',
+      embeddingModel: 'embed-v1',
+      rerankEnabled: false,
+      rerankEndpoint: '',
+      rerankApiKey: '',
+      rerankModel: '',
+      rerankBatchSize: 10,
+      topK: 5,
+      minScore: 0.3,
+      lexicalWeight: 0.4,
+      vectorWeight: 0.6,
+      batchSize: 10,
+      summaryIndexKeywordMinRows: 1,
+      recentFixedInjectCount,
+    } as never);
+    const writeCrossfire = vi.fn(async () => ({ ok: true }));
+    (h.vector as unknown as Record<string, unknown>)['writeCrossfireSummaryIndexToWorldbook'] = writeCrossfire;
+    h.router.start();
+    return { h, writeCrossfire };
+  }
+
+  it('W10-F PW-26: empty_index skip does NOT overwrite/truncate the worldbook 纪要索引 entry and proceeds', async () => {
+    const { h, writeCrossfire } = setupW10CrossfireHarness(1);
+    vi.mocked(h.vector.search).mockResolvedValueOnce({
+      ok: true,
+      skipped: true,
+      skippedReason: 'empty_index',
+      hits: [],
+      durationMs: 1,
+    } as never);
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(writeCrossfire).not.toHaveBeenCalled();
+    expect(h.host.stopGeneration).not.toHaveBeenCalled();
+  });
+
+  it('W10-F PW-25: unconfigured skip proceeds without writing the worldbook entry or stopping', async () => {
+    const { h, writeCrossfire } = setupW10CrossfireHarness(1);
+    vi.mocked(h.vector.search).mockResolvedValueOnce({
+      ok: true,
+      skipped: true,
+      skippedReason: 'unconfigured',
+      hits: [],
+      durationMs: 1,
+    } as never);
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(writeCrossfire).not.toHaveBeenCalled();
+    expect(h.host.stopGeneration).not.toHaveBeenCalled();
+  });
+
+  it('W10-F PW-27: recent fixed rows are passed as excludeRowKeys and still written after hits', async () => {
+    const { h, writeCrossfire } = setupW10CrossfireHarness(1);
+    vi.mocked(h.vector.search).mockResolvedValueOnce({
+      ok: true,
+      hits: [{ rowKey: 'r1', text: '拾起怀表', score: 0.9, vectorScore: 0.9, lexicalScore: 0 }],
+      durationMs: 1,
+    } as never);
+
+    await h.router.handleGenerationAfterCommands('normal', {}, false);
+
+    expect(h.vector.search).toHaveBeenCalledWith(
+      expect.objectContaining({ excludeRowKeys: expect.arrayContaining(['r2']) }),
+    );
+    expect(writeCrossfire).toHaveBeenCalledTimes(1);
+    const writeArg = (writeCrossfire.mock.calls as unknown as readonly (readonly unknown[])[])[0]?.[0] as {
+      recentFixedRows?: readonly { rowKey: string }[];
+      isolationKey?: string;
+    };
+    expect(writeArg.recentFixedRows?.map(row => row.rowKey)).toEqual(['r2']);
+    expect(writeArg.isolationKey).toBe('');
+    expect(h.host.stopGeneration).not.toHaveBeenCalled();
+  });
+
   it('reads dynamic eventTypes from host window when available', async () => {
     const mockWin: Record<string, unknown> = {
       SillyTavern: {

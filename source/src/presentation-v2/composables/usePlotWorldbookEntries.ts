@@ -18,8 +18,8 @@ import {
   isWorldbookEntryBlockedByDefault_ACU,
   isWorldbookEntryVisibleForPageUI_ACU,
   loadWorldbookEntriesByNames,
-  parseUiSkillMetaFromComment,
   readAgentSnapshotFromSettings,
+  resolveUiSkillMetaForEntry,
   resolveWorldbookEntryTakeoverState_ACU,
   toNumericWorldbookUid,
   WORLDBOOK_BLOCKED_ENTRY_LABEL_SUFFIX_ACU,
@@ -154,7 +154,9 @@ export function usePlotWorldbookEntries() {
         const visible: WorldbookEntryItem[] = visibleBookEntries.map(entry => {
           const uid = toNumericWorldbookUid(entry.uid);
           const comment = String(entry.comment ?? '');
-          const skillMeta = parseUiSkillMetaFromComment(comment);
+          // PW-34: sidecar Skill meta first, legacy comment block fallback —
+          // comment-only parsing hid every new Skill badge/takeover marker.
+          const skillMeta = resolveUiSkillMetaForEntry(bookName, entry);
           const snapshotEntry = getWorldbookSnapshotEntryForDisplay_ACU(snapshotEntryIndexByBook, bookName, entry);
           const displayView = buildWorldbookEntryDisplayView_ACU(entry, snapshotEntry);
           const blockedByDefault = isWorldbookEntryBlockedByDefault_ACU(entry);
