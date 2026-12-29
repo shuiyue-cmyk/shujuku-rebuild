@@ -2,6 +2,7 @@ import { computed, onScopeDispose, ref } from 'vue';
 import { AGENT_CONTEXT_SETTINGS_LIMITS_ACU } from '../../shared/defaults';
 import type {
   AgentContextSettings_ACU,
+  AgentDecisionEngine_ACU,
   AgentPlotExecutionMode_ACU,
   AgentWorldbookControl_ACU,
   AgentWorldbookControlMode_ACU,
@@ -44,6 +45,24 @@ import {
   type AgentWorldbookConfigSource_ACU,
   type AgentWorldbookControlWriteResult_ACU,
 } from '../../service/agent/agent-worldbook-config-meta';
+import {
+  readAgentChoiceSettings_ACU,
+  resolveAgentChoiceEndpoint_ACU,
+  saveAgentChoiceSettings_ACU,
+} from '../../service/agent/agent-choice-settings';
+import {
+  estimateAgentSelectionPreview_ACU,
+  runAgentSelectionPreview_ACU,
+  type AgentSelectionPreviewEstimate_ACU,
+  type AgentSelectionPreviewResult_ACU,
+} from '../../service/agent/agent-worldbook-preview';
+import {
+  SILICONFLOW_DECISION_MODELS_ACU,
+  fetchDecisionModels_ACU,
+  type DecisionModelOption_ACU,
+} from '../../service/optimization/decision-gate';
+import { AIHUBMIX_DECISION_MODELS_ACU } from '../../shared/decision-recall-defaults';
+import { AGENT_CHOICE_LIMITS_ACU, type AgentChoiceSettings_ACU } from '../../shared/agent-choice-defaults';
 import { plotCopy } from '../copy/plot-copy';
 import { useDialogStore } from '../stores/dialog-store';
 import { useToastStore } from '../stores/toast-store';
@@ -159,14 +178,28 @@ function disableLegacyAgentWorldbookControl_ACU(options: { clearSnapshot?: boole
 
 export function usePlotWorldbookAgentControl() {
   let activeSkillifyAbort: AbortController | null = null;
+  let activePreviewAbort: AbortController | null = null;
+  let previewGeneration = 0;
   onScopeDispose(() => {
     activeSkillifyAbort?.abort();
     activeSkillifyAbort = null;
+    previewGeneration += 1;
+    activePreviewAbort?.abort();
+    activePreviewAbort = null;
   });
   const toast = useToastStore();
   const dialog = useDialogStore();
   const mode = ref<AgentWorldbookControlMode_ACU>('disabled');
+  const decisionEngine = ref<AgentDecisionEngine_ACU>('llm');
+  const decisionEngineInvalid = ref(false);
   const agentPlotExecutionMode = ref<AgentPlotExecutionMode_ACU>('concurrent');
+  const choiceSettings = ref<AgentChoiceSettings_ACU>(readAgentChoiceSettings_ACU());
+  const openrouterChoiceModels = ref<DecisionModelOption_ACU[]>([]);
+  const choiceModelsLoading = ref(false);
+  const previewEstimate = ref<AgentSelectionPreviewEstimate_ACU | null>(null);
+  const previewResult = ref<AgentSelectionPreviewResult_ACU | null>(null);
+  const previewBusy = ref(false);
+  const previewError = ref('');
   const agentApiPreset = ref('');
   const agentSkillApiPreset = ref('');
   const agentDecisionConcurrency = ref(1);
@@ -179,6 +212,7 @@ export function usePlotWorldbookAgentControl() {
   const writableConfigBookName = ref('');
   const configReason = ref('');
   const contextSettings = ref<AgentContextSettings_ACU>(normalizeAgentContextSettings_ACU(undefined));
+  const maxEntriesPerChannel = ref<AgentWorldbookControl_ACU['maxEntriesPerChannel']>({ plot: 20, tableFill: 20, finalGeneration: 20 });
   const agentDecisionPromptSegments = ref<PromptSegment_ACU[]>(getDefaultAgentDecisionPromptSegments_ACU());
   const agentSkillifyPromptSegments = ref<PromptSegment_ACU[]>(getDefaultAgentSkillifyPromptSegments_ACU());
   const skillifyCursor = ref<AgentSkillifyCursor_ACU | undefined>();
@@ -189,6 +223,13 @@ export function usePlotWorldbookAgentControl() {
   let initialization: Promise<void> | null = null;
 
   const isAgentMode = computed(() => mode.value === 'agent');
+  const choiceEndpoint = computed(() => resolveAgentChoiceEndpoint_ACU(choiceSettings.value));
+  const choiceModels = computed<readonly DecisionModelOption_ACU[]>(() => {
+    if (choiceSettings.value.provider === 'siliconflow') return SILICONFLOW_DECISION_MODELS_ACU;
+    if (choiceSettings.value.provider === 'aihubmix') return AIHUBMIX_DECISION_MODELS_ACU;
+    if (choiceSettings.value.provider === 'custom') return [];
+    return openrouterChoiceModels.value;
+  });
   const snapshotEntryCount = computed(() => countSnapshotEntries(snapshot.value));
   const apiPresetOptions = computed<AgentApiPresetOption[]>(getAgentApiPresetOptions_ACU);
   const configStatusText = computed(() => plotCopy.agentControl.config.status({
@@ -219,8 +260,20 @@ export function usePlotWorldbookAgentControl() {
     skillifyBatchStats.value = null;
   }
 
+  function invalidatePreviewState_ACU(): void {
+    previewGeneration += 1;
+    activePreviewAbort?.abort();
+    activePreviewAbort = null;
+    previewBusy.value = false;
+    previewResult.value = null;
+    previewError.value = '';
+    previewEstimate.value = null;
+  }
+
   function applyControlToRefs(control: AgentWorldbookControl_ACU): void {
     mode.value = control.mode;
+    decisionEngine.value = control.decisionEngine === 'decision' ? 'decision' : 'llm';
+    decisionEngineInvalid.value = control.decisionEngineInvalid === true;
     agentPlotExecutionMode.value = control.agentPlotExecutionMode;
     agentApiPreset.value = normalizeAgentApiPreset_ACU(control.agentApiPreset);
     agentSkillApiPreset.value = normalizeAgentApiPreset_ACU(control.agentSkillApiPreset);
@@ -228,6 +281,11 @@ export function usePlotWorldbookAgentControl() {
     maxSkillifyConcurrency.value = normalizeMaxSkillifyConcurrency_ACU(control.maxSkillifyConcurrency) ?? 3;
     worldbookScope.value = cloneWorldbookScope_ACU(control.worldbookScope);
     contextSettings.value = cloneContextSettings_ACU(normalizeAgentContextSettings_ACU(control.contextSettings));
+    maxEntriesPerChannel.value = {
+      plot: control.maxEntriesPerChannel?.plot ?? 20,
+      tableFill: control.maxEntriesPerChannel?.tableFill ?? 20,
+      finalGeneration: control.maxEntriesPerChannel?.finalGeneration ?? 20,
+    };
     agentDecisionPromptSegments.value = clonePromptSegments_ACU(control.agentDecisionPromptSegments);
     agentSkillifyPromptSegments.value = clonePromptSegments_ACU(control.agentSkillifyPromptSegments);
   }
@@ -237,10 +295,12 @@ export function usePlotWorldbookAgentControl() {
       readAgentWorldbookControlFromWorldbooks_ACU(),
       refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU(),
     ]);
+    choiceSettings.value = readAgentChoiceSettings_ACU();
     globalPromptTemplates.value = getAgentPromptTemplateDefaults_ACU();
     const nextScopeIdentity = buildSkillifyScopeIdentity_ACU(result.control, result.source, nextSnapshot.selectionSignature);
     if (skillifyScopeIdentity && skillifyScopeIdentity !== nextScopeIdentity) {
       clearSkillifyBatchState_ACU();
+      invalidatePreviewState_ACU();
     }
     skillifyScopeIdentity = nextScopeIdentity;
     configSource.value = result.source;
@@ -328,7 +388,112 @@ export function usePlotWorldbookAgentControl() {
     return true;
   }
 
+  async function setDecisionEngine(next: AgentDecisionEngine_ACU): Promise<boolean> {
+    const target: AgentDecisionEngine_ACU = next === 'decision' ? 'decision' : 'llm';
+    invalidatePreviewState_ACU();
+    const saved = await writeControlPatch({ decisionEngine: target });
+    if (!saved) return false;
+    return true;
+  }
+
+  function updateChoiceSettings(patch: Partial<AgentChoiceSettings_ACU>): boolean {
+    invalidatePreviewState_ACU();
+    const result = saveAgentChoiceSettings_ACU(patch);
+    choiceSettings.value = result.settings;
+    if (!result.saved) {
+      toast.error(`决策模型设置保存失败，已撤销本次修改：${result.error || '未知错误'}`, { muteable: false });
+      return false;
+    }
+    return true;
+  }
+
+  async function loadChoiceModels(): Promise<void> {
+    if (choiceModelsLoading.value) return;
+    choiceModelsLoading.value = true;
+    try {
+      openrouterChoiceModels.value = await fetchDecisionModels_ACU();
+    } catch (error: any) {
+      toast.error(`获取决策模型列表失败：${error?.message || '未知错误'}`, { muteable: false });
+    } finally {
+      choiceModelsLoading.value = false;
+    }
+  }
+
+  function buildCurrentPreviewControl_ACU(): AgentWorldbookControl_ACU {
+    return {
+      enabled: mode.value !== 'disabled',
+      mode: mode.value,
+      decisionEngine: decisionEngine.value,
+      ...(decisionEngineInvalid.value ? { decisionEngineInvalid: true } : {}),
+      agentPlotExecutionMode: agentPlotExecutionMode.value,
+      worldbookScope: cloneWorldbookScope_ACU(worldbookScope.value),
+      scopeMode: 'follow_worldbook_page_selection',
+      agentApiPreset: agentApiPreset.value,
+      agentSkillApiPreset: agentSkillApiPreset.value,
+      skillMetadataPolicy: 'comment_block',
+      managedEntryPrefix: 'TavernDB-ACU-AgentGreenlight',
+      finalInjectionMode: 'prompt_template',
+      restoreOnDisable: true,
+      agentDecisionConcurrency: agentDecisionConcurrency.value,
+      maxSkillifyConcurrency: maxSkillifyConcurrency.value,
+      contextSettings: cloneContextSettings_ACU(contextSettings.value),
+      agentDecisionPromptSegments: clonePromptSegments_ACU(agentDecisionPromptSegments.value),
+      agentSkillifyPromptSegments: clonePromptSegments_ACU(agentSkillifyPromptSegments.value),
+      maxEntriesPerChannel: { ...maxEntriesPerChannel.value },
+    };
+  }
+
+  async function refreshPreviewEstimate(): Promise<void> {
+    const gen = ++previewGeneration;
+    previewError.value = '';
+    try {
+      const estimate = await estimateAgentSelectionPreview_ACU({
+        control: buildCurrentPreviewControl_ACU(),
+        choiceSettings: choiceSettings.value,
+      });
+      if (gen !== previewGeneration) return;
+      previewEstimate.value = estimate;
+    } catch (error: any) {
+      if (gen !== previewGeneration) return;
+      previewError.value = String(error?.message || '估算请求数失败');
+    }
+  }
+
+  async function runSelectionPreview(): Promise<void> {
+    if (previewBusy.value) return;
+    const gen = ++previewGeneration;
+    activePreviewAbort?.abort();
+    const controller = new AbortController();
+    activePreviewAbort = controller;
+    previewBusy.value = true;
+    previewError.value = '';
+    previewResult.value = null;
+    try {
+      const result = await runAgentSelectionPreview_ACU({
+        control: buildCurrentPreviewControl_ACU(),
+        signal: controller.signal,
+      }, { settings: choiceSettings.value });
+      if (gen !== previewGeneration || controller.signal.aborted) return;
+      previewResult.value = result;
+      if (result.errorMessage) previewError.value = result.errorMessage;
+    } catch (error: any) {
+      if (gen !== previewGeneration || controller.signal.aborted) return;
+      previewError.value = String(error?.message || '测试选择失败');
+    } finally {
+      if (activePreviewAbort === controller) activePreviewAbort = null;
+      if (gen === previewGeneration) previewBusy.value = false;
+    }
+  }
+
+  function cancelSelectionPreview(): void {
+    previewGeneration += 1;
+    activePreviewAbort?.abort();
+    activePreviewAbort = null;
+    previewBusy.value = false;
+  }
+
   async function setAgentPlotExecutionMode(next: AgentPlotExecutionMode_ACU): Promise<boolean> {
+    invalidatePreviewState_ACU();
     return Boolean(await writeControlPatch({ agentPlotExecutionMode: next === 'concurrent' ? 'concurrent' : 'sequential' }));
   }
 
@@ -724,7 +889,18 @@ export function usePlotWorldbookAgentControl() {
 
   return {
     mode,
+    decisionEngine,
+    decisionEngineInvalid,
     agentPlotExecutionMode,
+    choiceSettings,
+    choiceSettingsLimits: AGENT_CHOICE_LIMITS_ACU,
+    choiceEndpoint,
+    choiceModels,
+    choiceModelsLoading,
+    previewEstimate,
+    previewResult,
+    previewBusy,
+    previewError,
     agentApiPreset,
     agentSkillApiPreset,
     agentDecisionConcurrency,
@@ -751,6 +927,12 @@ export function usePlotWorldbookAgentControl() {
     refresh,
     retryInitialization,
     setMode,
+    setDecisionEngine,
+    updateChoiceSettings,
+    loadChoiceModels,
+    refreshPreviewEstimate,
+    runSelectionPreview,
+    cancelSelectionPreview,
     setAgentPlotExecutionMode,
     setAgentApiPreset,
     setAgentSkillApiPreset,

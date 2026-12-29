@@ -120,6 +120,7 @@ export function buildDefaultAgentWorldbookControl_ACU() {
   return {
     enabled: false,
     mode: 'disabled' as const,
+    decisionEngine: 'llm' as const,
     agentPlotExecutionMode: 'concurrent' as const,
     worldbookScope: {
       source: 'character' as const,

@@ -8,6 +8,7 @@
 
 import { buildDefaultDecisionGateSettings_ACU } from '../../shared/decision-gate-defaults';
 import { buildDefaultDecisionRecallSettings_ACU, isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
+import { buildDefaultAgentChoiceSettings_ACU } from '../../shared/agent-choice-defaults';
 import { buildDefaultSupportAssistantSettings_ACU } from '../support-assistant/support-settings';
 import { STORAGE_KEY_ALL_SETTINGS_ACU, STORAGE_KEY_CUSTOM_TEMPLATE_ACU, normalizeIsolationCode_ACU } from '../../shared/data-constants';
 import { DEFAULT_BUILTIN_PLOT_PRESETS_ACU, DEFAULT_CHAR_CARD_PROMPT_SQL_ACU, DEFAULT_PLOT_PROMPT_GROUP_ACU, DEFAULT_PLOT_SETTINGS_ACU, DEFAULT_TABLE_TEMPLATE_ACU, ORIGINAL_DEFAULT_TABLE_TEMPLATE_ACU, TABLE_TEMPLATE_ACU, _set_TABLE_TEMPLATE_ACU } from '../../shared/defaults-json.js';
@@ -1221,6 +1222,8 @@ export   function buildDefaultSettings_ACU() {
           },
           // 决策召回：决策模型给纪要打分挑相关的带进本轮输入；「单独召回」时剧情推进暂停
           decisionRecallSettings: buildDefaultDecisionRecallSettings_ACU(),
+          // 世界书 Agent 决策模型配置：与纪要召回和正文替换判定完全独立
+          agentChoiceSettings: buildDefaultAgentChoiceSettings_ACU(),
           // AI 客服配置：默认复用当前 API 预设，也可单独配置客服专用 API
           supportAssistantSettings: buildDefaultSupportAssistantSettings_ACU(),
           // [向量记忆] 全局配置，跟随数据库设置而非角色/对话

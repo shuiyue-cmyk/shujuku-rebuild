@@ -17,7 +17,23 @@
           @update:model-value="onModeChange"
         />
       </div>
-      <UbRow :label="copy.apiPresets.decisionLabel" :hint="copy.apiPresets.decisionHint" :flagged="agentStale">
+      <UbRow :label="copy.decisionEngine.label" :hint="copy.decisionEngine.hint">
+        <UbSegmented
+          :model-value="activeDecisionEngine"
+          :options="decisionEngineOptions"
+          aria-label="决策引擎"
+          :disabled="!agentControl.isReady.value || favoriteMountAction !== null"
+          block
+          @update:model-value="onDecisionEngineChange"
+        />
+      </UbRow>
+      <UbCallout v-if="agentControl.decisionEngineInvalid?.value" kind="warning">
+        {{ copy.decisionEngine.invalidWarning }}
+      </UbCallout>
+      <UbCallout v-if="isChoiceEngine" kind="info">
+        {{ copy.decisionEngine.decisionModeNote }}
+      </UbCallout>
+      <UbRow v-if="!isChoiceEngine" :label="copy.apiPresets.decisionLabel" :hint="copy.apiPresets.decisionHint" :flagged="agentStale">
         <UbSelect
           :options="apiPresetOptions"
           :model-value="agentControl.agentApiPreset.value"
@@ -26,6 +42,76 @@
           @update:model-value="setDecisionApi"
         />
       </UbRow>
+      <template v-else-if="choiceSettings">
+        <UbCallout v-if="choiceEndpoint?.endpointError" kind="warning">
+          {{ choiceEndpoint.endpointError }}
+        </UbCallout>
+        <UbCallout v-else-if="choiceEndpoint?.missing" kind="warning">
+          尚未填写 {{ choiceEndpoint.label }} {{ choiceEndpoint.missing }}，发起测试或正式决策前请补全。
+        </UbCallout>
+        <UbRow :label="copy.choiceSettings.providerLabel" :hint="copy.choiceSettings.description">
+          <UbSelect
+            :options="choiceProviderOptions"
+            :model-value="choiceSettings.provider"
+            aria-label="决策模型服务商"
+            @update:model-value="onChoiceProviderChange"
+          />
+        </UbRow>
+        <UbRow
+          v-if="choiceSettings.provider === 'custom'"
+          :label="copy.choiceSettings.customUrlLabel"
+          :hint="copy.choiceSettings.customUrlHint"
+          stack
+        >
+          <UbInput
+            :model-value="choiceSettings.customUrl"
+            :placeholder="copy.choiceSettings.customUrlPlaceholder"
+            autocomplete="off"
+            aria-label="决策模型接口地址"
+            @change="onChoiceSettingChange({ customUrl: String($event) })"
+          />
+        </UbRow>
+        <UbRow
+          :key="`choice-key-${choiceSettings.provider}`"
+          :label="copy.choiceSettings.keyLabel(choiceEndpoint?.label || '')"
+          :hint="choiceSettings.provider === 'custom' ? copy.choiceSettings.customKeyHint : copy.choiceSettings.keyHint"
+          stack
+        >
+          <UbInput
+            type="password"
+            :model-value="choiceEndpoint?.apiKey || ''"
+            autocomplete="off"
+            :aria-label="copy.choiceSettings.keyLabel(choiceEndpoint?.label || '')"
+            @change="onChoiceKeyChange(String($event))"
+          />
+        </UbRow>
+        <UbRow :label="copy.choiceSettings.modelLabel" :hint="copy.choiceSettings.modelHint" stack>
+          <UbInput
+            :key="`choice-model-${choiceSettings.provider}`"
+            :model-value="choiceEndpoint?.model || ''"
+            :placeholder="copy.choiceSettings.modelPlaceholder"
+            autocomplete="off"
+            aria-label="决策模型名称"
+            @change="onChoiceModelChange(String($event))"
+          />
+          <div v-if="choiceSettings.provider !== 'custom'" class="ub-agent__picker">
+            <UbSelect
+              :options="choiceModelOptions"
+              :model-value="choiceEndpoint?.model || ''"
+              placeholder="从常用模型里选"
+              aria-label="常用决策模型"
+              @update:model-value="onChoiceModelChange(String($event))"
+            />
+            <UbButton
+              v-if="choiceSettings.provider === 'openrouter'"
+              size="sm"
+              icon="fa-solid fa-rotate"
+              :disabled="agentControl.choiceModelsLoading?.value"
+              @click="agentControl.loadChoiceModels?.()"
+            >刷新</UbButton>
+          </div>
+        </UbRow>
+      </template>
       <UbRow :label="copy.apiPresets.skillLabel" :hint="copy.apiPresets.skillHint" :flagged="agentStale">
         <UbSelect
           :options="apiPresetOptions"
@@ -46,6 +132,80 @@
         <UbButton size="sm" variant="danger" icon="fa-solid fa-eraser" :busy="agentControl.busy.value === 'clearSkillMeta'" :disabled="agentControl.busy.value !== null" @click="runClearSkillMeta">
           {{ copy.clearSkillMeta.button }}
         </UbButton>
+      </div>
+      <div class="ub-agent__preview">
+        <p class="ub-agent__config">{{ copy.preview.description }} {{ copy.preview.feeNotice }}</p>
+        <div class="ub-agent__preview-actions">
+          <UbButton size="sm" icon="fa-solid fa-calculator" :disabled="previewBusy || !agentControl.isReady.value" @click="agentControl.refreshPreviewEstimate?.()">
+            {{ copy.preview.estimateButton }}
+          </UbButton>
+          <UbButton
+            v-if="!previewBusy"
+            size="sm"
+            variant="soft"
+            icon="fa-solid fa-flask"
+            :disabled="!agentControl.isReady.value"
+            @click="agentControl.runSelectionPreview?.()"
+          >{{ copy.preview.runButton }}</UbButton>
+          <UbButton
+            v-else
+            size="sm"
+            variant="danger"
+            icon="fa-solid fa-stop"
+            @click="agentControl.cancelSelectionPreview?.()"
+          >{{ copy.preview.cancelButton }}</UbButton>
+        </div>
+        <p v-if="previewEstimate" class="ub-agent__config">
+          发送范围：{{ currentScopeLabel }} · 候选池 {{ previewEstimate.poolCandidateCount }} 条（正文 {{ previewEstimate.bodyCandidateCount }} 条，可判任务 {{ previewEstimate.decidableTaskCount }} 个）· 预计请求上界 {{ previewEstimate.estimatedRequests }} 次
+          <span v-if="previewEstimate.simulatedCandidates">（无有效接管快照，将按模拟候选处理）</span>
+        </p>
+        <UbCallout v-if="previewError" kind="warning">{{ previewError }}</UbCallout>
+        <div v-if="previewResult" class="ub-agent__preview-result">
+          <UbCallout v-if="previewResult.simulatedCandidates" kind="warning">{{ copy.preview.simulatedNotice }}</UbCallout>
+          <p class="ub-agent__config">
+            耗时 {{ previewResult.durationMs }} ms · 请求 {{ previewResult.totalRequests }} 次
+            <span v-if="previewResult.stageStats.length > 0">
+              （{{ previewResult.stageStats.map(s => `${stageLabel(s.stage, s.taskId)} ${s.requests}次/${s.durationMs}ms`).join('，') }}）
+            </span>
+          </p>
+          <template v-if="previewResult.engine === 'decision' && previewResult.bodySelection">
+            <p class="ub-agent__current"><strong>正文入选（{{ previewResult.bodySelection.selected.length }} 条，已用 {{ previewResult.bodySelection.usedTk }} TK）</strong></p>
+            <ul v-if="previewResult.bodySelection.selected.length" class="ub-agent__preview-list">
+              <li v-for="item in previewResult.bodySelection.selected" :key="`${item.bookName}-${item.uid}`">
+                {{ item.bookName }} #{{ item.uid }}［{{ item.score.toFixed(2) }} 分 · {{ item.tk }} TK］{{ item.description }}
+              </li>
+            </ul>
+            <p v-if="previewResult.bodySelection.rejectedByThreshold.length" class="ub-agent__config">
+              未达门槛落选：{{ previewResult.bodySelection.rejectedByThreshold.length }} 条
+            </p>
+            <p v-if="previewResult.bodySelection.rejectedByBudget.length" class="ub-agent__config">
+              因预算/上限落选：{{ previewResult.bodySelection.rejectedByBudget.length }} 条
+            </p>
+            <p v-if="previewResult.bodySelection.belowMinTkDelta > 0" class="ub-agent__config">
+              距最小目标预算差额：{{ previewResult.bodySelection.belowMinTkDelta }} TK
+            </p>
+            <template v-if="previewResult.taskDecisions.length">
+              <p class="ub-agent__current"><strong>任务判断</strong></p>
+              <ul class="ub-agent__preview-list">
+                <li v-for="task in previewResult.taskDecisions" :key="task.taskId">
+                  {{ task.name }}：{{ task.run ? '执行' : '跳过' }}
+                  <span v-if="previewResult.taskSelections[task.taskId]">
+                    （入选 {{ previewResult.taskSelections[task.taskId].selected.length }} 条）
+                  </span>
+                </li>
+              </ul>
+            </template>
+          </template>
+          <template v-else-if="previewResult.llmDecision">
+            <p class="ub-agent__config">{{ copy.preview.llmNoScoreNotice }}</p>
+            <p class="ub-agent__current"><strong>正文入选（{{ previewResult.llmDecision.finalGenerationGreenlights.length }} 条）</strong></p>
+            <ul v-if="previewResult.llmDecision.finalGenerationGreenlights.length" class="ub-agent__preview-list">
+              <li v-for="item in previewResult.llmDecision.finalGenerationGreenlights" :key="`${item.bookName}-${item.uid}`">
+                {{ item.bookName }} #{{ item.uid }}：{{ item.reason || '（无理由）' }}
+              </li>
+            </ul>
+          </template>
+        </div>
       </div>
     </UbSection>
 
@@ -197,12 +357,16 @@ import { usePlotWorldbookAgentControl } from '../../presentation-v2/composables/
 import { useWorldbookSelector } from '../../presentation-v2/composables/useWorldbookSelector';
 import { plotCopy } from '../../presentation-v2/copy/plot-copy';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
-import type { AgentWorldbookControlMode_ACU } from '../../shared/models/agent-worldbook-model';
+import type { AgentDecisionEngine_ACU, AgentWorldbookControlMode_ACU } from '../../shared/models/agent-worldbook-model';
+import { AGENT_CHOICE_PROVIDER_LABELS_ACU } from '../../service/agent/agent-choice-settings';
+import type { AgentChoiceProvider_ACU, AgentChoiceSettings_ACU } from '../../shared/agent-choice-defaults';
 import AgentAdvancedSheet from '../parts/AgentAdvancedSheet.vue';
 import WorldbookEntries from '../parts/WorldbookEntries.vue';
 import WorldbookSourcePicker from '../parts/WorldbookSourcePicker.vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
+import UbCallout from '../ui/UbCallout.vue';
+import UbInput from '../ui/UbInput.vue';
 import UbPage from '../ui/UbPage.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
@@ -255,6 +419,29 @@ const modeOptions = [
   { value: 'agent', label: copy.modes.agent },
 ];
 
+const decisionEngineOptions = [
+  { value: 'llm', label: copy.decisionEngine.options.llm },
+  { value: 'decision', label: copy.decisionEngine.options.decision },
+];
+
+const choiceProviderOptions = (Object.entries(AGENT_CHOICE_PROVIDER_LABELS_ACU) as Array<[AgentChoiceProvider_ACU, string]>)
+  .map(([value, label]) => ({ value, label }));
+
+const activeDecisionEngine = computed<AgentDecisionEngine_ACU>(() =>
+  agentControl.decisionEngine?.value === 'decision' ? 'decision' : 'llm',
+);
+const isChoiceEngine = computed(() => activeDecisionEngine.value === 'decision');
+const choiceSettings = computed(() => agentControl.choiceSettings?.value ?? null);
+const choiceEndpoint = computed(() => agentControl.choiceEndpoint?.value ?? null);
+const choiceModelOptions = computed(() => (agentControl.choiceModels?.value ?? []).map(m => ({
+  value: m.id,
+  label: m.free ? `${m.name}（免费）` : m.name,
+})));
+const previewEstimate = computed(() => agentControl.previewEstimate?.value ?? null);
+const previewResult = computed(() => agentControl.previewResult?.value ?? null);
+const previewBusy = computed(() => agentControl.previewBusy?.value === true);
+const previewError = computed(() => agentControl.previewError?.value || '');
+
 const editingEnabled = computed(() =>
   !agentControl.isAgentMode.value
   && entries.status.value !== 'loading'
@@ -294,6 +481,40 @@ const currentScopeLabel = computed(() => {
 function setDecisionApi(value: string): void {
   agentControl.setAgentApiPreset(value);
   markAgentConfirmed();
+}
+
+async function onDecisionEngineChange(value: string): Promise<void> {
+  await agentControl.setDecisionEngine?.(value === 'decision' ? 'decision' : 'llm');
+}
+
+function onChoiceSettingChange(patch: Partial<AgentChoiceSettings_ACU>): void {
+  agentControl.updateChoiceSettings?.(patch);
+}
+
+function onChoiceProviderChange(value: string): void {
+  onChoiceSettingChange({ provider: value as AgentChoiceProvider_ACU });
+}
+
+function onChoiceKeyChange(value: string): void {
+  const provider = choiceSettings.value?.provider;
+  if (provider === 'custom') onChoiceSettingChange({ customApiKey: value });
+  else if (provider === 'openrouter') onChoiceSettingChange({ openrouterApiKey: value });
+  else if (provider === 'siliconflow') onChoiceSettingChange({ siliconflowApiKey: value });
+  else if (provider === 'aihubmix') onChoiceSettingChange({ aihubmixApiKey: value });
+}
+
+function onChoiceModelChange(value: string): void {
+  const provider = choiceSettings.value?.provider;
+  if (provider === 'custom') onChoiceSettingChange({ customModel: value });
+  else if (provider === 'openrouter') onChoiceSettingChange({ openrouterModel: value });
+  else if (provider === 'siliconflow') onChoiceSettingChange({ siliconflowModel: value });
+  else if (provider === 'aihubmix') onChoiceSettingChange({ aihubmixModel: value });
+}
+
+function stageLabel(stage: string, taskId?: string): string {
+  if (stage === 'task') return '任务判断';
+  if (stage === 'finalGeneration') return '正文选择';
+  return taskId ? `任务:${taskId}` : '任务选条';
 }
 
 function setSkillApi(value: string): void {
@@ -444,7 +665,10 @@ async function onDeleteSkill(bookName: string, uid: number): Promise<void> {
 }
 
 onMounted(() => void refreshAll());
-watchChatChanged_ACU(() => void refreshAll());
+watchChatChanged_ACU(() => {
+  agentControl.cancelSelectionPreview?.();
+  void refreshAll();
+});
 </script>
 
 <style scoped>
@@ -468,6 +692,45 @@ watchChatChanged_ACU(() => void refreshAll());
   padding: var(--ub-s3) var(--ub-s4);
   border-top: 1px solid var(--ub-line-soft);
   background: var(--ub-sunken);
+}
+
+.ub-agent__picker {
+  display: flex;
+  align-items: center;
+  gap: var(--ub-s2);
+  width: 100%;
+}
+
+.ub-agent__picker > :first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ub-agent__preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ub-s2);
+  padding: var(--ub-s3) var(--ub-s4);
+  border-top: 1px solid var(--ub-line-soft);
+}
+
+.ub-agent__preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ub-s2);
+}
+
+.ub-agent__preview-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ub-s2);
+}
+
+.ub-agent__preview-list {
+  margin: 0;
+  padding-left: var(--ub-s4);
+  font-size: var(--ub-fs-xs);
+  color: var(--ub-text-2);
 }
 
 .ub-agent__current {

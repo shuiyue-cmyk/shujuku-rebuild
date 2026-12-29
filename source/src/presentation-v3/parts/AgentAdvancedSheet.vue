@@ -39,7 +39,7 @@
       </UbRow>
     </UbSection>
 
-    <UbSection :title="copy.decisionSettings.title" :description="copy.decisionSettings.description">
+    <UbSection v-if="!isChoiceEngine" :title="copy.decisionSettings.title" :description="copy.decisionSettings.description">
       <UbRow :label="copy.decisionSettings.concurrency.label" :hint="copy.decisionSettings.concurrency.hint">
         <UbInput
           type="number"
@@ -49,6 +49,21 @@
           :disabled="!agentControl.isReady.value"
           :aria-label="copy.decisionSettings.concurrency.label"
           @change="onAgentDecisionConcurrencyChange"
+        />
+      </UbRow>
+    </UbSection>
+
+    <UbSection v-else-if="choiceSettings" :title="copy.choiceSettings.advancedTitle" :description="copy.choiceSettings.advancedDescription">
+      <UbRow v-for="field in choiceFields" :key="field.key" :label="field.copy.label" :hint="field.copy.hint">
+        <UbInput
+          type="number"
+          :model-value="choiceSettings[field.key]"
+          :min="field.limits.min"
+          :max="field.limits.max"
+          :step="field.step"
+          :disabled="!agentControl.isReady.value"
+          :aria-label="field.copy.label"
+          @change="onChoiceFieldChange(field.key, $event)"
         />
       </UbRow>
     </UbSection>
@@ -78,28 +93,29 @@
       </UbButton>
       <template v-if="agentControl.isReady.value">
         <UbSegmented
+          v-if="!isChoiceEngine"
           v-model="activePromptKind"
           :options="promptKindOptions"
           aria-label="提示词类别"
           block
         />
         <div class="ub-agadv__prompt-head">
-          <UbButton size="sm" variant="ghost" icon="fa-solid fa-rotate-left" @click="resetPrompt(activePromptKind)">
-            {{ activePromptKind === 'decision' ? copy.prompts.decisionReset : copy.prompts.skillifyReset }}
+          <UbButton size="sm" variant="ghost" icon="fa-solid fa-rotate-left" @click="resetPrompt(effectivePromptKind)">
+            {{ effectivePromptKind === 'decision' ? copy.prompts.decisionReset : copy.prompts.skillifyReset }}
           </UbButton>
         </div>
         <UbPromptSegments
-          :key="activePromptKind"
-          :segments="getDraft(activePromptKind)"
+          :key="effectivePromptKind"
+          :segments="getDraft(effectivePromptKind)"
           :role-options="AGENT_ROLE_OPTIONS"
           :show-slot="false"
           :allow-move="true"
           :rows="7"
           :empty-text="copy.prompts.emptyText"
-          @add="(position) => addPromptSegment(activePromptKind, position)"
-          @delete="(index) => deletePromptSegment(activePromptKind, index)"
-          @move="(index, delta) => movePromptSegment(activePromptKind, index, delta)"
-          @update="(index, patch) => updatePromptSegment(activePromptKind, index, patch)"
+          @add="(position) => addPromptSegment(effectivePromptKind, position)"
+          @delete="(index) => deletePromptSegment(effectivePromptKind, index)"
+          @move="(index, delta) => movePromptSegment(effectivePromptKind, index, delta)"
+          @update="(index, patch) => updatePromptSegment(effectivePromptKind, index, patch)"
         />
       </template>
     </UbSection>
@@ -123,6 +139,7 @@ import { plotCopy } from '../../presentation-v2/copy/plot-copy';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
 import type { PromptSegment_ACU } from '../../shared/models/agent-worldbook-model';
+import { AGENT_CHOICE_LIMITS_ACU, type AgentChoiceSettings_ACU } from '../../shared/agent-choice-defaults';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
 import UbInput from '../ui/UbInput.vue';
@@ -180,14 +197,48 @@ const CONTEXT_FIELD_STEPS: Record<VisibleContextKey, number> = {
   greenlightMaxTkBudget: 100,
 };
 
-const contextFields = (Object.keys(CONTEXT_FIELD_STEPS) as VisibleContextKey[]).map(key => ({
+const isChoiceEngine = computed(() => agentControl.decisionEngine?.value === 'decision');
+const choiceSettings = computed(() => agentControl.choiceSettings?.value ?? null);
+
+type VisibleChoiceFieldKey =
+  | 'batchSize'
+  | 'concurrency'
+  | 'threshold'
+  | 'taskCandidateLimit'
+  | 'maxRetries'
+  | 'maxRequestsPerRun'
+  | 'requestTimeoutMs'
+  | 'totalTimeoutMs';
+
+const CHOICE_FIELD_STEPS: Record<VisibleChoiceFieldKey, number> = {
+  batchSize: 1,
+  concurrency: 1,
+  threshold: 0.1,
+  taskCandidateLimit: 1,
+  maxRetries: 1,
+  maxRequestsPerRun: 1,
+  requestTimeoutMs: 1000,
+  totalTimeoutMs: 1000,
+};
+
+const choiceFields = (Object.keys(CHOICE_FIELD_STEPS) as VisibleChoiceFieldKey[]).map(key => ({
   key,
-  step: CONTEXT_FIELD_STEPS[key],
-  copy: copy.contextSettings.fields[key],
-  limits: agentControl.contextSettingsLimits[key],
+  step: CHOICE_FIELD_STEPS[key],
+  copy: copy.choiceSettings.fields[key],
+  limits: AGENT_CHOICE_LIMITS_ACU[key],
 }));
 
+const contextFields = computed(() => (Object.keys(CONTEXT_FIELD_STEPS) as VisibleContextKey[])
+  .filter(key => !(isChoiceEngine.value && key === 'agentAiMaxRetries'))
+  .map(key => ({
+    key,
+    step: CONTEXT_FIELD_STEPS[key],
+    copy: copy.contextSettings.fields[key],
+    limits: agentControl.contextSettingsLimits[key],
+  })));
+
 const activePromptKind = ref<AgentPromptKind_ACU>('decision');
+const effectivePromptKind = computed<AgentPromptKind_ACU>(() => (isChoiceEngine.value ? 'skillify' : activePromptKind.value));
 const decisionDraft = ref<PromptSegment_ACU[]>([]);
 const skillifyDraft = ref<PromptSegment_ACU[]>([]);
 const promptDraftStale = ref(false);
@@ -241,6 +292,13 @@ async function resetContextSettings(): Promise<void> {
 
 async function onAgentDecisionConcurrencyChange(value: string | number): Promise<void> {
   if (await agentControl.setAgentDecisionConcurrency(value)) emit('current-worldbook-changed');
+}
+
+function onChoiceFieldChange(key: VisibleChoiceFieldKey, value: string | number): void {
+  if (String(value).trim() === '') return;
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return;
+  agentControl.updateChoiceSettings?.({ [key]: numeric } as Partial<AgentChoiceSettings_ACU>);
 }
 
 async function onMaxSkillifyConcurrencyChange(value: string | number): Promise<void> {

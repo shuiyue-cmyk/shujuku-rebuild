@@ -77,4 +77,50 @@ describe('AgentAdvancedSheet（Agent 高级设置）', () => {
     expect(x.agentControl.setAgentDecisionConcurrency).toHaveBeenCalledWith(4);
     expect(x.current).toHaveBeenCalledOnce();
   });
+
+  it('切换到决策模型引擎时仅展示决策模型参数并隐藏 LLM 专属项', async () => {
+    const updateChoiceSettings = vi.fn(() => true);
+    const agentControl = {
+      ...control(),
+      decisionEngine: ref('decision'),
+      choiceSettings: ref({
+        provider: 'custom',
+        customUrl: '',
+        customApiKey: '',
+        customModel: '',
+        openrouterApiKey: '',
+        openrouterModel: 'or-m',
+        siliconflowApiKey: '',
+        siliconflowModel: 'sf-m',
+        aihubmixApiKey: '',
+        aihubmixModel: 'ah-m',
+        batchSize: 20,
+        concurrency: 3,
+        threshold: 3.5,
+        taskCandidateLimit: 20,
+        maxRetries: 1,
+        requestTimeoutMs: 15000,
+        totalTimeoutMs: 30000,
+        maxRequestsPerRun: 16,
+      }),
+      updateChoiceSettings,
+    };
+    const Panel = (await import('../../src/presentation-v3/parts/AgentAdvancedSheet.vue')).default;
+    const app = createApp(defineComponent({ setup: () => () => h(Panel, { open: true, agentControl, onCurrentWorldbookChanged: vi.fn(), onGlobalTemplateSaved: vi.fn(), onClose: vi.fn() }) }));
+    const portal = document.createElement('div'); portal.id = 'ub-portal'; document.body.appendChild(portal);
+    const host = document.createElement('div'); document.body.appendChild(host); app.mount(host); mounted.push({ app, el: host }); await nextTick();
+
+    expect(portal.textContent).toContain('决策模型执行参数');
+    expect(portal.textContent).not.toContain('Agent 决策并发数');
+    expect(portal.textContent).not.toContain('Agent AI 最大尝试次数');
+    expect(portal.textContent).not.toContain('载入内置默认决策提示词');
+    expect(portal.textContent).toContain('载入内置默认 Skill 化提示词');
+
+    const thresholdInput = portal.querySelector('input[aria-label="入选门槛分数"]') as HTMLInputElement;
+    expect(thresholdInput).toBeTruthy();
+    thresholdInput.value = '4';
+    thresholdInput.dispatchEvent(new Event('change'));
+    await nextTick();
+    expect(updateChoiceSettings).toHaveBeenCalledWith({ threshold: 4 });
+  });
 });

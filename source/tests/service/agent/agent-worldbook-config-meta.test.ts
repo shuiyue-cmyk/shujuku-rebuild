@@ -1295,3 +1295,60 @@ describe('agent worldbook config/state meta', () => {
     expect(mockCreateStrictLorebookReadError).toHaveBeenCalledWith(strictFailure);
   });
 
+describe('decisionEngine compatibility', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockEntriesByBook.clear();
+    mockGetCurrentCharacterWorldbookBinding.mockResolvedValue({
+      primary: '主世界书',
+      additional: [],
+      orderedNames: ['主世界书'],
+      apiSource: 'getCharWorldbookNames',
+    });
+  });
+
+  it('defaults missing decisionEngine to llm and does not write it back on unrelated partial saves', async () => {
+    mockEntriesByBook.set('主世界书', [configEntry({
+      version: 2,
+      kind: 'agent_worldbook_state',
+      updatedAt: 1,
+      control: { mode: 'agent', agentApiPreset: 'old' },
+      snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
+    }, 'cfg-legacy')]);
+
+    const read = await readAgentWorldbookStateFromWorldbooks_ACU();
+    expect(read.control.decisionEngine).toBe('llm');
+    expect(read.control.decisionEngineInvalid).toBeUndefined();
+
+    await writeAgentWorldbookControlToWorldbook_ACU({ agentApiPreset: 'new' } as any);
+    const saved = JSON.parse((mockEntriesByBook.get('主世界书') || [])[0].content);
+    expect(Object.prototype.hasOwnProperty.call(saved.control, 'decisionEngine')).toBe(false);
+    expect(saved.control.agentApiPreset).toBe('new');
+  });
+
+  it('marks explicit unknown decisionEngine invalid without persisting the transient flag or overwriting it on unrelated saves', async () => {
+    mockEntriesByBook.set('主世界书', [configEntry({
+      version: 2,
+      kind: 'agent_worldbook_state',
+      updatedAt: 1,
+      control: { mode: 'agent', decisionEngine: 'typo_engine', agentApiPreset: 'old' },
+      snapshot: { active: false, selectionSignature: '', createdAt: 0, books: {} },
+    }, 'cfg-bad')]);
+
+    const read = await readAgentWorldbookStateFromWorldbooks_ACU();
+    expect(read.control.decisionEngineInvalid).toBe(true);
+
+    const unrelated = await writeAgentWorldbookControlToWorldbook_ACU({ agentApiPreset: 'new' } as any);
+    expect(unrelated.control.decisionEngineInvalid).toBe(true);
+    const savedUnrelated = JSON.parse((mockEntriesByBook.get('主世界书') || [])[0].content);
+    expect(savedUnrelated.control.decisionEngine).toBe('typo_engine');
+    expect(Object.prototype.hasOwnProperty.call(savedUnrelated.control, 'decisionEngineInvalid')).toBe(false);
+
+    const fixed = await writeAgentWorldbookControlToWorldbook_ACU({ decisionEngine: 'decision' } as any);
+    expect(fixed.control.decisionEngine).toBe('decision');
+    expect(fixed.control.decisionEngineInvalid).toBeUndefined();
+    const savedFixed = JSON.parse((mockEntriesByBook.get('主世界书') || [])[0].content);
+    expect(savedFixed.control.decisionEngine).toBe('decision');
+  });
+});
+

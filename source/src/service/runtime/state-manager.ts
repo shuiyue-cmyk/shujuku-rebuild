@@ -8,6 +8,7 @@
 
 import { buildDefaultDecisionGateSettings_ACU } from '../../shared/decision-gate-defaults';
 import { buildDefaultDecisionRecallSettings_ACU, isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
+import { buildDefaultAgentChoiceSettings_ACU } from '../../shared/agent-choice-defaults';
 import { buildDefaultSupportAssistantSettings_ACU } from '../support-assistant/support-settings';
 import { DEFAULT_CHAR_CARD_PROMPT_ACU, DEFAULT_PLOT_SETTINGS_ACU } from '../../shared/defaults-json.js';
 import { DEFAULT_AUTO_UPDATE_FREQUENCY_ACU, DEFAULT_AUTO_UPDATE_THRESHOLD_ACU, DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU, DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU } from '../../shared/defaults';
@@ -560,6 +561,7 @@ export let settings_ACU: any = {
       promptGroup: [],
     },
     decisionRecallSettings: buildDefaultDecisionRecallSettings_ACU(),
+    agentChoiceSettings: buildDefaultAgentChoiceSettings_ACU(),
     supportAssistantSettings: buildDefaultSupportAssistantSettings_ACU(),
     characterSettings: {},
 };

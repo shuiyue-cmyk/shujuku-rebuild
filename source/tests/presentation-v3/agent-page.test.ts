@@ -234,4 +234,25 @@ describe('AgentPage', () => {
 
     app.unmount();
   });
+
+  it('决策引擎单选可切换至决策模型，且渲染测试选择按钮', async () => {
+    const Page = (await import('../../src/presentation-v3/pages/AgentPage.vue')).default;
+    const portal = document.createElement('div');
+    portal.id = 'ub-portal';
+    document.body.appendChild(portal);
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const app = createApp(Page);
+    app.use(createPinia());
+    app.mount(el);
+    await nextTick();
+
+    const engineButtons = Array.from(el.querySelectorAll<HTMLButtonElement>('#agent-control .ub-seg__item'));
+    expect(engineButtons.some(b => b.textContent?.trim() === '大语言模型')).toBe(true);
+    expect(engineButtons.some(b => b.textContent?.trim() === '决策模型')).toBe(true);
+    expect(el.textContent).toContain('测试选择');
+    expect(el.textContent).toContain('估算请求数');
+
+    app.unmount();
+  });
 });

@@ -5,6 +5,7 @@
  */
 
 export type AgentWorldbookControlMode_ACU = 'disabled' | 'passive' | 'agent';
+export type AgentDecisionEngine_ACU = 'llm' | 'decision';
 export type AgentPlotExecutionMode_ACU = 'sequential' | 'concurrent';
 export type AgentSkillMetadataPolicy_ACU = 'comment_block' | 'content_block' | 'settings_map';
 export type WorldbookSkillMetaUpdatedBy_ACU = 'manual' | 'agent-skillify';
@@ -61,6 +62,10 @@ export interface AgentWorldbookScope_ACU {
 export interface AgentWorldbookControl_ACU {
   enabled: boolean;
   mode: AgentWorldbookControlMode_ACU;
+  /** 仅针对世界书 Agent 决策调用；缺字段按 llm 兼容旧卡。 */
+  decisionEngine?: AgentDecisionEngine_ACU;
+  /** 显式存在未知 decisionEngine 值时置为 true（仅内存态，不写回世界书）。 */
+  decisionEngineInvalid?: boolean;
   agentPlotExecutionMode: AgentPlotExecutionMode_ACU;
   worldbookScope: AgentWorldbookScope_ACU;
   /** @deprecated 兼容旧持久化数据；不再作为范围事实源。 */

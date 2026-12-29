@@ -7,6 +7,7 @@ import type {
   AgentWorldbookControlMode_ACU,
   AgentWorldbookControlSnapshot_ACU,
   AgentWorldbookControlSnapshotEntry_ACU,
+  AgentDecisionEngine_ACU,
   AgentPlotExecutionMode_ACU,
   AgentWorldbookStateMeta_ACU,
 } from '../../shared/models/agent-worldbook-model';
@@ -152,6 +153,12 @@ function normalizeMode_ACU(value: unknown): AgentWorldbookControlMode_ACU {
   return value === 'passive' || value === 'agent' ? value : 'disabled';
 }
 
+function normalizeDecisionEngine_ACU(value: unknown): { decisionEngine: AgentDecisionEngine_ACU; invalid: boolean } {
+  if (value === undefined || value === null || value === '') return { decisionEngine: 'llm', invalid: false };
+  if (value === 'llm' || value === 'decision') return { decisionEngine: value, invalid: false };
+  return { decisionEngine: 'llm', invalid: true };
+}
+
 function normalizeExecutionMode_ACU(value: unknown): AgentPlotExecutionMode_ACU {
   return value === 'sequential' ? 'sequential' : 'concurrent';
 }
@@ -204,14 +211,17 @@ function normalizeAgentWorldbookControlForCardConfig_ACU(value: unknown, promptT
   const defaults = cloneDefaultAgentControl_ACU();
   const source = normalizeControlPatch_ACU(value);
   const mode = normalizeMode_ACU(source.mode);
+  const hasExplicitDecisionEngine = Object.prototype.hasOwnProperty.call(source, 'decisionEngine');
+  const engineState = normalizeDecisionEngine_ACU(hasExplicitDecisionEngine ? source.decisionEngine : undefined);
   const agentPlotExecutionMode = normalizeExecutionMode_ACU(source.agentPlotExecutionMode);
   const contextSettings = normalizeAgentContextSettings_ACU(source.contextSettings);
   const maxEntriesPerChannel = normalizeControlPatch_ACU(source.maxEntriesPerChannel);
 
-  return {
+  const normalized: AgentWorldbookControl_ACU = {
     ...defaults,
     enabled: mode !== 'disabled',
     mode,
+    decisionEngine: engineState.decisionEngine,
     agentPlotExecutionMode,
     scopeMode: 'follow_worldbook_page_selection',
     worldbookScope: normalizeAgentWorldbookScope_ACU(source.worldbookScope, getLegacyAgentWorldbookScope_ACU()),
@@ -241,6 +251,8 @@ function normalizeAgentWorldbookControlForCardConfig_ACU(value: unknown, promptT
       finalGeneration: normalizePositiveInt_ACU(maxEntriesPerChannel.finalGeneration, defaults.maxEntriesPerChannel.finalGeneration, 1),
     },
   };
+  if (engineState.invalid) normalized.decisionEngineInvalid = true;
+  return normalized;
 }
 
 function normalizeSnapshotKeys_ACU(value: unknown): string[] {
@@ -785,7 +797,23 @@ export async function writeAgentWorldbookStateToWorldbook_ACU(patch: {
       ...requestedControlPatch,
     });
   }
-  const persistedControl = { ...nextControl } as Partial<AgentWorldbookControl_ACU>;
+  const persistedControl = { ...nextControl } as Record<string, any>;
+  delete persistedControl.decisionEngineInvalid;
+  // 若旧卡存在未知 decisionEngine 且本次未显式修改它，保留原值而不静默改写成 llm。
+  if (
+    !Object.prototype.hasOwnProperty.call(requestedControlPatch, 'decisionEngine')
+    && Object.prototype.hasOwnProperty.call(existingControl, 'decisionEngine')
+    && normalizeDecisionEngine_ACU(existingControl.decisionEngine).invalid
+  ) {
+    persistedControl.decisionEngine = existingControl.decisionEngine;
+  }
+  // 局部保存时不把缺失的 decisionEngine 强行写入旧卡，保持旧卡零重写兼容。
+  if (
+    !Object.prototype.hasOwnProperty.call(requestedControlPatch, 'decisionEngine')
+    && !Object.prototype.hasOwnProperty.call(existingControl, 'decisionEngine')
+  ) {
+    delete persistedControl.decisionEngine;
+  }
   for (const key of ['agentDecisionPromptSegments', 'agentSkillifyPromptSegments'] as const) {
     if (!Object.prototype.hasOwnProperty.call(existingControl, key) && !Object.prototype.hasOwnProperty.call(requestedControlPatch, key)) {
       delete persistedControl[key];

@@ -1,154 +1,41 @@
 import { throwIfAborted_ACU } from '../../shared/abort-signal';
 import type { AgentWorldbookControl_ACU } from '../../shared/models/agent-worldbook-model';
-import { stripAgentTakeoverMetaBlockStrict_ACU } from '../../shared/agent-worldbook-comment';
-import { getChatArray_ACU } from '../../data/gateways/chat-gateway';
 import type { StrictLorebookReadContext_ACU } from '../worldbook/pipeline';
-import { getAgentRuntimeLorebookEntries_ACU } from './agent-worldbook-runtime-read';
-import { normalizeNonNegativeInteger_ACU, normalizePositiveInteger_ACU, logWarn_ACU } from '../../shared/utils';
+import { normalizePositiveInteger_ACU, logWarn_ACU } from '../../shared/utils';
 import { normalizeTkBudgetNumber_ACU } from '../../shared/token-estimate';
 import { callAIWithPreset_ACU, isRetryableAiRequestError_ACU } from '../ai/api-call';
-import { countTextTokens_ACU } from '../ai/token-counter';
 import { normalizePlotTask_ACU } from '../plot/plot-logic';
-import { refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU } from './agent-worldbook-takeover';
-import {
-  parseWorldbookSkillMetaFromComment_ACU,
-  stripWorldbookSkillMetaBlock_ACU,
-} from './agent-worldbook-skill-meta';
 import {
   getDefaultAgentDecisionPromptSegments_ACU,
   normalizeAgentContextSettings_ACU,
   renderAgentPromptSegments_ACU,
 } from './agent-prompt-template';
+import { runAgentChoiceDecision_ACU } from './agent-choice-engine';
 import {
-  getWorldbookEntryKeywordsForSkillify_ACU,
-  isWorldbookEntrySkillifyCandidate_ACU,
-} from './agent-skillify-service';
-import { resolveAgentWorldbookScopeBookNames_ACU } from './agent-worldbook-config-meta';
-import { rankAgentWorldbookCandidates_ACU, type AgentWorldbookRankingQuery_ACU } from './agent-worldbook-ranking';
-import { isAiFloor_ACU } from '../../shared/ai-floor';
+  EmptyAgentDecisionResponseError_ACU,
+  agentWorldbookRefKey_ACU,
+  applyGreenlightTkBudget_ACU,
+  buildTaskContextText_ACU,
+  collectWorldbookSummariesFromSnapshot_ACU,
+  emptyAgentDecision_ACU,
+  formatRecentContextByAiLayers_ACU,
+  isAgentModeEnabled_ACU,
+  normalizeAgentDecisionId_ACU,
+  normalizeTaskPlan_ACU,
+  resolveAgentContextMessages_ACU,
+  resolveAgentWorldbookControl_ACU,
+  shouldSendPlotTaskToAgent_ACU,
+  type AgentDecisionResult_ACU,
+  type AgentTaskPlanItem_ACU,
+  type AgentWorldbookRef_ACU,
+  type AgentWorldbookSummary_ACU,
+} from './agent-decision-shared';
 
-export interface AgentWorldbookRef_ACU {
-  bookName: string;
-  uid: string | number;
-  reason?: string;
-  index?: number;
-  tk?: number;
-}
-
-export interface AgentTaskPlanItem_ACU {
-  taskId: string;
-  run: boolean;
-  effectiveStage: number;
-  effectiveOrder: number;
-  mode?: string;
-  reason?: string;
-}
-
-export interface AgentDecisionResult_ACU {
-  active: boolean;
-  fallbackReason?: string;
-  rawResponse?: string;
-  taskPlan: AgentTaskPlanItem_ACU[];
-  plotGreenlights: Record<string, AgentWorldbookRef_ACU[]>;
-  finalGenerationGreenlights: AgentWorldbookRef_ACU[];
-  effectiveTasks: any[];
-}
-
-interface AgentWorldbookSummary_ACU extends AgentWorldbookRef_ACU {
-  comment: string;
-  keys: string[];
-  description: string;
-  triggerWhen: string;
-  tk: number;
-}
-
-
-function normalizeId_ACU(value: unknown): string {
-  return String(value || '').trim();
-}
-
-function refKey_ACU(bookName: string, uid: string | number): string {
-  return `${bookName}\u0000${String(uid)}`;
-}
-
-type AgentContextMessage_ACU = Record<string, any>;
-
-function getMessageText_ACU(message: AgentContextMessage_ACU | null | undefined): string {
-  if (!message) return '';
-  return String(message.mes ?? message.message ?? message.content ?? '').trim();
-}
-
-function getMessageSpeaker_ACU(message: AgentContextMessage_ACU | null | undefined, fallback: string): string {
-  const name = String(message?.name || '').trim();
-  return name || fallback;
-}
-
-function getPlotTextFromMessage_ACU(message: AgentContextMessage_ACU | null | undefined): string {
-  if (!message) return '';
-  const directPlot = typeof message.qrf_plot === 'string' ? message.qrf_plot.trim() : '';
-  if (directPlot) return directPlot;
-  const taskPlots = message.qrf_plot_tasks;
-  if (!taskPlots || typeof taskPlots !== 'object' || Array.isArray(taskPlots)) return '';
-  return Object.entries(taskPlots)
-    .map(([taskId, content]) => {
-      const text = typeof content === 'string' ? content.trim() : '';
-      return text ? `【${taskId}】\n${text}` : '';
-    })
-    .filter(Boolean)
-    .join('\n\n');
-}
-
-function normalizeMessageArray_ACU(value: unknown): AgentContextMessage_ACU[] {
-  return Array.isArray(value) ? value.filter(item => item && typeof item === 'object') as AgentContextMessage_ACU[] : [];
-}
-
-function resolveAgentContextMessages_ACU(sharedContext: Record<string, any>, key: string): AgentContextMessage_ACU[] {
-  if (sharedContext && Object.prototype.hasOwnProperty.call(sharedContext, key)) {
-    return normalizeMessageArray_ACU(sharedContext[key]);
-  }
-  const fallbackMessages = normalizeMessageArray_ACU(sharedContext?.recentContextMessages);
-  if (fallbackMessages.length > 0) return fallbackMessages;
-  try {
-    return normalizeMessageArray_ACU(getChatArray_ACU());
-  } catch {
-    return [];
-  }
-}
-
-function collectRecentAiLayerPairs_ACU(
-  messages: AgentContextMessage_ACU[],
-  layerLimit: number,
-): Array<{ user?: AgentContextMessage_ACU; ai: AgentContextMessage_ACU }> {
-  const limit = normalizePositiveInteger_ACU(layerLimit, 1);
-  const pairs: Array<{ user?: AgentContextMessage_ACU; ai: AgentContextMessage_ACU }> = [];
-  for (let i = messages.length - 1; i >= 0 && pairs.length < limit; i--) {
-    const ai = messages[i];
-    if (!isAiFloor_ACU(ai) || ai._qrf_from_planning) continue;
-    const previous = i > 0 && messages[i - 1]?.is_user ? messages[i - 1] : undefined;
-    pairs.unshift({ user: previous, ai });
-  }
-  return pairs;
-}
-
-function formatRecentContextByAiLayers_ACU(messages: AgentContextMessage_ACU[], layerLimit: number): string {
-  const pairs = collectRecentAiLayerPairs_ACU(messages, layerLimit);
-  return pairs
-    .map((pair, index) => {
-      const isLatestLayer = index === pairs.length - 1;
-      const lines = [`【最近上下文 AI层 ${index + 1}】`];
-      if (isLatestLayer) {
-        const userText = getMessageText_ACU(pair.user);
-        if (userText) lines.push(`${getMessageSpeaker_ACU(pair.user, '用户')}: ${userText}`);
-        const userPlot = getPlotTextFromMessage_ACU(pair.user);
-        if (userPlot) lines.push(`剧情推进记录: ${userPlot}`);
-      }
-      const aiText = getMessageText_ACU(pair.ai);
-      if (aiText) lines.push(`${getMessageSpeaker_ACU(pair.ai, 'AI')}: ${aiText}`);
-      return lines.join('\n');
-    })
-    .filter(Boolean)
-    .join('\n\n');
-}
+export type {
+  AgentDecisionResult_ACU,
+  AgentTaskPlanItem_ACU,
+  AgentWorldbookRef_ACU,
+};
 
 function resolveLegacyPreviousPlotPlaceholder_ACU(recentContext: string, legacyPlotContent: unknown): string {
   if (recentContext) return recentContext;
@@ -163,34 +50,6 @@ function extractJsonObjectText_ACU(text: string): string | null {
   return cleaned.slice(start, end + 1);
 }
 
-function emptyDecision_ACU(effectiveTasks: any[], fallbackReason: string): AgentDecisionResult_ACU {
-  return {
-    active: false,
-    fallbackReason,
-    taskPlan: [],
-    plotGreenlights: {},
-    finalGenerationGreenlights: [],
-    effectiveTasks,
-  };
-}
-
-function isAgentModeEnabled_ACU(control: AgentWorldbookControl_ACU | null): boolean {
-  return control.enabled === true && control.mode === 'agent';
-}
-
-function resolveResolvedAgentWorldbookControl_ACU(params: {
-  agentWorldbookControl?: AgentWorldbookControl_ACU | null;
-  sharedContext?: Record<string, any>;
-  plotSettings?: Record<string, any>;
-}): AgentWorldbookControl_ACU | null {
-  const direct = params.agentWorldbookControl;
-  if (direct && typeof direct === 'object') return direct;
-  const fromContext = params.sharedContext?.agentWorldbookControl;
-  if (fromContext && typeof fromContext === 'object') return fromContext as AgentWorldbookControl_ACU;
-  const fromPlotSettings = params.plotSettings?.agentWorldbookControl;
-  return fromPlotSettings && typeof fromPlotSettings === 'object' ? fromPlotSettings as AgentWorldbookControl_ACU : null;
-}
-
 function parseAgentDecisionResponse_ACU(responseText: string): any | null {
   const jsonText = extractJsonObjectText_ACU(responseText);
   if (!jsonText) return null;
@@ -199,115 +58,6 @@ function parseAgentDecisionResponse_ACU(responseText: string): any | null {
   } catch {
     return null;
   }
-}
-
-function hasUsableWorldbookSkillMeta_ACU(meta: ReturnType<typeof parseWorldbookSkillMetaFromComment_ACU>): boolean {
-  return !!meta && (!!String(meta.description || '').trim() || !!String(meta.triggerWhen || '').trim());
-}
-
-function buildFallbackWorldbookSummaryText_ACU(entry: Record<string, any>, comment: string, keys: string[]): { description: string; triggerWhen: string } {
-  const normalizedComment = stripWorldbookSkillMetaBlock_ACU(stripAgentTakeoverMetaBlockStrict_ACU(comment)).trim();
-  const name = String(entry?.name || '').trim();
-  const description = normalizedComment || name || keys.join('、') || '未命名世界书条目';
-  const triggerWhen = keys.length > 0
-    ? `关键词：${keys.join('、')}`
-    : '未提供 Skill 元数据；请根据条目名称与上下文判断是否相关';
-  return { description, triggerWhen };
-}
-
-interface AgentWorldbookDecisionCandidate_ACU {
-  bookName: string;
-  uid: string | number;
-  comment: string;
-  keys: string[];
-  description: string;
-  triggerWhen: string;
-  content: string;
-}
-
-function buildDecisionCandidate_ACU(bookName: string, entry: Record<string, any>): AgentWorldbookDecisionCandidate_ACU | null {
-  const uid = entry?.uid;
-  if (uid === null || uid === undefined || String(uid).trim() === '') return null;
-  const comment = String(entry.comment || entry.name || '');
-  const meta = parseWorldbookSkillMetaFromComment_ACU(comment);
-  const keys = getWorldbookEntryKeywordsForSkillify_ACU(entry);
-  const fallback = hasUsableWorldbookSkillMeta_ACU(meta) ? null : buildFallbackWorldbookSummaryText_ACU(entry, comment, keys);
-  return {
-    bookName,
-    uid,
-    comment,
-    keys,
-    description: meta?.description || fallback?.description || '',
-    triggerWhen: meta?.triggerWhen || fallback?.triggerWhen || '',
-    content: String(entry.content || ''),
-  };
-}
-
-/**
- * 候选可能远多于提示词名额，所以先按与本轮输入的相关性排序再截断：
- * 让 AI 看到的是「最可能相关的 N 条」，而不是「世界书里前 N 条」。tk 同样在入选之后才算。
- */
-async function summarizeDecisionCandidates_ACU(
-  candidates: AgentWorldbookDecisionCandidate_ACU[],
-  limit: number,
-  query: AgentWorldbookRankingQuery_ACU,
-): Promise<AgentWorldbookSummary_ACU[]> {
-  const ranked = rankAgentWorldbookCandidates_ACU(candidates, query).slice(0, limit);
-  return Promise.all(ranked.map(async (candidate, index) => ({
-    bookName: candidate.bookName,
-    uid: candidate.uid,
-    index: index + 1,
-    comment: candidate.comment,
-    keys: candidate.keys,
-    description: candidate.description,
-    triggerWhen: candidate.triggerWhen,
-    tk: await countTextTokens_ACU(candidate.content || candidate.comment),
-  })));
-}
-
-async function collectWorldbookSummariesFromSnapshot_ACU(
-  contextSettings: ReturnType<typeof normalizeAgentContextSettings_ACU>,
-  readContext?: StrictLorebookReadContext_ACU,
-  rankingQuery: AgentWorldbookRankingQuery_ACU = { userInput: '', recentContext: '', taskContext: '' },
-): Promise<{ summaries: AgentWorldbookSummary_ACU[]; allowedKeys: Set<string> }> {
-  const snapshot = await refreshPlotAgentWorldbookSnapshotFromWorldbooks_ACU(readContext);
-  const snapshotCandidates: AgentWorldbookDecisionCandidate_ACU[] = [];
-
-  for (const [bookName, snapshotEntries] of Object.entries(snapshot.books || {})) {
-    const entries = await getAgentRuntimeLorebookEntries_ACU(bookName, readContext);
-    // 3000+ 条目时逐条 find 是 O(n^2) 同步冻结：按 uid 建一次索引。
-    const entryByUid = new Map((entries || []).map(item => [String(item?.uid), item]));
-    const list = Array.isArray(snapshotEntries) ? snapshotEntries : [];
-    for (const snapshotEntry of list) {
-      const uid = snapshotEntry?.uid;
-      if (uid === null || uid === undefined || String(uid).trim() === '') continue;
-      const entry = entryByUid.get(String(uid));
-      if (!entry) continue;
-      const candidate = buildDecisionCandidate_ACU(bookName, entry);
-      if (candidate) snapshotCandidates.push(candidate);
-    }
-  }
-
-  // 快照为空（尚未接管 / 刚关闭 Agent）时退回全量运行时条目。此前这条路只收「已有可用 Skill 元数据」的条目，
-  // 结果是没跑过 Skill 化的世界书在决策提示词里直接空集，Agent 无候选可选；现在连无元数据条目一起进，
-  // 由 buildFallbackWorldbookSummaryText_ACU 给出兜底描述，再交给排序器按相关性取舍。
-  const candidates = snapshotCandidates.length > 0
-    ? snapshotCandidates
-    : await (async () => {
-      const fallbackCandidates: AgentWorldbookDecisionCandidate_ACU[] = [];
-      for (const bookName of await resolveAgentWorldbookScopeBookNames_ACU()) {
-        const entries = await getAgentRuntimeLorebookEntries_ACU(bookName, readContext);
-        for (const entry of entries) {
-          if (!isWorldbookEntrySkillifyCandidate_ACU(entry)) continue;
-          const candidate = buildDecisionCandidate_ACU(bookName, entry);
-          if (candidate) fallbackCandidates.push(candidate);
-        }
-      }
-      return fallbackCandidates;
-    })();
-  const summaries = await summarizeDecisionCandidates_ACU(candidates, contextSettings.decisionWorldbookCandidateLimit, rankingQuery);
-  const allowedKeys = new Set(summaries.map(summary => refKey_ACU(summary.bookName, summary.uid)));
-  return { summaries, allowedKeys };
 }
 
 function formatWorldbookPromptEntries_ACU(
@@ -325,7 +75,6 @@ function formatWorldbookPromptEntries_ACU(
     tokenDescription: `预计消耗 ${summary.tk} Token；tk 是兼容字段，与 tokenEstimate 含义相同`,
   }));
 }
-
 
 function trimGreenlightReason_ACU(value: unknown): string {
   const reason = String(value || '').trim();
@@ -348,7 +97,7 @@ function pushWorldbookRef_ACU(
   reason: unknown,
 ): void {
   if (!bookName || uid === null || uid === undefined || String(uid).trim() === '') return;
-  const key = refKey_ACU(bookName, uid);
+  const key = agentWorldbookRefKey_ACU(bookName, uid);
   if (!allowedKeys.has(key) || seen.has(key)) return;
   seen.add(key);
   refs.push({ bookName, uid, reason: trimGreenlightReason_ACU(reason) });
@@ -397,179 +146,6 @@ function normalizeWorldbookRefs_ACU(value: unknown, allowedKeys: Set<string>, su
   return refs;
 }
 
-function applyGreenlightTkBudget_ACU(refs: AgentWorldbookRef_ACU[], summaries: AgentWorldbookSummary_ACU[], maxBudget: number, maxEntries?: unknown): AgentWorldbookRef_ACU[] {
-  const entryLimit = normalizePositiveInteger_ACU(maxEntries, refs.length || 1);
-  const tkLimit = normalizeTkBudgetNumber_ACU(maxBudget, 0);
-  const tkByRef = new Map(summaries.map(summary => [refKey_ACU(summary.bookName, summary.uid), summary.tk]));
-  const selected: AgentWorldbookRef_ACU[] = [];
-  let usedTk = 0;
-  for (const ref of refs) {
-    if (selected.length >= entryLimit) break;
-    const tk = normalizeTkBudgetNumber_ACU(tkByRef.get(refKey_ACU(ref.bookName, ref.uid)), 0);
-    if (tkLimit > 0 && usedTk + tk > tkLimit) continue;
-    usedTk += tk;
-    selected.push({ bookName: ref.bookName, uid: ref.uid, reason: ref.reason });
-  }
-  return selected;
-}
-
-function shouldSendPlotTaskToAgent_ACU(task: any): boolean {
-  if (task?.agentControl?.selectable === false) return false;
-  const description = String(task?.description || '').trim();
-  const triggerWhen = String(task?.triggerWhen || '').trim();
-  return !!(description || triggerWhen);
-}
-
-function sortEffectiveTasks_ACU(tasks: any[]): any[] {
-  return tasks
-    .map((task, index) => ({ task, index }))
-    .sort((left, right) => {
-      const leftStage = normalizePositiveInteger_ACU(left.task?.stage, 1);
-      const rightStage = normalizePositiveInteger_ACU(right.task?.stage, 1);
-      if (leftStage !== rightStage) return leftStage - rightStage;
-      const leftOrder = normalizeNonNegativeInteger_ACU(left.task?.order, 0);
-      const rightOrder = normalizeNonNegativeInteger_ACU(right.task?.order, 0);
-      if (leftOrder !== rightOrder) return leftOrder - rightOrder;
-      return left.index - right.index;
-    })
-    .map(item => item.task);
-}
-
-function taskDependencyIds_ACU(task: any): string[] {
-  const dependencies: string[] = [];
-  for (const dependency of Array.isArray(task?.agentControl?.dependsOnTaskIds)
-    ? task.agentControl.dependsOnTaskIds
-    : []) {
-    const dependencyId = normalizeId_ACU(dependency);
-    if (dependencyId) dependencies.push(dependencyId);
-  }
-  return [...new Set(dependencies)];
-}
-
-function validateAndTopoSortTaskGraph_ACU(
-  effectiveTasks: any[],
-  allKnownTasks: any[],
-): { tasks: any[]; reason?: string } {
-  const effectiveById = new Map(effectiveTasks.map((task, index) => [normalizeId_ACU(task?.id), { task, index }]));
-  const knownById = new Map(allKnownTasks.map(task => [normalizeId_ACU(task?.id), task]));
-  const effectiveIds = new Set(effectiveById.keys());
-  const edges = new Map<string, string[]>();
-
-  for (const taskId of effectiveIds) {
-    const task = effectiveById.get(taskId)?.task;
-    const dependencies = taskDependencyIds_ACU(task);
-    for (const dependencyId of dependencies) {
-      if (!knownById.has(dependencyId)) {
-        return { tasks: effectiveTasks, reason: 'task_dependency_missing' };
-      }
-      if (!effectiveIds.has(dependencyId)) {
-        return { tasks: effectiveTasks, reason: 'task_dependency_not_selected' };
-      }
-      const dependency = effectiveById.get(dependencyId)?.task;
-      const dependencyStage = normalizePositiveInteger_ACU(dependency?.stage, 1);
-      const taskStage = normalizePositiveInteger_ACU(task?.stage, 1);
-      // 同 stage 会在 plot runtime 中 Promise.all 并发，无法保证 prerequisite 产出先于 dependent。
-      if (dependencyStage >= taskStage) {
-        return { tasks: effectiveTasks, reason: 'task_dependency_stage_conflict' };
-      }
-      const taskEdges = edges.get(dependencyId) || [];
-      taskEdges.push(taskId);
-      edges.set(dependencyId, taskEdges);
-    }
-  }
-
-  const indegree = new Map([...effectiveIds].map(taskId => [taskId, 0]));
-  for (const dependents of edges.values()) {
-    for (const taskId of dependents) indegree.set(taskId, (indegree.get(taskId) || 0) + 1);
-  }
-  const compareTasks = (leftId: string, rightId: string): number => {
-    const left = effectiveById.get(leftId);
-    const right = effectiveById.get(rightId);
-    const stageDiff = normalizePositiveInteger_ACU(left?.task?.stage, 1) - normalizePositiveInteger_ACU(right?.task?.stage, 1);
-    if (stageDiff !== 0) return stageDiff;
-    const orderDiff = normalizeNonNegativeInteger_ACU(left?.task?.order, 0) - normalizeNonNegativeInteger_ACU(right?.task?.order, 0);
-    if (orderDiff !== 0) return orderDiff;
-    return (left?.index || 0) - (right?.index || 0);
-  };
-  const ready = [...effectiveIds].filter(taskId => (indegree.get(taskId) || 0) === 0).sort(compareTasks);
-  const ordered: any[] = [];
-  while (ready.length > 0) {
-    const taskId = ready.shift()!;
-    ordered.push(effectiveById.get(taskId)!.task);
-    for (const dependentId of edges.get(taskId) || []) {
-      const next = (indegree.get(dependentId) || 0) - 1;
-      indegree.set(dependentId, next);
-      if (next === 0) {
-        ready.push(dependentId);
-        ready.sort(compareTasks);
-      }
-    }
-  }
-  if (ordered.length !== effectiveTasks.length) {
-    return { tasks: effectiveTasks, reason: 'task_dependency_cycle' };
-  }
-  return { tasks: ordered };
-}
-
-function normalizeTaskPlan_ACU(rawPlan: unknown, enabledTasks: any[], userOrderedTasks: any[] = []): { plan: AgentTaskPlanItem_ACU[]; effectiveTasks: any[]; reason?: string } {
-  const normalizedTasks = enabledTasks.map((task, index) => normalizePlotTask_ACU(task, { index, fallbackTask: task }));
-  const normalizedUserOrderedTasks = userOrderedTasks.map((task, index) => normalizePlotTask_ACU(task, { index, fallbackTask: task }));
-  const allKnownTasks = [...normalizedTasks, ...normalizedUserOrderedTasks];
-  if (!Array.isArray(rawPlan)) {
-    if (normalizedTasks.length === 0 && normalizedUserOrderedTasks.length > 0) {
-      const graph = validateAndTopoSortTaskGraph_ACU(sortEffectiveTasks_ACU(normalizedUserOrderedTasks), allKnownTasks);
-      return graph.reason
-        ? { plan: [], effectiveTasks: enabledTasks, reason: graph.reason }
-        : { plan: [], effectiveTasks: graph.tasks };
-    }
-    if (normalizedTasks.length === 0) return { plan: [], effectiveTasks: [] };
-    return { plan: [], effectiveTasks: enabledTasks, reason: 'missing_task_plan' };
-  }
-  const tasksById = new Map(normalizedTasks.map(task => [String(task.id), task]));
-  const plan: AgentTaskPlanItem_ACU[] = [];
-  const effectiveTasks: any[] = [];
-
-  for (const item of rawPlan) {
-    const taskId = normalizeId_ACU((item as any)?.taskId);
-    const sourceTask = tasksById.get(taskId);
-    if (!sourceTask) continue;
-    if (sourceTask.agentControl?.selectable === false) {
-      plan.push({ taskId, run: false, effectiveStage: sourceTask.stage || 1, effectiveOrder: sourceTask.order || 0, mode: String((item as any)?.mode || '').trim(), reason: 'task_not_selectable' });
-      continue;
-    }
-    const run = (item as any)?.run !== false;
-    const effectiveStage = normalizePositiveInteger_ACU((item as any)?.effectiveStage, sourceTask.stage || 1);
-    const effectiveOrder = normalizeNonNegativeInteger_ACU((item as any)?.effectiveOrder, sourceTask.order || 0);
-    plan.push({ taskId, run, effectiveStage, effectiveOrder, mode: String((item as any)?.mode || '').trim(), reason: String((item as any)?.reason || '').trim() });
-    if (run) {
-      effectiveTasks.push({ ...sourceTask, stage: effectiveStage, order: effectiveOrder, __agentEffective: true });
-    }
-  }
-
-  const effectiveIds = new Set(effectiveTasks.map(task => String(task.id)));
-  for (const task of normalizedUserOrderedTasks) {
-    if (!task.id || effectiveIds.has(String(task.id))) continue;
-    effectiveIds.add(String(task.id));
-    effectiveTasks.push(task);
-  }
-
-  if (plan.length === 0) {
-    if (effectiveTasks.length > 0) {
-      const graph = validateAndTopoSortTaskGraph_ACU(sortEffectiveTasks_ACU(effectiveTasks), allKnownTasks);
-      return graph.reason
-        ? { plan: [], effectiveTasks: enabledTasks, reason: graph.reason }
-        : { plan: [], effectiveTasks: graph.tasks };
-    }
-    if (normalizedTasks.length === 0) return { plan: [], effectiveTasks: [] };
-    return { plan: [], effectiveTasks: enabledTasks, reason: 'no_valid_task_plan_items' };
-  }
-  const graph = validateAndTopoSortTaskGraph_ACU(sortEffectiveTasks_ACU(effectiveTasks), allKnownTasks);
-  if (graph.reason) {
-    return { plan: [], effectiveTasks: enabledTasks, reason: graph.reason };
-  }
-  return { plan, effectiveTasks: graph.tasks };
-}
-
 interface AgentDecisionShard_ACU {
   index: number;
   summaries: AgentWorldbookSummary_ACU[];
@@ -611,7 +187,7 @@ function createAgentDecisionShards_ACU(
     shards.push({
       index,
       summaries: shardSummaries,
-      allowedKeys: new Set(shardSummaries.map(summary => refKey_ACU(summary.bookName, summary.uid))),
+      allowedKeys: new Set(shardSummaries.map(summary => agentWorldbookRefKey_ACU(summary.bookName, summary.uid))),
       minTkBudget: budgetPerShard + (index < budgetRemainder ? 1 : 0),
       maxTkBudget: maxBudgetPerShard + (index < maxBudgetRemainder ? 1 : 0),
     });
@@ -624,7 +200,7 @@ function mergeWorldbookRefs_ACU(groups: AgentWorldbookRef_ACU[][]): AgentWorldbo
   const result: AgentWorldbookRef_ACU[] = [];
   for (const refs of groups) {
     for (const ref of refs) {
-      const key = refKey_ACU(ref.bookName, ref.uid);
+      const key = agentWorldbookRefKey_ACU(ref.bookName, ref.uid);
       if (seen.has(key)) continue;
       seen.add(key);
       result.push(ref);
@@ -711,7 +287,7 @@ function normalizePlotGreenlights_ACU(
   const result: Record<string, AgentWorldbookRef_ACU[]> = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
   for (const [taskIdRaw, refs] of Object.entries(raw as Record<string, unknown>)) {
-    const taskId = normalizeId_ACU(taskIdRaw);
+    const taskId = normalizeAgentDecisionId_ACU(taskIdRaw);
     if (!enabledTaskIds.has(taskId)) continue;
     const resolvedRefs = normalizeWorldbookRefs_ACU(refs, allowedKeys, summaries);
     const normalizedRefs = applyLimits
@@ -721,8 +297,6 @@ function normalizePlotGreenlights_ACU(
   }
   return result;
 }
-
-class EmptyAgentDecisionResponseError_ACU extends Error {}
 
 async function runAgentDecisionShard_ACU(params: {
   shard: AgentDecisionShard_ACU;
@@ -754,10 +328,8 @@ async function runAgentDecisionShard_ACU(params: {
   for (let attempt = 1; attempt <= params.maxAiAttempts; attempt++) {
     throwIfAborted_ACU(params.signal);
     try {
-      // 中止信号透传：剧情推进「停止」可中断 agent 决策请求（与 plot-task-engine 一致）
       rawResponse = await callAIWithPreset_ACU(messages, params.presetName, undefined, params.signal || null, { needsJsonFormat: true, sessionNamespace: 'agent-decision' });
     } catch (error: any) {
-      // 用户「停止」触发的 AbortError：直接终止，不做无意义重试空转
       if (params.signal?.aborted || error?.name === 'AbortError') {
         throw new Error(`agent_decision_shard_${params.shard.index + 1}_aborted`);
       }
@@ -765,7 +337,6 @@ async function runAgentDecisionShard_ACU(params: {
       failureReason = 'agent_request_error';
       const retryable = isRetryableAiRequestError_ACU(error);
       logWarn_ACU(`[Agent决策] 分片 ${params.shard.index + 1}/${params.shardCount} 第 ${attempt}/${params.maxAiAttempts} 次请求失败；${retryable ? '允许重试' : '不可重试'}；候选 ${params.shard.summaries.length} 条：${String(error?.message || 'unknown')}`);
-      // 401/403 这类配置性失败重跑只会再烧一次配额，直接跳出；AbortError 已在上面抛出，不会走到这里。
       if (!retryable) break;
       continue;
     }
@@ -797,28 +368,47 @@ export async function runAgentDecisionForPlot_ACU(params: {
 }): Promise<AgentDecisionResult_ACU> {
   const originalTasks = Array.isArray(params.enabledTasks) ? params.enabledTasks : [];
   try {
-    const control = resolveResolvedAgentWorldbookControl_ACU(params);
-    if (!isAgentModeEnabled_ACU(control)) return emptyDecision_ACU(originalTasks, 'agent_mode_disabled');
+    const control = resolveAgentWorldbookControl_ACU(params);
+    if (!isAgentModeEnabled_ACU(control)) return emptyAgentDecision_ACU(originalTasks, 'agent_mode_disabled');
+
+    const rawEngine = (control as Record<string, any> | null)?.decisionEngine;
+    const isUnknownRawEngine = rawEngine !== undefined && rawEngine !== null && rawEngine !== '' && rawEngine !== 'llm' && rawEngine !== 'decision';
+    if (control?.decisionEngineInvalid || isUnknownRawEngine) {
+      if (params.requireCompleteDecision) throw new Error('invalid_decision_engine');
+      return emptyAgentDecision_ACU(originalTasks, 'invalid_decision_engine');
+    }
+
+    // 互斥路由在生成提示词、创建分片或读取另一引擎凭据之前锁定；失败/取消/限流绝不切换引擎。
+    const engine = rawEngine === 'decision' ? 'decision' : 'llm';
+    if (engine === 'decision') {
+      const executionMode = params.requireTaskPlan === false ? 'concurrent' : 'sequential';
+      const { result } = await runAgentChoiceDecision_ACU({
+        control: control!,
+        userMessage: params.userMessage,
+        sharedContext: params.sharedContext,
+        enabledTasks: originalTasks,
+        executionMode,
+        requireCompleteDecision: params.requireCompleteDecision,
+        signal: params.signal,
+      });
+      return result;
+    }
 
     const effectivePlotSettings = { ...params.plotSettings, agentWorldbookControl: control };
     const contextSettings = normalizeAgentContextSettings_ACU(control.contextSettings);
     const maxAiAttempts = Math.max(1, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(Number(contextSettings.agentAiMaxRetries) || 1)));
     const readContext = params.sharedContext?.worldbookReadContext as StrictLorebookReadContext_ACU | undefined;
-    // 排序查询与提示词里的上下文同源：复用同一套 AI 层格式化结果（含 seedContentForConditional 兜底），
-    // 避免出现「AI 看到的上下文」和「本地排序依据」两套口径。
     const recentContext = formatRecentContextByAiLayers_ACU(
       resolveAgentContextMessages_ACU(params.sharedContext, 'recentContextMessages'),
       contextSettings.decisionRecentContextCharLimit,
     ) || String(params.sharedContext?.seedContentForConditional || '').trim();
-    const taskContext = originalTasks.map((task, index) => {
-      const normalized = normalizePlotTask_ACU(task, { fallbackTask: task, index });
-      return `${normalized.description || ''}\n${normalized.triggerWhen || ''}`;
-    }).join('\n');
+    const taskContext = buildTaskContextText_ACU(originalTasks);
+    const snapshotOverride = params.sharedContext?.snapshotOverride as { active: boolean; books?: Record<string, any[]> } | undefined;
     const { summaries } = await collectWorldbookSummariesFromSnapshot_ACU(contextSettings, readContext, {
       userInput: params.userMessage,
       recentContext,
       taskContext,
-    });
+    }, snapshotOverride ? { snapshotOverride } : undefined);
     throwIfAborted_ACU(params.signal);
     const shards = createAgentDecisionShards_ACU(
       summaries,
@@ -827,7 +417,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
       contextSettings.greenlightMinTkBudget,
       contextSettings.greenlightMaxTkBudget,
     );
-    if (shards.length === 0) return emptyDecision_ACU(originalTasks, 'empty_worldbook_scope');
+    if (shards.length === 0) return emptyAgentDecision_ACU(originalTasks, 'empty_worldbook_scope');
     const agentDecidableTasks = originalTasks.filter(task => shouldSendPlotTaskToAgent_ACU(normalizePlotTask_ACU(task, { fallbackTask: task })));
     const userOrderedTasks = originalTasks.filter(task => !shouldSendPlotTaskToAgent_ACU(normalizePlotTask_ACU(task, { fallbackTask: task })) && task?.agentControl?.selectable !== false);
     const presetName = String(control.agentApiPreset || '').trim();
@@ -847,7 +437,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
       const rejected = settled.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
       const otherFailure = rejected.find(result => !(result.reason instanceof EmptyAgentDecisionResponseError_ACU));
       if (otherFailure) throw otherFailure.reason;
-      if (rejected.length > 0) return emptyDecision_ACU(originalTasks, 'empty_agent_response');
+      if (rejected.length > 0) return emptyAgentDecision_ACU(originalTasks, 'empty_agent_response');
     }
     const successfulShards = settled
       .filter((result): result is PromiseFulfilledResult<AgentDecisionShardResult_ACU> => result.status === 'fulfilled')
@@ -860,7 +450,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
         phase: 'agent_decision_all_failed',
         shardCount: shards.length,
       });
-      return emptyDecision_ACU(originalTasks, reason);
+      return emptyAgentDecision_ACU(originalTasks, reason);
     }
     if (successfulShards.length !== shards.length) {
       logWarn_ACU(`[Agent决策] 分片部分失败，成功 ${successfulShards.length}/${shards.length}；仅合并成功分片结果。`);
@@ -872,7 +462,7 @@ export async function runAgentDecisionForPlot_ACU(params: {
       : normalizeTaskPlan_ACU(authority.parsed.taskPlan, agentDecidableTasks, userOrderedTasks);
     if (authority && params.requireTaskPlan !== false && normalizedPlan.reason) {
       if (params.requireCompleteDecision) throw new Error(normalizedPlan.reason);
-      return emptyDecision_ACU(originalTasks, normalizedPlan.reason);
+      return emptyAgentDecision_ACU(originalTasks, normalizedPlan.reason);
     }
     const effectivePlan = normalizedPlan.reason
       ? { plan: [] as AgentTaskPlanItem_ACU[], effectiveTasks: originalTasks }
@@ -927,8 +517,8 @@ export async function runAgentDecisionForPlot_ACU(params: {
     };
   } catch (error) {
     if (params.requireCompleteDecision) throw error;
-    if (params.signal?.aborted) return emptyDecision_ACU(originalTasks, 'agent_decision_aborted');
+    if (params.signal?.aborted) return emptyAgentDecision_ACU(originalTasks, 'agent_decision_aborted');
     logWarn_ACU('[Agent决策] 决策失败，回退原剧情推进逻辑:', error);
-    return emptyDecision_ACU(originalTasks, 'agent_decision_error');
+    return emptyAgentDecision_ACU(originalTasks, 'agent_decision_error');
   }
 }
