@@ -16,6 +16,11 @@ import { readErrorMessage_ACU, runWithDeadline_ACU } from '../optimization/decis
 import { normalizeAgentContextSettings_ACU } from './agent-prompt-template';
 import { rankAgentWorldbookCandidates_ACU } from './agent-worldbook-ranking';
 import {
+  acquireDecisionRequestScope_ACU,
+  buildDecisionAuthHeaders_ACU,
+  sanitizeDecisionError_ACU,
+} from '../settings/decision-api-preset-service';
+import {
   readAgentChoiceSettings_ACU,
   resolveAgentChoiceEndpoint_ACU,
   sanitizeAgentChoiceError_ACU,
@@ -214,10 +219,10 @@ export async function runAgentChoiceDecision_ACU(params: {
     taskDecisions: [],
   };
 
-  if (endpoint.missing) {
-    const message = endpoint.endpointError
+  if (endpoint.status !== 'ok') {
+    const message = endpoint.message || (endpoint.endpointError
       ? `决策模型接口地址无效：${endpoint.endpointError}`
-      : `决策模型缺少${endpoint.missing}`;
+      : `决策模型缺少${endpoint.missing}`);
     if (params.requireCompleteDecision) throw new AgentChoiceError_ACU('choice_config_incomplete', message);
     return { result: emptyAgentDecision_ACU(originalTasks, 'choice_config_incomplete'), diagnostics: emptyDiagnostics };
   }
@@ -261,6 +266,7 @@ export async function runAgentChoiceDecision_ACU(params: {
   const budget = new RequestBudgetTracker_ACU(settings.maxRequestsPerRun);
   const tokenCache = new Map<string, number>();
 
+  const requestScope = acquireDecisionRequestScope_ACU('agentChoice', endpoint.presetId, params.signal);
   const runController = new AbortController();
   let totalTimedOut = false;
   let fatalError: AgentChoiceError_ACU | null = null;
@@ -271,7 +277,7 @@ export async function runAgentChoiceDecision_ACU(params: {
     if (!runController.signal.aborted) runController.abort();
   };
   const onParentAbort = () => stopRun();
-  params.signal?.addEventListener('abort', onParentAbort, { once: true });
+  requestScope.signal.addEventListener('abort', onParentAbort, { once: true });
   const totalTimer = setTimeout(() => {
     totalTimedOut = true;
     stopRun();
@@ -283,11 +289,10 @@ export async function runAgentChoiceDecision_ACU(params: {
   const taskDecisions: Array<{ taskId: string; name: string; run: boolean; reason: string }> = [];
 
   const sendBatchRequest = async (body: AgentChoiceRequestBody_ACU): Promise<HttpBatchOutcome_ACU> => {
-    if (runController.signal.aborted) {
+    if (runController.signal.aborted || !requestScope.isCurrent()) {
       return { kind: 'aborted', retryable: false, fatal: false, errorCode: 'choice_cancelled' };
     }
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const headers = buildDecisionAuthHeaders_ACU(apiKey);
 
     const outcome = await runWithDeadline_ACU<HttpBatchOutcome_ACU>(
       { timeoutMs: settings.requestTimeoutMs, signal: runController.signal },
@@ -329,8 +334,13 @@ export async function runAgentChoiceDecision_ACU(params: {
       },
     );
 
-    if (outcome.ok && outcome.value) return outcome.value;
-    if (runController.signal.aborted) {
+    if (outcome.ok && outcome.value) {
+      if (!requestScope.isCurrent()) {
+        return { kind: 'aborted', retryable: false, fatal: false, errorCode: 'choice_cancelled' };
+      }
+      return outcome.value;
+    }
+    if (runController.signal.aborted || !requestScope.isCurrent()) {
       return { kind: 'aborted', retryable: false, fatal: false, errorCode: 'choice_cancelled' };
     }
     if (outcome.failure === '超时未响应') {
@@ -339,7 +349,7 @@ export async function runAgentChoiceDecision_ACU(params: {
     if (outcome.failure === '已取消') {
       return { kind: 'aborted', retryable: false, fatal: false, errorCode: 'choice_cancelled' };
     }
-    return { kind: 'network_error', retryable: true, fatal: false, errorCode: 'choice_network_error' };
+    return { kind: 'network_error', retryable: true, fatal: false, errorCode: sanitizeDecisionError_ACU('choice_network_error', apiKey) };
   };
 
   const executeTaskBatches = async (
@@ -413,7 +423,7 @@ export async function runAgentChoiceDecision_ACU(params: {
     });
 
     stageStats.push({ stage: 'task', requests, retries, durationMs: Math.max(0, now() - startedAt) });
-    if (runController.signal.aborted && !batchError) throw makeAbortError_ACU(params.signal, () => totalTimedOut, () => fatalError);
+    if (runController.signal.aborted && !batchError) throw makeAbortError_ACU(requestScope.signal, () => totalTimedOut, () => fatalError);
     if (sawEmptyBody && !fatalError && (!batchError || batchError.code === 'empty_agent_response')) {
       throw new EmptyAgentDecisionResponseError_ACU('empty_agent_response');
     }
@@ -497,7 +507,7 @@ export async function runAgentChoiceDecision_ACU(params: {
     });
 
     stageStats.push({ stage, ...(taskId ? { taskId } : {}), requests, retries, durationMs: Math.max(0, now() - startedAt) });
-    if (runController.signal.aborted && !batchError) throw makeAbortError_ACU(params.signal, () => totalTimedOut, () => fatalError);
+    if (runController.signal.aborted && !batchError) throw makeAbortError_ACU(requestScope.signal, () => totalTimedOut, () => fatalError);
     if (sawEmptyBody && !fatalError && (!batchError || batchError.code === 'empty_agent_response')) {
       throw new EmptyAgentDecisionResponseError_ACU('empty_agent_response');
     }
@@ -706,12 +716,13 @@ export async function runAgentChoiceDecision_ACU(params: {
       }
       throw error;
     }
-    if (params.signal?.aborted) {
+    if (params.signal?.aborted || !requestScope.isCurrent()) {
       throw new AgentChoiceError_ACU('agent_decision_aborted', 'agent_decision_aborted');
     }
     throw error;
   } finally {
     clearTimeout(totalTimer);
-    params.signal?.removeEventListener('abort', onParentAbort);
+    requestScope.release();
+    requestScope.signal.removeEventListener('abort', onParentAbort);
   }
 }

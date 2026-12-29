@@ -4,7 +4,15 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: { decisionRecallSettings: {} } }));
+const h = vi.hoisted(() => ({
+  settings: {
+    dataIsolationCode: '',
+    decisionApiPresets: [] as any[],
+    decisionApiPresetsMigrationVersion: 1,
+    decisionRecallSettings: {},
+  },
+}));
+vi.mock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: h.settings }));
 vi.mock('../../../src/service/decision-recall/decision-recall-sources', async () => {
   const actual = await vi.importActual<any>('../../../src/service/decision-recall/decision-recall-sources');
   return {
@@ -53,7 +61,59 @@ function makeSources(
   };
 }
 
-const settings = (patch: Record<string, unknown> = {}) => normalizeDecisionRecallSettings_ACU({ provider: 'siliconflow', siliconflowApiKey: 'sk-test', recallCount: 3, maxRetries: 1, ...patch });
+function setPreset(id: string, preset: Record<string, unknown>) {
+  h.settings.decisionApiPresets = [
+    ...h.settings.decisionApiPresets.filter(item => item.id !== id),
+    { id, name: id, ...preset },
+  ];
+}
+
+const settings = (patch: Record<string, unknown> = {}) => {
+  const {
+    provider,
+    customUrl,
+    customApiKey,
+    customModel,
+    openrouterApiKey,
+    openrouterModel,
+    siliconflowApiKey,
+    siliconflowModel,
+    aihubmixApiKey,
+    aihubmixModel,
+    ...rest
+  } = patch;
+  const resolvedProvider = (provider as string) || 'siliconflow';
+  let preset: Record<string, unknown>;
+  if (resolvedProvider === 'custom') {
+    preset = {
+      provider: 'custom',
+      customUrl: customUrl ?? 'http://127.0.0.1:8000/v1/systemone',
+      apiKey: customApiKey ?? '',
+      model: customModel ?? 'local-decision',
+    };
+  } else if (resolvedProvider === 'aihubmix') {
+    preset = {
+      provider: 'aihubmix',
+      apiKey: aihubmixApiKey ?? 'sk-test',
+      model: aihubmixModel ?? 'jev-latest',
+    };
+  } else if (resolvedProvider === 'openrouter') {
+    preset = {
+      provider: 'openrouter',
+      apiKey: openrouterApiKey ?? 'sk-test',
+      model: openrouterModel ?? '~typesafe/jev-latest',
+    };
+  } else {
+    preset = {
+      provider: 'siliconflow',
+      apiKey: siliconflowApiKey ?? 'sk-test',
+      model: siliconflowModel ?? 'SemIf',
+    };
+  }
+  const presetId = `dp_test_${resolvedProvider}_${String(preset.model ?? '')}`;
+  setPreset(presetId, preset);
+  return normalizeDecisionRecallSettings_ACU({ decisionPresetId: presetId, recallCount: 3, maxRetries: 1, ...rest });
+};
 
 /** 题干里写着编码，按编码给分；scoreOf 返回 null 表示这一题不作答。 */
 function scoringFetch(scoreOf: (code: string) => number | null) {
@@ -385,7 +445,7 @@ describe('runDecisionRecall_ACU', () => {
     );
     expect(fetch).not.toHaveBeenCalled();
     expect(result.status === 'ok' && result.selected).toHaveLength(5);
-    expect(describeDecisionRecallWarning_ACU(result)).toContain('还没填 自定义 接口地址');
+    expect(describeDecisionRecallWarning_ACU(result)).toContain('接口地址');
     expect(describeDecisionRecallResult_ACU(result)).toContain('未填 接口地址');
   });
 

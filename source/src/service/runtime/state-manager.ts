@@ -488,6 +488,8 @@ export let settings_ACU: any = {
     tavernProfile: '',
     streamingEnabled: false,
     apiPresets: [],
+    decisionApiPresets: [],
+    decisionApiPresetsMigrationVersion: 1,
     defaultApiPresetName: '',
     apiPresetBindingsByChat: {},
     tableApiPreset: '',

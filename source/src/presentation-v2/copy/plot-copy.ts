@@ -29,8 +29,8 @@ export const plotCopy = {
       },
     },
     choiceSettings: {
-      title: "决策模型接口",
-      description: "与纪要召回和正文替换判定完全独立；密钥仅保存在本地用户设置中，不会写入世界书、快照或提示词。",
+      title: "决策模型预设",
+      description: "统一从 API 页已保存的「决策模型」预设中选择；密钥仅保存在当前隔离档案中，不会写入世界书、快照或提示词。",
       providerLabel: "服务商",
       customUrlLabel: "接口地址",
       customUrlPlaceholder: "https://example.com/v1/systemone",

@@ -159,6 +159,27 @@ export function saveCurrentProfileTemplate_ACU(templateStr?: string, settings?: 
     writeProfileTemplateToStorage_ACU(code, String(tpl || ''));
 }
 
+const LEGACY_AGENT_OR_RECALL_CONNECTION_KEYS_ACU = [
+    'provider',
+    'customUrl',
+    'customApiKey',
+    'customModel',
+    'openrouterApiKey',
+    'openrouterModel',
+    'siliconflowApiKey',
+    'siliconflowModel',
+    'aihubmixApiKey',
+    'aihubmixModel',
+] as const;
+
+const LEGACY_GATE_CONNECTION_KEYS_ACU = [
+    'provider',
+    'apiKey',
+    'model',
+    'siliconflowApiKey',
+    'siliconflowModel',
+] as const;
+
 export function sanitizeSettingsForProfileSave_ACU(settingsObj: any): any {
     const cloned = JSON.parse(JSON.stringify(settingsObj));
     delete cloned.dataIsolationHistory;
@@ -166,5 +187,18 @@ export function sanitizeSettingsForProfileSave_ACU(settingsObj: any): any {
     // 交火/向量模型 API 配置是全局配置，权威副本存放在 globalMeta.vectorMemoryConfigGlobal。
     // profile payload 中继续保存会导致切换隔离标识后旧值反向污染全局配置。
     delete cloned.vectorMemoryConfig;
+    // 已完成决策预设迁移的档案严禁把旧连接字段重新落盘。
+    if (cloned.decisionApiPresetsMigrationVersion === 1) {
+        if (cloned.agentChoiceSettings && typeof cloned.agentChoiceSettings === 'object') {
+            for (const key of LEGACY_AGENT_OR_RECALL_CONNECTION_KEYS_ACU) delete cloned.agentChoiceSettings[key];
+        }
+        if (cloned.decisionRecallSettings && typeof cloned.decisionRecallSettings === 'object') {
+            for (const key of LEGACY_AGENT_OR_RECALL_CONNECTION_KEYS_ACU) delete cloned.decisionRecallSettings[key];
+        }
+        const gate = cloned.contentOptimizationSettings?.decisionGate;
+        if (gate && typeof gate === 'object') {
+            for (const key of LEGACY_GATE_CONNECTION_KEYS_ACU) delete gate[key];
+        }
+    }
     return cloned;
 }

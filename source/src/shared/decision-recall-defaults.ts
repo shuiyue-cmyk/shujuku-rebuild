@@ -1,5 +1,4 @@
 /** 纪要召回共用发送与剧情任务入口，旧设置沿用决策模型。 */
-import { DEFAULT_DECISION_MODEL_ACU, DEFAULT_SILICONFLOW_DECISION_MODEL_ACU } from './decision-gate-defaults';
 
 /** 最新几条纪要固定带上，不参与打分。 */
 export const DECISION_RECALL_FIXED_RECENT_COUNT_ACU = 5;
@@ -86,17 +85,7 @@ export function buildDefaultDecisionRecallSettings_ACU() {
     mode: 'standalone' as DecisionRecallMode_ACU,
     // 剧情推进页的开关：「替换剧情推进的任务」用法下，打开后才接管只摘取 recall 的任务
     replacePlotRecallTasks: false,
-    // 默认自己填接口地址、Key 与模型（同交火的填法）；三家预设仍可选
-    provider: 'custom' as DecisionRecallProvider_ACU,
-    customUrl: '',
-    customApiKey: '',
-    customModel: '',
-    openrouterApiKey: '',
-    openrouterModel: DEFAULT_DECISION_MODEL_ACU,
-    siliconflowApiKey: '',
-    siliconflowModel: DEFAULT_SILICONFLOW_DECISION_MODEL_ACU,
-    aihubmixApiKey: '',
-    aihubmixModel: DEFAULT_AIHUBMIX_DECISION_MODEL_ACU,
+    decisionPresetId: '',
     recallCount: DEFAULT_DECISION_RECALL_COUNT_ACU,
     contextAiFloors: DECISION_RECALL_CONTEXT_AI_FLOORS_ACU,
     batchSize: DECISION_RECALL_BATCH_SIZE_ACU,

@@ -56,12 +56,6 @@ import {
   type AgentSelectionPreviewEstimate_ACU,
   type AgentSelectionPreviewResult_ACU,
 } from '../../service/agent/agent-worldbook-preview';
-import {
-  SILICONFLOW_DECISION_MODELS_ACU,
-  fetchDecisionModels_ACU,
-  type DecisionModelOption_ACU,
-} from '../../service/optimization/decision-gate';
-import { AIHUBMIX_DECISION_MODELS_ACU } from '../../shared/decision-recall-defaults';
 import { AGENT_CHOICE_LIMITS_ACU, type AgentChoiceSettings_ACU } from '../../shared/agent-choice-defaults';
 import { plotCopy } from '../copy/plot-copy';
 import { useDialogStore } from '../stores/dialog-store';
@@ -194,8 +188,6 @@ export function usePlotWorldbookAgentControl() {
   const decisionEngineInvalid = ref(false);
   const agentPlotExecutionMode = ref<AgentPlotExecutionMode_ACU>('concurrent');
   const choiceSettings = ref<AgentChoiceSettings_ACU>(readAgentChoiceSettings_ACU());
-  const openrouterChoiceModels = ref<DecisionModelOption_ACU[]>([]);
-  const choiceModelsLoading = ref(false);
   const previewEstimate = ref<AgentSelectionPreviewEstimate_ACU | null>(null);
   const previewResult = ref<AgentSelectionPreviewResult_ACU | null>(null);
   const previewBusy = ref(false);
@@ -224,12 +216,6 @@ export function usePlotWorldbookAgentControl() {
 
   const isAgentMode = computed(() => mode.value === 'agent');
   const choiceEndpoint = computed(() => resolveAgentChoiceEndpoint_ACU(choiceSettings.value));
-  const choiceModels = computed<readonly DecisionModelOption_ACU[]>(() => {
-    if (choiceSettings.value.provider === 'siliconflow') return SILICONFLOW_DECISION_MODELS_ACU;
-    if (choiceSettings.value.provider === 'aihubmix') return AIHUBMIX_DECISION_MODELS_ACU;
-    if (choiceSettings.value.provider === 'custom') return [];
-    return openrouterChoiceModels.value;
-  });
   const snapshotEntryCount = computed(() => countSnapshotEntries(snapshot.value));
   const apiPresetOptions = computed<AgentApiPresetOption[]>(getAgentApiPresetOptions_ACU);
   const configStatusText = computed(() => plotCopy.agentControl.config.status({
@@ -405,18 +391,6 @@ export function usePlotWorldbookAgentControl() {
       return false;
     }
     return true;
-  }
-
-  async function loadChoiceModels(): Promise<void> {
-    if (choiceModelsLoading.value) return;
-    choiceModelsLoading.value = true;
-    try {
-      openrouterChoiceModels.value = await fetchDecisionModels_ACU();
-    } catch (error: any) {
-      toast.error(`获取决策模型列表失败：${error?.message || '未知错误'}`, { muteable: false });
-    } finally {
-      choiceModelsLoading.value = false;
-    }
   }
 
   function buildCurrentPreviewControl_ACU(): AgentWorldbookControl_ACU {
@@ -895,8 +869,6 @@ export function usePlotWorldbookAgentControl() {
     choiceSettings,
     choiceSettingsLimits: AGENT_CHOICE_LIMITS_ACU,
     choiceEndpoint,
-    choiceModels,
-    choiceModelsLoading,
     previewEstimate,
     previewResult,
     previewBusy,
@@ -929,7 +901,6 @@ export function usePlotWorldbookAgentControl() {
     setMode,
     setDecisionEngine,
     updateChoiceSettings,
-    loadChoiceModels,
     refreshPreviewEstimate,
     runSelectionPreview,
     cancelSelectionPreview,

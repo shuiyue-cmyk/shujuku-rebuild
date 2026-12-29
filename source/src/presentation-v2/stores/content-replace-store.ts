@@ -10,13 +10,10 @@ import { buildDefaultContentOptimizationPromptGroup_ACU } from '../../shared/def
 import { getOriginalContent_ACU, replaceChatMessage_ACU } from '../../service/chat/chat-service';
 import { performContentOptimization_ACU } from '../../service/optimization/content-optimization';
 import {
-  SILICONFLOW_DECISION_MODELS_ACU,
-  fetchDecisionModels_ACU,
   normalizeDecisionGateSettings_ACU,
   requestContentDecision_ACU,
   resolveDecisionEndpoint_ACU,
   type DecisionGateSettings_ACU,
-  type DecisionModelOption_ACU,
 } from '../../service/optimization/decision-gate';
 import { stripMvuUpdateBlocks_ACU } from '../../shared/text-optimization';
 import { applyContextTagFilters_ACU } from '../../service/runtime/helpers-context-tags';
@@ -74,8 +71,6 @@ interface ContentReplaceState {
   parallelMode: boolean;
   ignoreMvuUpdate: boolean;
   decisionGate: DecisionGateSettings_ACU;
-  decisionModels: DecisionModelOption_ACU[];
-  decisionModelsLoading: boolean;
   minLength: number;
   maxOptimizations: number;
   loopCount: number;
@@ -312,8 +307,6 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     parallelMode: false,
     ignoreMvuUpdate: false,
     decisionGate: normalizeDecisionGateSettings_ACU(null),
-    decisionModels: [],
-    decisionModelsLoading: false,
     minLength: 100,
     maxOptimizations: 10,
     loopCount: 1,
@@ -333,10 +326,6 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
     message: null,
   }),
   getters: {
-    /** 当前所选判定服务的模型列表：OpenRouter 用拉取到的，硅基流动用内置的。 */
-    activeDecisionModels(state): readonly DecisionModelOption_ACU[] {
-      return state.decisionGate.provider === 'siliconflow' ? SILICONFLOW_DECISION_MODELS_ACU : state.decisionModels;
-    },
     /**
      * 提示词身份（唯一派生点）：草稿指纹 + 是否等于默认预设 + 命中的预设名。
      *
@@ -472,23 +461,10 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
       this[key] = !!value;
       this.saveBasicSettings();
     },
-    /** 替换前判定的开关 / key / 模型 / 门槛：规整后与其它基础字段一起落盘（门槛清空时回到默认值）。 */
+    /** 替换前判定的开关 / 决策预设绑定 / 门槛：规整后与其它基础字段一起落盘（门槛清空时回到默认值）。 */
     setDecisionGate(patch: Partial<Record<keyof DecisionGateSettings_ACU, unknown>>): void {
       this.decisionGate = normalizeDecisionGateSettings_ACU({ ...this.decisionGate, ...patch });
       this.saveBasicSettings();
-    },
-    /** 拉取 OpenRouter 当前的决策模型列表（公开接口，不需要 key）；硅基流动用内置列表，不拉取。 */
-    async loadDecisionModels(): Promise<void> {
-      if (this.decisionGate.provider !== 'openrouter' || this.decisionModelsLoading) return;
-      this.decisionModelsLoading = true;
-      try {
-        this.decisionModels = await fetchDecisionModels_ACU();
-      } catch (e: any) {
-        logError_ACU('[ACU-V2] load decision models failed', e);
-        setMessage(this, 'warning', `读取决策模型列表失败（${e?.message || '未知错误'}），可稍后重试；当前所选模型不受影响。`);
-      } finally {
-        this.decisionModelsLoading = false;
-      }
     },
     /** 用测试文本问一次决策模型，不写回聊天；与自动判定同口径，先按提取/排除标签处理。 */
     async runDecisionTest(): Promise<void> {
@@ -504,8 +480,8 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         return;
       }
       const endpoint = resolveDecisionEndpoint_ACU(this.decisionGate);
-      if (!endpoint.apiKey) {
-        setMessage(this, 'warning', `请先填写${endpoint.label} Key。`);
+      if (endpoint.status !== 'ok') {
+        setMessage(this, 'warning', endpoint.message || '请先在 API 页配置并选择可用的决策模型预设。');
         return;
       }
       if (this.busyAction) return;
@@ -515,7 +491,7 @@ export const useContentReplaceStore = defineStore('acu-v2-content-replace', {
         const verdict = await requestContentDecision_ACU(input, this.decisionGate);
         if (verdict.kind === 'error') {
           this.testOutput = `判定失败：${verdict.message}\n（自动替换时遇到这种情况会照常替换）`;
-          setMessage(this, 'error', '上一次判定测试失败，请检查 Key 与网络。');
+          setMessage(this, 'error', '上一次判定测试失败，请检查所选决策预设与网络。');
           return;
         }
         const goodPercent = Math.round(verdict.goodProbability * 100);

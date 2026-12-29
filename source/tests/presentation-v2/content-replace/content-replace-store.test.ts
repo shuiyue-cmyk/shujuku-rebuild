@@ -10,6 +10,13 @@ import { __resetToastStoreForTests, useToastStore } from '../../../src/presentat
 
 function createSettings() {
   return {
+    dataIsolationCode: '',
+    decisionApiPresets: [
+      { id: 'dp_or', name: 'OR判定', provider: 'openrouter', apiKey: 'sk-or-x', model: '~typesafe/jev-latest' },
+      { id: 'dp_sf', name: 'SF判定', provider: 'siliconflow', apiKey: 'sk-sf-x', model: 'SemIf' },
+      { id: 'dp_local', name: '本地免密', provider: 'custom', customUrl: 'http://127.0.0.1:8080/v1/systemone', apiKey: '', model: 'local-j' },
+    ],
+    decisionApiPresetsMigrationVersion: 1,
     apiPresets: [
       { name: 'fast', apiConfig: {} },
       { name: 'quality', apiConfig: {} },
@@ -152,26 +159,28 @@ describe('useContentReplaceStore', () => {
     expect(store.ignoreMvuUpdate).toBe(false);
   });
 
-  it('替换前判定：开关、key、模型、门槛规整后写回 contentOptimizationSettings.decisionGate', async () => {
+  it('替换前判定：开关、决策预设绑定、门槛规整后写回 contentOptimizationSettings.decisionGate', async () => {
     const { store, settings, saveSettings } = await setupStore();
 
     expect(store.decisionGate).toEqual({
-      enabled: false, provider: 'openrouter', apiKey: '', model: '~typesafe/jev-latest',
-      siliconflowApiKey: '', siliconflowModel: 'SemIf', threshold: 50,
+      enabled: false,
+      decisionPresetId: '',
+      threshold: 50,
     });
 
-    store.setDecisionGate({ enabled: true, apiKey: ' sk-or-x ', threshold: 130 });
-    store.setDecisionGate({ model: 'inception/mercury-decide:free' });
+    store.setDecisionGate({ enabled: true, decisionPresetId: ' dp_or ', threshold: 130 });
 
-    expect(settings.contentOptimizationSettings.decisionGate).toMatchObject({
-      enabled: true, provider: 'openrouter', apiKey: 'sk-or-x', model: 'inception/mercury-decide:free', threshold: 100,
+    expect(settings.contentOptimizationSettings.decisionGate).toEqual({
+      enabled: true,
+      decisionPresetId: 'dp_or',
+      threshold: 100,
     });
     expect(saveSettings).toHaveBeenCalled();
     store.refreshFromSettings();
-    expect(store.decisionGate.model).toBe('inception/mercury-decide:free');
+    expect(store.decisionGate.decisionPresetId).toBe('dp_or');
   });
 
-  it('测试判定：用测试文本直连决策接口，结果写进测试输出', async () => {
+  it('测试判定：用测试文本直连所选决策预设接口，结果写进测试输出', async () => {
     const { store } = await setupStore();
     const fetchMock = vi.fn(async () => ({
       ok: true,
@@ -179,7 +188,7 @@ describe('useContentReplaceStore', () => {
       json: async () => ({ model: 'typesafe/jev-1.13', answers: { quality: { type: 'choice', choice: '好', probabilities: { 好: 0.83, 不好: 0.17 } } } }),
     }));
     vi.stubGlobal('fetch', fetchMock);
-    store.setDecisionGate({ apiKey: 'sk-or-x' });
+    store.setDecisionGate({ decisionPresetId: 'dp_or' });
     store.setString('testInput', '夜色漫过屋檐，她收起最后一封信。');
 
     await store.runDecisionTest();
@@ -198,7 +207,7 @@ describe('useContentReplaceStore', () => {
       json: async () => ({ answers: { quality: { type: 'choice', choice: '好', probabilities: { 好: 0.9 } } } }),
     }));
     vi.stubGlobal('fetch', fetchMock);
-    store.setDecisionGate({ apiKey: 'sk-or-x' });
+    store.setDecisionGate({ decisionPresetId: 'dp_or' });
     store.setString('extractTags', 'content');
     store.setString('testInput', '<thinking>先想一想这一段怎么写</thinking><content>夜色漫过屋檐，她收起最后一封信。</content>');
 
@@ -209,7 +218,7 @@ describe('useContentReplaceStore', () => {
     expect(body.state).toContain('夜色漫过屋檐');
   });
 
-  it('测试判定：没填 key 时提示，不发请求', async () => {
+  it('测试判定：未选择决策预设时提示，不发请求', async () => {
     const { store } = await setupStore();
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -218,32 +227,38 @@ describe('useContentReplaceStore', () => {
     await store.runDecisionTest();
 
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(store.message?.text).toContain('Key');
+    expect(store.message?.text).toContain('未选择');
   });
 
-  it('测试判定：选硅基流动却只填了 OpenRouter 的 key，提示填硅基流动 Key，不发请求', async () => {
+  it('测试判定：预设已失效时提示，不发请求', async () => {
     const { store } = await setupStore();
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
-    store.setDecisionGate({ provider: 'siliconflow', apiKey: 'sk-or-x' });
+    store.setDecisionGate({ decisionPresetId: 'deleted-id' });
     store.setString('testInput', '夜色漫过屋檐，她收起最后一封信。');
 
     await store.runDecisionTest();
 
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(store.message?.text).toContain('硅基流动');
+    expect(store.message?.text).toContain('不存在或已删除');
   });
 
-  it('切到硅基流动后模型列表用内置的，不去拉 OpenRouter 的列表', async () => {
+  it('测试判定：免密合法自定义预设能发请求且不发送认证头', async () => {
     const { store } = await setupStore();
-    const fetchMock = vi.fn();
+    const fetchMock = vi.fn(async (_url: string, _init: any) => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ answers: { quality: { type: 'choice', choice: '好', probabilities: { 好: 0.9 } } } }),
+    }));
     vi.stubGlobal('fetch', fetchMock);
-    store.setDecisionGate({ provider: 'siliconflow' });
+    store.setDecisionGate({ decisionPresetId: 'dp_local' });
+    store.setString('testInput', '夜色漫过屋檐，她收起最后一封信。');
 
-    await store.loadDecisionModels();
+    await store.runDecisionTest();
 
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(store.activeDecisionModels.map(model => model.id)).toContain('SemIf');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
+    expect(store.testOutput).toContain('会替换');
   });
 
   it('新建、载入、删除正文替换提示词预设', async () => {

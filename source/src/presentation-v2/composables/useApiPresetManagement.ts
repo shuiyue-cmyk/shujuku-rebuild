@@ -15,6 +15,57 @@ import {
   type ApiSendChannel_ACU,
 } from '../../service/settings/api-preset-service';
 
+import {
+  DECISION_PRESET_DEFAULT_MODELS_ACU,
+  type DecisionApiPreset_ACU,
+  type DecisionApiPresetInput_ACU,
+  type DecisionPresetProvider_ACU,
+} from '../../service/settings/decision-api-preset-service';
+
+export interface DecisionApiPresetDraft {
+  id: string;
+  name: string;
+  provider: DecisionPresetProvider_ACU;
+  customUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export function createEmptyDecisionApiPresetDraft(
+  provider: DecisionPresetProvider_ACU = 'custom',
+): DecisionApiPresetDraft {
+  return {
+    id: '',
+    name: '',
+    provider,
+    customUrl: '',
+    apiKey: '',
+    model: DECISION_PRESET_DEFAULT_MODELS_ACU[provider] || '',
+  };
+}
+
+export function decisionPresetDraftFromPreset(preset: DecisionApiPreset_ACU): DecisionApiPresetDraft {
+  return {
+    id: preset.id,
+    name: preset.name,
+    provider: preset.provider,
+    customUrl: preset.provider === 'custom' ? (preset.customUrl || '') : '',
+    apiKey: preset.apiKey || '',
+    model: preset.model || '',
+  };
+}
+
+export function decisionPresetInputFromDraft(draft: DecisionApiPresetDraft): DecisionApiPresetInput_ACU {
+  return {
+    ...(draft.id ? { id: draft.id } : {}),
+    name: draft.name.trim(),
+    provider: draft.provider,
+    ...(draft.provider === 'custom' ? { customUrl: draft.customUrl.trim() } : {}),
+    apiKey: draft.apiKey.trim(),
+    model: draft.model.trim(),
+  };
+}
+
 export interface ApiPresetDraft {
   name: string;
   apiMode: AcuV2ApiMode;

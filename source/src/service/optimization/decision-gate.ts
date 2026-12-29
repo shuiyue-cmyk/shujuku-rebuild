@@ -1,28 +1,35 @@
 /**
- * service/optimization/decision-gate.ts — 正文替换「替换前判定」（OpenRouter / 硅基流动 决策模型）
+ * service/optimization/decision-gate.ts — 正文替换「替换前判定」（统一决策模型 API 预设）
  *
  * 决策模型给预设选项返回概率。判为「好」时交给替换模型润色，判为「不好」时保留原文。
- * 门控依赖选项概率，切换接口时须保留该能力。
- *
- * 决策接口与聊天接口格式不同，宿主的 chat-completions 转发带不了它；OpenRouter 与硅基流动都对任意来源放行跨域，
- * 插件在 TT WebView 内直连（与向量 embedding / rerank 直连外部接口同一做法）。两家请求与返回格式相同。
- * 阿里百炼的决策接口不放行跨域（预检直接 401），网页内无法直连，故未接入。
- * 判定失败一律返回 error，由调用方照常替换，判定永远不会卡住正文。
+ * 连接配置统一引用隔离档案内的决策模型 API 预设（decisionPresetId），支持免密钥的自定义服务。
+ * 判定请求直连决策接口，禁止重定向和携带宿主凭据。
+ * 判定失败一律返回 error，由调用方照常替换；用户取消或连接中途作废返回 cancelled。
  */
 import { settings_ACU } from '../runtime/state-manager';
-import { maskSensitiveText_ACU } from '../../shared/log-buffer';
 import { stripMvuUpdateBlocks_ACU } from '../../shared/text-optimization';
 import {
-  DEFAULT_DECISION_MODEL_ACU,
+  DECISION_API_URL_ACU,
+  DECISION_MODELS_URL_ACU,
   DEFAULT_DECISION_THRESHOLD_ACU,
+  SILICONFLOW_DECISION_API_URL_ACU,
+} from '../../shared/decision-gate-defaults';
+import {
+  acquireDecisionRequestScope_ACU,
+  buildDecisionAuthHeaders_ACU,
+  resolveDecisionPresetForFeature_ACU,
+  sanitizeDecisionError_ACU,
+  type ResolvedDecisionPreset_ACU,
+} from '../settings/decision-api-preset-service';
+
+export {
+  DECISION_API_URL_ACU,
+  DECISION_MODELS_URL_ACU,
+  DEFAULT_DECISION_MODEL_ACU,
   DEFAULT_SILICONFLOW_DECISION_MODEL_ACU,
+  SILICONFLOW_DECISION_API_URL_ACU,
 } from '../../shared/decision-gate-defaults';
 
-export { DEFAULT_DECISION_MODEL_ACU, DEFAULT_SILICONFLOW_DECISION_MODEL_ACU } from '../../shared/decision-gate-defaults';
-
-export const DECISION_API_URL_ACU = 'https://openrouter.ai/api/alpha/decisions';
-export const DECISION_MODELS_URL_ACU = 'https://openrouter.ai/api/v1/models?output_modalities=decisions';
-export const SILICONFLOW_DECISION_API_URL_ACU = 'https://api.siliconflow.cn/v1/systemone';
 export const DECISION_GOOD_LABEL_ACU = '好';
 export const DECISION_BAD_LABEL_ACU = '不好';
 export const DECISION_TIMEOUT_MS_ACU = 20000;
@@ -44,13 +51,8 @@ export const SILICONFLOW_DECISION_MODELS_ACU: readonly DecisionModelOption_ACU[]
 
 export interface DecisionGateSettings_ACU {
   enabled: boolean;
-  provider: DecisionProvider_ACU;
-  /** OpenRouter 的 key（沿用老字段名）。 */
-  apiKey: string;
-  /** OpenRouter 的模型（沿用老字段名）。 */
-  model: string;
-  siliconflowApiKey: string;
-  siliconflowModel: string;
+  /** 引用的决策模型 API 预设稳定标识。 */
+  decisionPresetId: string;
   /** 「好」的概率达到多少（百分比）才替换。 */
   threshold: number;
 }
@@ -59,7 +61,7 @@ export type DecisionVerdict_ACU =
   | { kind: 'decided'; replace: boolean; choice: string; goodProbability: number; model: string }
   | { kind: 'error'; message: string };
 
-export type DecisionGateOutcome_ACU = DecisionVerdict_ACU | { kind: 'disabled' };
+export type DecisionGateOutcome_ACU = DecisionVerdict_ACU | { kind: 'disabled' } | { kind: 'cancelled' };
 
 export interface DecisionModelOption_ACU {
   id: string;
@@ -72,6 +74,8 @@ export interface DecisionFetchDeps_ACU {
   timeoutMs?: number;
   /** 外部取消（正文优化的「取消」按钮）。 */
   signal?: AbortSignal;
+  /** 覆盖解析到的连接（仅供测试）。 */
+  resolvedPreset?: ResolvedDecisionPreset_ACU;
 }
 
 export function normalizeDecisionGateSettings_ACU(raw: unknown): DecisionGateSettings_ACU {
@@ -84,26 +88,19 @@ export function normalizeDecisionGateSettings_ACU(raw: unknown): DecisionGateSet
   const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
   return {
     enabled: source.enabled === true,
-    provider: source.provider === 'siliconflow' ? 'siliconflow' : 'openrouter',
-    apiKey: text(source.apiKey),
-    model: text(source.model) || DEFAULT_DECISION_MODEL_ACU,
-    siliconflowApiKey: text(source.siliconflowApiKey),
-    siliconflowModel: text(source.siliconflowModel) || DEFAULT_SILICONFLOW_DECISION_MODEL_ACU,
+    decisionPresetId: text(source.decisionPresetId),
     threshold: Number.isFinite(threshold) ? Math.min(100, Math.max(0, Math.round(threshold))) : DEFAULT_DECISION_THRESHOLD_ACU,
   };
 }
 
-/** 当前所选服务的接口地址、key 与模型。 */
-export function resolveDecisionEndpoint_ACU(settings: DecisionGateSettings_ACU) {
-  if (settings.provider === 'siliconflow') {
-    return { label: DECISION_PROVIDER_LABELS_ACU.siliconflow, url: SILICONFLOW_DECISION_API_URL_ACU, apiKey: settings.siliconflowApiKey, model: settings.siliconflowModel };
-  }
-  return { label: DECISION_PROVIDER_LABELS_ACU.openrouter, url: DECISION_API_URL_ACU, apiKey: settings.apiKey, model: settings.model };
+/** 从统一决策预设库解析当前替换前判定连接。 */
+export function resolveDecisionEndpoint_ACU(settings: DecisionGateSettings_ACU): ResolvedDecisionPreset_ACU {
+  return resolveDecisionPresetForFeature_ACU('decisionGate', settings.decisionPresetId);
 }
 
-/** 当前所选服务是否已填 key（未规整的原始设置也可传入）。 */
+/** 当前所选决策预设是否完整可用（含免密合法自定义接口）。 */
 export function hasActiveDecisionKey_ACU(raw: unknown): boolean {
-  return !!resolveDecisionEndpoint_ACU(normalizeDecisionGateSettings_ACU(raw)).apiKey;
+  return resolveDecisionEndpoint_ACU(normalizeDecisionGateSettings_ACU(raw)).status === 'ok';
 }
 
 export function buildDecisionRequestBody_ACU(model: string, text: string) {
@@ -157,7 +154,6 @@ export function interpretDecisionResponse_ACU(payload: any, threshold: number): 
 
 /**
  * 在超时与外部取消约束下跑完整个请求（含读取响应体）；超时与取消各自给出可读原因，供调用方区分。
- * 只约束 fetch 不够：响应头到了、响应体卡住时 response.json() 会一直挂着。
  */
 export async function runWithDeadline_ACU<T>(
   deps: DecisionFetchDeps_ACU,
@@ -195,47 +191,75 @@ export async function readErrorMessage_ACU(response: Response): Promise<string> 
   }
 }
 
+async function runDecisionRequestInternal_ACU(
+  text: string,
+  settings: DecisionGateSettings_ACU,
+  deps: DecisionFetchDeps_ACU,
+  allowCancelledOutcome: boolean,
+): Promise<DecisionGateOutcome_ACU> {
+  const endpoint = deps.resolvedPreset ?? resolveDecisionEndpoint_ACU(settings);
+  if (endpoint.status !== 'ok') {
+    return { kind: 'error', message: endpoint.message || `未配置${endpoint.label || '决策模型'}连接` };
+  }
+  const fetchImpl = deps.fetch ?? globalThis.fetch;
+  const scope = acquireDecisionRequestScope_ACU('decisionGate', endpoint.presetId, deps.signal);
+  try {
+    const outcome = await runWithDeadline_ACU<DecisionVerdict_ACU>(
+      { ...deps, signal: scope.signal },
+      async signal => {
+        const response = await fetchImpl(endpoint.url, {
+          method: 'POST',
+          redirect: 'error',
+          credentials: 'omit',
+          headers: buildDecisionAuthHeaders_ACU(endpoint.apiKey),
+          body: JSON.stringify(buildDecisionRequestBody_ACU(endpoint.model, text)),
+          signal,
+        });
+        if (!response.ok) {
+          const reason = sanitizeDecisionError_ACU(await readErrorMessage_ACU(response), endpoint.apiKey);
+          return { kind: 'error', message: `HTTP ${response.status}${reason ? `：${reason}` : ''}` };
+        }
+        return interpretDecisionResponse_ACU(await response.json(), settings.threshold);
+      },
+    );
+    if (!scope.isCurrent()) {
+      return allowCancelledOutcome
+        ? { kind: 'cancelled' }
+        : { kind: 'error', message: '决策模型已取消' };
+    }
+    if (outcome.ok) return outcome.value!;
+    if (outcome.failure) {
+      if (allowCancelledOutcome && outcome.failure === '已取消') return { kind: 'cancelled' };
+      return { kind: 'error', message: `决策模型${outcome.failure}` };
+    }
+    return { kind: 'error', message: sanitizeDecisionError_ACU(`请求失败：${(outcome.error as any)?.message || outcome.error}`, endpoint.apiKey) };
+  } finally {
+    scope.release();
+  }
+}
+
 export async function requestContentDecision_ACU(
   text: string,
   settings: DecisionGateSettings_ACU,
   deps: DecisionFetchDeps_ACU = {},
 ): Promise<DecisionVerdict_ACU> {
-  const endpoint = resolveDecisionEndpoint_ACU(settings);
-  if (!endpoint.apiKey) return { kind: 'error', message: `未填写${endpoint.label} Key` };
-  const fetchImpl = deps.fetch ?? globalThis.fetch;
-  const outcome = await runWithDeadline_ACU<DecisionVerdict_ACU>(deps, async signal => {
-    const response = await fetchImpl(endpoint.url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${endpoint.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(buildDecisionRequestBody_ACU(endpoint.model, text)),
-      signal,
-    });
-    if (!response.ok) {
-      const reason = await readErrorMessage_ACU(response);
-      // 服务商可能把收到的 Key 回显进错误体，这条原因会直接进 toast 与判定测试输出
-      return { kind: 'error', message: maskSensitiveText_ACU(`HTTP ${response.status}${reason ? `：${reason}` : ''}`) };
-    }
-    return interpretDecisionResponse_ACU(await response.json(), settings.threshold);
-  });
-  if (outcome.ok) return outcome.value!;
-  if (outcome.failure) return { kind: 'error', message: `决策模型${outcome.failure}` };
-  return { kind: 'error', message: maskSensitiveText_ACU(`请求失败：${(outcome.error as any)?.message || outcome.error}`) };
+  const outcome = await runDecisionRequestInternal_ACU(text, settings, deps, false);
+  if (outcome.kind === 'decided' || outcome.kind === 'error') return outcome;
+  return { kind: 'error', message: '决策模型已取消' };
 }
 
 /**
  * 自动替换入口：读设置，去掉 MVU 变量块后送去判定。
- * 开关关闭或还没填 key 时不发请求、视同未开启（页面上会提示缺 key），免得每楼都弹失败提示。
+ * 开关关闭或预设未就绪时不发请求、视同未开启（页面上会提示原因）。
  */
 export async function judgeContentForAutoReplace_ACU(
   text: string,
   deps: DecisionFetchDeps_ACU = {},
 ): Promise<DecisionGateOutcome_ACU> {
   const settings = normalizeDecisionGateSettings_ACU(settings_ACU?.contentOptimizationSettings?.decisionGate);
-  if (!settings.enabled || !resolveDecisionEndpoint_ACU(settings).apiKey) return { kind: 'disabled' };
-  return requestContentDecision_ACU(stripMvuUpdateBlocks_ACU(text), settings, deps);
+  const endpoint = deps.resolvedPreset ?? resolveDecisionEndpoint_ACU(settings);
+  if (!settings.enabled || endpoint.status !== 'ok') return { kind: 'disabled' };
+  return runDecisionRequestInternal_ACU(stripMvuUpdateBlocks_ACU(text), settings, { ...deps, resolvedPreset: endpoint }, true);
 }
 
 /** 价格字段都明确为 0 才算免费；缺失、空值或任何一项非 0（如按次收费）都不算。 */

@@ -129,6 +129,7 @@ export function buildSupportDiagnostics_ACU(options: SupportDiagnosticsOptions_A
     `- 自动更新：${s.autoUpdateEnabled !== false ? '开启' : '关闭'}（频率=${s.autoUpdateFrequency ?? 1}，上下文=${s.autoUpdateThreshold ?? 3}，批处理=${s.updateBatchSize ?? 3}，跳过最新=${s.skipUpdateFloors ?? 0}，原生工具提交=${s.useNativeToolCall === true ? '开启' : '关闭'}）`,
     `- 剧情推进：${s.plotSettings?.enabled === true ? '开启' : '关闭'}${isDecisionRecallStandaloneActive_ACU(decisionRecall) ? '（当前因纪要召回单独模式而暂停）' : ''}`,
     `- 纪要召回：${decisionRecall.enabled ? `开启（引擎=${decisionRecall.engine === 'local' ? '本地算法' : '决策模型'}，模式=${decisionRecall.mode}）` : '关闭'}`,
+    `- 决策预设绑定：Agent=${s.agentChoiceSettings?.decisionPresetId ? '已绑定' : '未选择'}，纪要召回=${decisionRecall.decisionPresetId ? '已绑定' : '未选择'}，替换前判定=${s.contentOptimizationSettings?.decisionGate?.decisionPresetId ? '已绑定' : '未选择'}`,
     `- 交火模式（向量索引）：${s.summaryVectorIndexModeDefault === true ? '开启' : '关闭'}${isLocalRecallActive_ACU(decisionRecall) ? '（本地召回生效中，自动检索与索引更新已暂停）' : ''}`,
     `- Agent 世界书接管：${s.agentWorldbookControl?.enabled === true ? `开启（模式=${s.agentWorldbookControl?.mode || '未知'}）` : '关闭'}`,
     `- 智能续写页：${s.continuationPageEnabled !== false ? '开启' : '关闭'}`,

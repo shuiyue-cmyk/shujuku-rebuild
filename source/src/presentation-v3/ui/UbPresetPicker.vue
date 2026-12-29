@@ -10,6 +10,7 @@
     >
       <i v-if="modelValue && modelValue === defaultName && showDefaultAction" class="fa-solid fa-star ub-picker__star-mark" aria-hidden="true" title="全局默认"></i>
       <span class="ub-picker__value" :class="{ 'is-placeholder': !selectedItem }">{{ selectedLabel }}</span>
+      <span v-if="selectedItem?.badge" class="ub-picker__badge" :class="`is-${selectedItem.badgeVariant || 'neutral'}`">{{ selectedItem.badge }}</span>
       <i class="fa-solid fa-chevron-down ub-picker__caret" aria-hidden="true"></i>
     </button>
 
@@ -27,19 +28,22 @@
               :key="valueOf(item)"
               role="option"
               class="ub-picker-panel__item"
-              :class="{ 'is-active': valueOf(item) === modelValue }"
-              :aria-selected="valueOf(item) === modelValue ? 'true' : 'false'"
+              :class="{ 'is-active': isItemActive(item) }"
+              :aria-selected="isItemActive(item) ? 'true' : 'false'"
               @click="select(valueOf(item))"
             >
               <span class="ub-picker-panel__check" aria-hidden="true">
-                <i v-if="valueOf(item) === modelValue" class="fa-solid fa-check"></i>
+                <i v-if="isItemActive(item)" class="fa-solid fa-check"></i>
               </span>
               <span class="ub-picker-panel__main">
-                <span class="ub-picker-panel__name">{{ labelOf(item) }}</span>
+                <span class="ub-picker-panel__name-row">
+                  <span class="ub-picker-panel__name">{{ labelOf(item) }}</span>
+                  <span v-if="item.badge" class="ub-picker__badge" :class="`is-${item.badgeVariant || 'neutral'}`">{{ item.badge }}</span>
+                </span>
                 <span v-if="item.meta" class="ub-picker-panel__meta">{{ item.meta }}</span>
               </span>
               <button
-                v-if="showDefaultAction"
+                v-if="showDefaultAction && !item.hideDefaultAction"
                 type="button"
                 class="ub-picker-panel__star"
                 :class="{ 'is-default': valueOf(item) === defaultName }"
@@ -64,6 +68,10 @@ export interface UbPresetItem {
   value?: string;
   label?: string;
   meta?: string;
+  badge?: string;
+  badgeVariant?: 'neutral' | 'accent' | 'info' | 'warning' | 'danger';
+  hideDefaultAction?: boolean;
+  isActive?: boolean;
 }
 </script>
 
@@ -106,6 +114,10 @@ function valueOf(item: UbPresetItem): string {
 
 function labelOf(item: UbPresetItem): string {
   return item.label ?? item.name ?? item.value ?? '';
+}
+
+function isItemActive(item: UbPresetItem): boolean {
+  return item.isActive !== undefined ? item.isActive : valueOf(item) === props.modelValue;
 }
 
 const selectedItem = computed(() => props.items.find(item => valueOf(item) === props.modelValue) ?? null);
@@ -264,6 +276,13 @@ function select(value: string): void {
   min-width: 0;
 }
 
+.ub-picker-panel__name-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ub-s1);
+  min-width: 0;
+}
+
 .ub-picker-panel__name {
   overflow: hidden;
   color: var(--ub-text);
@@ -271,6 +290,37 @@ function select(value: string): void {
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ub-picker__badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  background: var(--ub-sunken);
+  color: var(--ub-text-2);
+}
+
+.ub-picker__badge.is-accent {
+  background: var(--ub-accent-soft);
+  color: var(--ub-accent-ink);
+}
+
+.ub-picker__badge.is-info {
+  background: color-mix(in srgb, var(--ub-info, #3b82f6) 16%, transparent);
+  color: var(--ub-info, #3b82f6);
+}
+
+.ub-picker__badge.is-warning {
+  background: color-mix(in srgb, var(--ub-warn) 16%, transparent);
+  color: var(--ub-warn);
+}
+
+.ub-picker__badge.is-danger {
+  background: color-mix(in srgb, var(--ub-danger) 16%, transparent);
+  color: var(--ub-danger);
 }
 
 .ub-picker-panel__meta {

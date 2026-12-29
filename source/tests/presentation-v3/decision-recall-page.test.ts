@@ -117,15 +117,19 @@ describe('DecisionRecallPage', () => {
     expect(router.activePageId).toBe('plot');
   });
 
-  it('从决策切到本地，隐藏服务商和计费项，单阶段按标签接管，切回保留模型配置', async () => {
-    const { settings, errors } = await openPage('decision-recall', { enabled: true, customModel: 'preserved' }, {
+  it('从决策切到本地，隐藏预设选择和计费项，单阶段按标签接管，切回保留预设绑定', async () => {
+    const { settings, errors } = await openPage('decision-recall', { enabled: true, decisionPresetId: 'dp_keep' }, {
       plotTasks: [{ ...twoTaskPlot.plotTasks[0], name: '上回发生了什么' }],
     });
+    settings.decisionApiPresets = [
+      { id: 'dp_keep', name: '保留预设', provider: 'custom', customUrl: 'http://127.0.0.1:8080/v1/systemone', apiKey: '', model: 'preserved' },
+    ];
+    settings.decisionApiPresetsMigrationVersion = 1;
     const engine = (label: string) => byText<HTMLButtonElement>('[aria-label="召回引擎"] [role="radio"]', label)!;
     engine('本地算法').click();
     await flush();
     expect(settings.decisionRecallSettings.engine).toBe('local');
-    expect(document.querySelector('[aria-label="决策接口地址"]')).toBeNull();
+    expect(document.querySelector('#dr-model')).toBeNull();
     expect(document.body.textContent).not.toContain('实际计费');
     expect(document.body.textContent).not.toContain('附加世界书条目');
     expect(document.querySelector('[aria-label="固定最近纪要"]')).toBeTruthy();
@@ -137,86 +141,53 @@ describe('DecisionRecallPage', () => {
     expect(document.body.textContent).toContain('由本地召回执行的任务：上回发生了什么');
     engine('决策模型').click();
     await flush();
-    expect(settings.decisionRecallSettings.customModel).toBe('preserved');
-    expect(document.querySelector('[aria-label="决策接口地址"]')).toBeTruthy();
+    expect(settings.decisionRecallSettings.decisionPresetId).toBe('dp_keep');
+    expect(document.querySelector('#dr-model')).toBeTruthy();
     expect(errors).toEqual([]);
   });
 
-  it('默认是自定义接口：自己填接口地址、Key 与模型，没有常用模型下拉；填好后提示消失', async () => {
-    const { settings, saveSettings } = await openPage('decision-recall');
-    expect(settings.decisionRecallSettings?.provider ?? 'custom').toBe('custom');
-    expect(document.body.textContent).toContain('还没填 自定义 接口地址');
-    expect(document.querySelector('select[aria-label="常用决策模型"]')).toBeNull();
-    const fill = (label: string, value: string) => {
-      const input = document.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
-      input.value = value;
-      input.dispatchEvent(new Event('input'));
-      input.dispatchEvent(new Event('change'));
-    };
-
-    fill('决策接口地址', 'https://relay.example.com/v1/systemone');
-    await flush();
-    expect(document.body.textContent).toContain('还没填 自定义 模型名');
-    fill('自定义 Key', 'sk-relay');
-    fill('决策模型名', 'jev-latest');
-    await flush();
-
-    expect(settings.decisionRecallSettings).toMatchObject({
-      provider: 'custom', customUrl: 'https://relay.example.com/v1/systemone', customApiKey: 'sk-relay', customModel: 'jev-latest',
-    });
-    expect(saveSettings).toHaveBeenCalled();
-    expect(document.body.textContent).not.toContain('还没填');
-  });
-
-  it('没填 Key 时提示只会带上最新 5 条；换服务商后显示对应的 Key 与模型', async () => {
-    const { settings } = await openPage('decision-recall', { enabled: true, provider: 'siliconflow' });
-    expect(document.body.textContent).toContain('还没填 硅基流动（中国） Key');
+  it('决策模型区块只保留预设下拉与管理入口，无重复的服务商/地址/Key/模型输入框', async () => {
+    const ctx = await openPage('decision-recall');
+    expect(document.querySelector('#dr-model')).not.toBeNull();
     expect(document.querySelector('input[aria-label="决策接口地址"]')).toBeNull();
-
-    const select = document.querySelector<HTMLSelectElement>('select[aria-label="决策召回服务商"]');
-    if (select) {
-      select.value = 'aihubmix';
-      select.dispatchEvent(new Event('change'));
-    } else {
-      const trigger = document.querySelector<HTMLElement>('[aria-label="决策召回服务商"]')!;
-      trigger.click();
-      await flush();
-      byText<HTMLElement>('[role="option"]', 'AIHubMix')!.click();
-    }
+    expect(document.querySelector('select[aria-label="常用决策模型"]')).toBeNull();
+    expect(document.body.textContent).toContain('决策模型预设');
+    expect(document.body.textContent).toContain('去 API 页新建');
+    expect(document.body.textContent).not.toContain('跟随当前聊天');
+    // 点击去 API 页新建跳转到 API 页
+    byText<HTMLButtonElement>('#dr-model button', '去 API 页新建')!.click();
     await flush();
-
-    expect(settings.decisionRecallSettings.provider).toBe('aihubmix');
-    expect(document.body.textContent).toContain('AIHubMix Key');
-    const options = Array.from(document.querySelectorAll<HTMLOptionElement>('select[aria-label="常用决策模型"] option')).map(option => option.textContent);
-    expect(options).toEqual(expect.arrayContaining(['Mammoth 1（27B）（免费）', 'Elephant 1（9B）（免费）', 'Decision Model Preview（Qwen）（免费）']));
+    expect(ctx.router.activePageId).toBe('api');
   });
 
-  it('预设服务商的决策模型可直接填模型名，也可以从常用模型里选；清空回到默认', async () => {
-    const { settings } = await openPage('decision-recall', { enabled: true, provider: 'siliconflow' });
-    const modelInput = () => document.querySelector<HTMLInputElement>('input[aria-label="决策模型名"]')!;
-    expect(modelInput().value).toBe('SemIf');
-
-    modelInput().value = 'my-custom-model';
-    modelInput().dispatchEvent(new Event('input'));
-    modelInput().dispatchEvent(new Event('change'));
+  it('未选择/已失效决策预设显示对应提示，选中有效预设后显示服务商与模型摘要', async () => {
+    const ctx = await mountV3({
+      settings: {
+        ...settingsWith({ enabled: true, decisionPresetId: '' }),
+        decisionApiPresets: [
+          { id: 'dp_1', name: '快速判断', provider: 'siliconflow', apiKey: 'sk-sf', model: 'SemIf' },
+        ],
+        decisionApiPresetsMigrationVersion: 1,
+      },
+    });
+    ctx.router.setActivePage('decision-recall');
     await flush();
-    expect(settings.decisionRecallSettings.siliconflowModel).toBe('my-custom-model');
-    // 不在常用列表里：下拉显示占位
-    expect(document.querySelector<HTMLSelectElement>('select[aria-label="常用决策模型"]')!.value).toBe('__ub_placeholder__');
+    expect(document.body.textContent).toContain('未选择决策模型预设');
 
-    const preset = document.querySelector<HTMLSelectElement>('select[aria-label="常用决策模型"]')!;
-    preset.value = 'SemIf';
-    preset.dispatchEvent(new Event('change'));
+    ctx.settings.decisionRecallSettings.decisionPresetId = 'missing-id';
+    ctx.router.setActivePage('dashboard');
     await flush();
-    expect(settings.decisionRecallSettings.siliconflowModel).toBe('SemIf');
-    expect(modelInput().value).toBe('SemIf');
+    ctx.router.setActivePage('decision-recall');
+    await flush();
+    expect(document.body.textContent).toContain('不存在或已删除');
 
-    modelInput().value = '';
-    modelInput().dispatchEvent(new Event('input'));
-    modelInput().dispatchEvent(new Event('change'));
+    ctx.settings.decisionRecallSettings.decisionPresetId = 'dp_1';
+    ctx.router.setActivePage('dashboard');
     await flush();
-    expect(settings.decisionRecallSettings.siliconflowModel).toBe('SemIf');
-    expect(modelInput().value).toBe('SemIf');
+    ctx.router.setActivePage('decision-recall');
+    await flush();
+    expect(document.body.textContent).toContain('硅基流动（中国）');
+    expect(document.body.textContent).toContain('SemIf');
   });
 
   it('召回规则只露出打分时看什么与失败重试次数，其余收在高级设置里（同填表工作台），改过就标为自定义', async () => {

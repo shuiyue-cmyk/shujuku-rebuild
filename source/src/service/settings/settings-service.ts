@@ -27,6 +27,13 @@ import { getCurrentIsolationKey_ACU, settings_ACU, _set_settings_ACU} from '../r
 import { getCurrentCharSettings_ACU, getCurrentWorldbookConfig_ACU } from './settings-readers';
 import { getCurrentCharacterScopeKey_ACU, resolveCurrentCharacterScope_ACU } from './character-scope';
 import { reconcileApiBindingForCurrentChat_ACU } from './api-preset-service';
+import {
+  DECISION_API_PRESETS_MIGRATION_VERSION_ACU,
+  invalidateAllDecisionRequestsForProfileChange_ACU,
+  setDecisionMigrationFallbackForProfile_ACU,
+  setLastDecisionMigrationSummary_ACU,
+} from './decision-api-preset-service';
+import { buildDecisionApiPresetMigrationPlan_ACU } from './decision-api-preset-migration';
 import { getCurrentChatTemplateScopeState_ACU, getGlobalTemplateSnapshotForCurrentProfile_ACU, migrateLegacyTemplateScopeForCurrentChat_ACU, normalizeTemplateScopeIsolationKey_ACU, sanitizeChatSheetsObject_ACU, sanitizeTemplateSnapshotForChat_ACU } from '../template/chat-scope';
 import { safeJsonParse_ACU } from '../../shared/json-helpers';
 import { deepMerge_ACU, ensureSheetOrderNumbers_ACU, logDebug_ACU, logError_ACU, logWarn_ACU } from '../../shared/utils';
@@ -557,6 +564,7 @@ export   function loadSettings_ACU() {
 
       // 3) 决定本次启动要加载的标识 code（优先 globalMeta.active，其次 legacyCode）
       const activeCode = normalizeIsolationCode_ACU(globalMeta_ACU.activeIsolationCode || legacyCode || '');
+      invalidateAllDecisionRequestsForProfileChange_ACU(activeCode);
       globalMeta_ACU.activeIsolationCode = activeCode;
       if (activeCode) addDataIsolationHistory_ACU(activeCode, { save: false });
       normalizeDataIsolationHistory_ACU(globalMeta_ACU.isolationCodeList);
@@ -570,10 +578,44 @@ export   function loadSettings_ACU() {
       const defaultSettings = buildDefaultSettings_ACU();
       let shouldPersistSettingsAfterLoad_ACU = false;
       let loadedSavedSettings = false;
+      let decisionMigrationPending = false;
 
       try {
-          const savedSettings = readProfileSettingsFromStorage_ACU(activeCode) ?? (useLegacyProfile ? legacySettingsObj : null);
+          let savedSettings = readProfileSettingsFromStorage_ACU(activeCode) ?? (useLegacyProfile ? legacySettingsObj : null);
           if (savedSettings) {
+
+              // [决策模型预设迁移] 必须在任何旧字段被清理或默认值覆盖前执行；只处理当前档案。
+              const migrationPlan = buildDecisionApiPresetMigrationPlan_ACU(savedSettings, activeCode);
+              if (migrationPlan.alreadyMigrated) {
+                  setDecisionMigrationFallbackForProfile_ACU(activeCode, null);
+              } else {
+                  setLastDecisionMigrationSummary_ACU(migrationPlan.summary);
+                  let persistedMigration = false;
+                  if (migrationPlan.verified) {
+                      try {
+                          const toPersist = sanitizeSettingsForProfileSave_ACU(migrationPlan.migratedSettings);
+                          const writeOk = writeProfileSettingsToStorage_ACU(activeCode, toPersist);
+                          persistedMigration = writeOk !== false && store?._lastPersistenceStatus !== 'memory';
+                      } catch (migrationError) {
+                          logWarn_ACU('[决策预设迁移] 写入迁移结果失败，保留原档案:', migrationError);
+                          persistedMigration = false;
+                      }
+                  }
+                  if (migrationPlan.verified && persistedMigration) {
+                      savedSettings = migrationPlan.migratedSettings;
+                      setDecisionMigrationFallbackForProfile_ACU(activeCode, null);
+                  } else {
+                      const reason = !migrationPlan.verified
+                          ? (migrationPlan.summary.anomalies[0] || '旧决策配置校验未通过，已保留原数据供兼容读取。')
+                          : '决策预设迁移未能确认写入存储，已保留原数据并暂用旧配置兼容读取，请重试保存。';
+                      setDecisionMigrationFallbackForProfile_ACU(activeCode, migrationPlan.fallbacks, reason);
+                      logWarn_ACU(`[决策预设迁移] ${reason}`);
+                      // 迁移未落盘时不得把未验证/未保存的迁移版本号带入运行时。
+                      decisionMigrationPending = true;
+                      savedSettings = JSON.parse(JSON.stringify(savedSettings));
+                      delete savedSettings.decisionApiPresetsMigrationVersion;
+                  }
+              }
 
               // [迁移逻辑] 检查旧的顶层 worldbookConfig
               if (savedSettings.worldbookConfig) {
@@ -600,6 +642,9 @@ export   function loadSettings_ACU() {
 
               // Deep merge saved settings into defaults to ensure new properties are added
               _set_settings_ACU(deepMerge_ACU(defaultSettings, savedSettings));
+              if (decisionMigrationPending) {
+                  settings_ACU.decisionApiPresetsMigrationVersion = 0;
+              }
 
               // [剧情推进] 迁移/兜底：确保 plotWorldbookConfig 存在且结构完整
               ensurePlotSettingsObject_ACU();
@@ -1129,6 +1174,8 @@ export   function buildDefaultSettings_ACU() {
           tavernProfile: '',
           streamingEnabled: false,
           apiPresets: [] as any[],
+          decisionApiPresets: [] as any[],
+          decisionApiPresetsMigrationVersion: DECISION_API_PRESETS_MIGRATION_VERSION_ACU,
           defaultApiPresetName: '',
           apiPresetBindingsByChat: {},
           tableApiPreset: '',

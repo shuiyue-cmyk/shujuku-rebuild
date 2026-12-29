@@ -18,12 +18,6 @@ import {
   type DecisionRecallRunResult_ACU,
 } from '../../service/decision-recall/decision-recall-runtime';
 import { decisionRecallLevelLabel_ACU } from '../../service/decision-recall/decision-recall-scoring';
-import {
-  SILICONFLOW_DECISION_MODELS_ACU,
-  fetchDecisionModels_ACU,
-  type DecisionModelOption_ACU,
-} from '../../service/optimization/decision-gate';
-import { AIHUBMIX_DECISION_MODELS_ACU } from '../../shared/decision-recall-defaults';
 import { logError_ACU } from '../../shared/utils';
 import { useToastStore } from './toast-store';
 
@@ -47,8 +41,6 @@ function readPlotTaskStatus_ACU(): DecisionRecallPlotTaskStatus_ACU {
 interface DecisionRecallState {
   settings: DecisionRecallSettings_ACU;
   plotTaskStatus: DecisionRecallPlotTaskStatus_ACU;
-  openrouterModels: DecisionModelOption_ACU[];
-  modelsLoading: boolean;
   testInput: string;
   testOutput: string;
   testBusy: boolean;
@@ -118,8 +110,6 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
   state: (): DecisionRecallState => ({
     settings: readSettings_ACU(),
     plotTaskStatus: readPlotTaskStatus_ACU(),
-    openrouterModels: [],
-    modelsLoading: false,
     testInput: '',
     testOutput: '',
     testBusy: false,
@@ -145,12 +135,6 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       if (status.matchedTaskNames.length) return { kind: 'success', text: `当前预设里由${engine}执行的任务：${status.matchedTaskNames.join('、')}。` };
       return { kind: 'info', text: '当前预设里没有「标签摘取」只有 recall 的任务，或任务还需输出其他写入标签。剧情推进仍使用原模型。' };
     },
-    activeModels(state): readonly DecisionModelOption_ACU[] {
-      if (state.settings.provider === 'siliconflow') return SILICONFLOW_DECISION_MODELS_ACU;
-      if (state.settings.provider === 'aihubmix') return AIHUBMIX_DECISION_MODELS_ACU;
-      if (state.settings.provider === 'custom') return [];
-      return state.openrouterModels;
-    },
   },
   actions: {
     refreshFromSettings(): void {
@@ -165,19 +149,6 @@ export const useDecisionRecallStore = defineStore('acu-v2-decision-recall', {
       const saved = persistOrRollback_ACU(snapshot);
       this.refreshFromSettings();
       return saved;
-    },
-    /** OpenRouter 的决策模型列表（公开接口）；硅基流动与 AIHubMix 用内置列表。 */
-    async loadModels(): Promise<void> {
-      if (this.settings.engine === 'local' || this.settings.provider !== 'openrouter' || this.modelsLoading) return;
-      this.modelsLoading = true;
-      try {
-        this.openrouterModels = await fetchDecisionModels_ACU();
-      } catch (error: any) {
-        logError_ACU('[ACU-V2] load decision recall models failed', error);
-        useToastStore().warning(`读取决策模型列表失败（${error?.message || '未知错误'}），可稍后重试；当前所选模型不受影响。`);
-      } finally {
-        this.modelsLoading = false;
-      }
     },
     setTestInput(value: string): void {
       this.testInput = String(value ?? '');

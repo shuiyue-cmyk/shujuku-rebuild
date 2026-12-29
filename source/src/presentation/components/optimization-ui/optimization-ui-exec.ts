@@ -315,6 +315,12 @@ import {
       hideOptimizationProgressToast_ACU();
       return 'cancelled';
     }
+    if (outcome.kind === 'cancelled') {
+      hideOptimizationOverlay_ACU();
+      hideOptimizationProgressToast_ACU();
+      logDebug_ACU('[正文优化] 替换前判定已取消（预设变更、删除或用户取消），本楼不再处理');
+      return 'cancelled';
+    }
     if (outcome.kind === 'disabled') return 'continue';
     if (outcome.kind === 'error') {
       logError_ACU('[正文优化] 替换前判定失败，照常替换:', outcome.message);

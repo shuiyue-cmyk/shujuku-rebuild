@@ -256,28 +256,37 @@ describe('ContentReplacePage', () => {
     expect(document.querySelector('.ub-cr__output')?.textContent || '').toContain('优化完成：1 处建议');
     app.unmount();
   });
-  it('替换前判定：开启后拉取决策模型列表，填 key 后可用测试文本试判', async () => {
-    const fetchMock = vi.fn(async (url: string) => (url.includes('/models') ? {
-      ok: true,
-      status: 200,
-      json: async () => ({ data: [{ id: 'typesafe/jev-1.13', name: 'TypeSafe: Jev 1.13', architecture: { output_modalities: ['decisions'] }, pricing: { prompt: '0.00000004' } }] }),
-    } : {
+  it('替换前判定：选择决策预设后显示摘要，测试判定发往所选预设接口（支持免密自定义）', async () => {
+    const fetchMock = vi.fn(async (_url: string) => ({
       ok: true,
       status: 200,
       json: async () => ({ answers: { quality: { type: 'choice', choice: '不好', probabilities: { 好: 0.3, 不好: 0.7 } } } }),
     }));
     vi.stubGlobal('fetch', fetchMock);
     const { app, settings } = await mountContentReplacePage();
+    settings.decisionApiPresets = [
+      { id: 'dp_local', name: '本地免密', provider: 'custom', customUrl: 'http://127.0.0.1:8080/v1/systemone', apiKey: '', model: 'local-j' },
+    ];
+    settings.decisionApiPresetsMigrationVersion = 1;
+    const { useApiPresetStore } = await import('../../src/presentation-v2/stores/api-preset-store');
+    useApiPresetStore().refreshFromSettings();
+    await tick();
 
     const section = document.getElementById('cr-decision')!;
     section.querySelector<HTMLElement>('[role="switch"], input[type="checkbox"], button[aria-label="启用替换前判定"]')!.click();
     await tick();
     expect(settings.contentOptimizationSettings.decisionGate.enabled).toBe(true);
-    expect(fetchMock.mock.calls.some(call => String(call[0]).includes('output_modalities=decisions'))).toBe(true);
+    expect(section.querySelector('input[type="password"]')).toBeNull();
+    expect(section.textContent).not.toContain('跟随当前聊天');
 
-    const key = section.querySelector<HTMLInputElement>('input[type="password"]')!;
-    key.value = 'sk-or-test';
-    key.dispatchEvent(new Event('change', { bubbles: true }));
+    const select = section.querySelector<HTMLSelectElement>('select[aria-label="决策模型预设"]')!;
+    select.value = 'dp_local';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(settings.contentOptimizationSettings.decisionGate.decisionPresetId).toBe('dp_local');
+    expect(section.textContent).toContain('自定义');
+    expect(section.textContent).toContain('local-j');
+
     const textarea = document.querySelector<HTMLTextAreaElement>('#cr-test textarea')!;
     textarea.value = '这是一段足够长的测试正文。';
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
@@ -286,50 +295,9 @@ describe('ContentReplacePage', () => {
     await tick();
     await tick();
 
-    expect(settings.contentOptimizationSettings.decisionGate.apiKey).toBe('sk-or-test');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe('http://127.0.0.1:8080/v1/systemone');
     expect(document.querySelector('.ub-cr__output')?.textContent || '').toContain('不会替换');
-    app.unmount();
-  });
-  it('替换前判定：切到硅基流动后填它的 key 与模型，测试判定发往硅基流动', async () => {
-    const fetchMock = vi.fn(async (_url: string) => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ answers: { quality: { type: 'choice', choice: '好', probabilities: { 好: 0.9, 不好: 0.1 } } } }),
-    }));
-    vi.stubGlobal('fetch', fetchMock);
-    const { app, settings } = await mountContentReplacePage();
-
-    const section = document.getElementById('cr-decision')!;
-    const provider = section.querySelector<HTMLSelectElement>('select[aria-label="判定服务"]')!;
-    provider.value = 'siliconflow';
-    provider.dispatchEvent(new Event('change', { bubbles: true }));
-    await tick();
-    expect(settings.contentOptimizationSettings.decisionGate.provider).toBe('siliconflow');
-    expect(section.textContent).toContain('硅基流动（中国） Key');
-    expect(section.textContent).toContain('何时开始收费');
-
-    const model = section.querySelector<HTMLSelectElement>('select[aria-label="决策模型"]')!;
-    expect(Array.from(model.options).map(option => option.value)).toEqual(['SemIf', 'diffusiongemma', 'Kev-4B']);
-    model.value = 'diffusiongemma';
-    model.dispatchEvent(new Event('change', { bubbles: true }));
-    const key = section.querySelector<HTMLInputElement>('input[type="password"]')!;
-    key.value = 'sk-sf-test';
-    key.dispatchEvent(new Event('change', { bubbles: true }));
-    await tick();
-    expect(settings.contentOptimizationSettings.decisionGate).toMatchObject({
-      siliconflowApiKey: 'sk-sf-test', siliconflowModel: 'diffusiongemma', apiKey: '',
-    });
-
-    const textarea = document.querySelector<HTMLTextAreaElement>('#cr-test textarea')!;
-    textarea.value = '这是一段足够长的测试正文。';
-    textarea.dispatchEvent(new Event('input', { bubbles: true }));
-    await tick();
-    btn('测试决策判定')!.click();
-    await tick();
-    await tick();
-
-    expect(fetchMock.mock.calls.some(call => String(call[0]) === 'https://api.siliconflow.cn/v1/systemone')).toBe(true);
-    expect(fetchMock.mock.calls.some(call => String(call[0]).includes('openrouter'))).toBe(false);
     app.unmount();
   });
 });

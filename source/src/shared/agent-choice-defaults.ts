@@ -1,14 +1,9 @@
 /**
  * shared/agent-choice-defaults.ts — 世界书 Agent「决策模型」引擎的默认参数与常量（纯数据，无循环依赖）。
  *
- * 与纪要召回（decisionRecallSettings）及正文替换判定（decisionGate）完全独立，
- * 各服务商的地址、密钥与模型各自保存。
+ * 连接信息统一引用隔离档案内的决策模型 API 预设（decisionPresetId），本结构只保存业务参数。
  */
-import { DEFAULT_DECISION_MODEL_ACU, DEFAULT_SILICONFLOW_DECISION_MODEL_ACU } from './decision-gate-defaults';
-import {
-  DEFAULT_AIHUBMIX_DECISION_MODEL_ACU,
-  type DecisionRecallProvider_ACU,
-} from './decision-recall-defaults';
+import type { DecisionRecallProvider_ACU } from './decision-recall-defaults';
 
 export type AgentChoiceProvider_ACU = DecisionRecallProvider_ACU;
 
@@ -33,16 +28,7 @@ export const AGENT_CHOICE_LIMITS_ACU = {
 } as const;
 
 export interface AgentChoiceSettings_ACU {
-  provider: AgentChoiceProvider_ACU;
-  customUrl: string;
-  customApiKey: string;
-  customModel: string;
-  openrouterApiKey: string;
-  openrouterModel: string;
-  siliconflowApiKey: string;
-  siliconflowModel: string;
-  aihubmixApiKey: string;
-  aihubmixModel: string;
+  decisionPresetId: string;
   batchSize: number;
   concurrency: number;
   threshold: number;
@@ -55,16 +41,7 @@ export interface AgentChoiceSettings_ACU {
 
 export function buildDefaultAgentChoiceSettings_ACU(): AgentChoiceSettings_ACU {
   return {
-    provider: 'custom',
-    customUrl: '',
-    customApiKey: '',
-    customModel: '',
-    openrouterApiKey: '',
-    openrouterModel: DEFAULT_DECISION_MODEL_ACU,
-    siliconflowApiKey: '',
-    siliconflowModel: DEFAULT_SILICONFLOW_DECISION_MODEL_ACU,
-    aihubmixApiKey: '',
-    aihubmixModel: DEFAULT_AIHUBMIX_DECISION_MODEL_ACU,
+    decisionPresetId: '',
     batchSize: AGENT_CHOICE_DEFAULT_BATCH_SIZE_ACU,
     concurrency: AGENT_CHOICE_DEFAULT_CONCURRENCY_ACU,
     threshold: AGENT_CHOICE_DEFAULT_THRESHOLD_ACU,

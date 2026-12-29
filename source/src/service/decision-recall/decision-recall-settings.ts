@@ -1,13 +1,10 @@
 /**
- * service/decision-recall/decision-recall-settings.ts — 决策召回设置的规整与接口选择。
+ * service/decision-recall/decision-recall-settings.ts — 决策召回设置的规整与预设解析。
  *
- * 与正文替换的「替换前判定」完全独立：自定义接口与三家预设的地址、Key 与模型各存各的，切换服务商不丢另一家的设置。
+ * 连接信息统一引用隔离档案内的决策模型 API 预设（decisionPresetId）；
+ * 本地算法模式不解析决策连接。
  */
-import { assertSafeHttpEndpoint_ACU } from '../../shared/utils';
-import { DECISION_API_URL_ACU, SILICONFLOW_DECISION_API_URL_ACU } from '../optimization/decision-gate';
-import { DEFAULT_DECISION_MODEL_ACU, DEFAULT_SILICONFLOW_DECISION_MODEL_ACU } from '../../shared/decision-gate-defaults';
 import {
-  AIHUBMIX_DECISION_API_URL_ACU,
   DECISION_RECALL_BATCH_SIZE_ACU,
   DECISION_RECALL_CONTEXT_AI_FLOORS_ACU,
   DECISION_RECALL_MAX_CONTEXT_AI_FLOORS_ACU,
@@ -19,14 +16,17 @@ import {
   DECISION_RECALL_MAX_COUNT_ACU,
   DECISION_RECALL_PROVIDER_LABELS_ACU,
   DECISION_RECALL_MAX_RETRIES_LIMIT_ACU,
-  DEFAULT_AIHUBMIX_DECISION_MODEL_ACU,
   DEFAULT_DECISION_RECALL_COUNT_ACU,
   DEFAULT_DECISION_RECALL_DIRECTIVE_ACU,
   DEFAULT_DECISION_RECALL_MAX_RETRIES_ACU,
   type DecisionRecallMode_ACU,
-  type DecisionRecallProvider_ACU,
   type DecisionRecallScoringContent_ACU,
 } from '../../shared/decision-recall-defaults';
+import {
+  resolveDecisionPresetForFeature_ACU,
+  type DecisionPresetResolutionStatus_ACU,
+  type DecisionPresetProvider_ACU,
+} from '../settings/decision-api-preset-service';
 
 export interface DecisionRecallSettings_ACU {
   /** 总开关（仪表盘进阶开关）；关着时两种用法都不生效。 */
@@ -36,17 +36,8 @@ export interface DecisionRecallSettings_ACU {
   mode: DecisionRecallMode_ACU;
   /** 剧情推进页的「由决策召回执行 recall 任务」开关；关着时剧情推进照常调模型召回。 */
   replacePlotRecallTasks: boolean;
-  provider: DecisionRecallProvider_ACU;
-  /** 自定义接口：完整的决策接口地址、Key（不需要鉴权的接口可留空）与模型名。 */
-  customUrl: string;
-  customApiKey: string;
-  customModel: string;
-  openrouterApiKey: string;
-  openrouterModel: string;
-  siliconflowApiKey: string;
-  siliconflowModel: string;
-  aihubmixApiKey: string;
-  aihubmixModel: string;
+  /** 引用的决策模型 API 预设稳定标识（决策模型模式使用）。 */
+  decisionPresetId: string;
   /** 打分选出几条（另固定带最新 5 条）。 */
   recallCount: number;
   /** 打分时参考最近几楼 AI 回复（0–10，0 表示只看用户输入）。 */
@@ -66,8 +57,6 @@ export interface DecisionRecallSettings_ACU {
 
 export { DECISION_RECALL_PROVIDER_LABELS_ACU };
 
-const PROVIDERS_ACU = Object.keys(DECISION_RECALL_PROVIDER_LABELS_ACU) as DecisionRecallProvider_ACU[];
-
 /** 空串 / null 视为没填，回到默认值；Number 会把它们当成 0。 */
 function readInteger_ACU(value: unknown, fallback: number, min: number, max: number): number {
   if (value === null || value === undefined || String(value).trim() === '') return fallback;
@@ -86,16 +75,7 @@ export function normalizeDecisionRecallSettings_ACU(raw: unknown): DecisionRecal
     localFixedCount: readInteger_ACU(source.localFixedCount, 5, 0, 5),
     mode: source.mode === 'plot_task' ? 'plot_task' : 'standalone',
     replacePlotRecallTasks: source.replacePlotRecallTasks === true,
-    provider: PROVIDERS_ACU.includes(source.provider) ? source.provider : 'custom',
-    customUrl: text(source.customUrl),
-    customApiKey: text(source.customApiKey),
-    customModel: text(source.customModel),
-    openrouterApiKey: text(source.openrouterApiKey),
-    openrouterModel: text(source.openrouterModel) || DEFAULT_DECISION_MODEL_ACU,
-    siliconflowApiKey: text(source.siliconflowApiKey),
-    siliconflowModel: text(source.siliconflowModel) || DEFAULT_SILICONFLOW_DECISION_MODEL_ACU,
-    aihubmixApiKey: text(source.aihubmixApiKey),
-    aihubmixModel: text(source.aihubmixModel) || DEFAULT_AIHUBMIX_DECISION_MODEL_ACU,
+    decisionPresetId: text(source.decisionPresetId),
     recallCount: readInteger_ACU(source.recallCount, DEFAULT_DECISION_RECALL_COUNT_ACU, 1, DECISION_RECALL_MAX_COUNT_ACU),
     contextAiFloors: readInteger_ACU(source.contextAiFloors, DECISION_RECALL_CONTEXT_AI_FLOORS_ACU, 0, DECISION_RECALL_MAX_CONTEXT_AI_FLOORS_ACU),
     batchSize: readInteger_ACU(source.batchSize, DECISION_RECALL_BATCH_SIZE_ACU, 1, DECISION_RECALL_MAX_BATCH_SIZE_ACU),
@@ -108,38 +88,40 @@ export function normalizeDecisionRecallSettings_ACU(raw: unknown): DecisionRecal
 }
 
 export interface DecisionRecallEndpoint_ACU {
+  status: DecisionPresetResolutionStatus_ACU;
+  presetId: string;
+  presetName: string;
+  provider: DecisionPresetProvider_ACU;
   label: string;
   url: string;
   apiKey: string;
   model: string;
-  /** 还没填好的一项（「接口地址」「模型名」「Key」）；填好了是空串。没填好时不打分，只带固定的最新几条。 */
+  version: number;
+  /** 还没填好的一项（「决策模型预设」「接口地址」「模型名」「Key」）；填好了是空串。 */
   missing: string;
   endpointError?: string;
+  message: string;
+  isLegacyFallback?: boolean;
 }
 
-/** 当前所选服务商的接口地址、Key 与模型。自定义接口的 Key 可留空（本地或不需要鉴权的接口）。 */
+/** 从统一决策预设库解析当前召回连接。 */
 export function resolveDecisionRecallEndpoint_ACU(settings: DecisionRecallSettings_ACU): DecisionRecallEndpoint_ACU {
-  const label = DECISION_RECALL_PROVIDER_LABELS_ACU[settings.provider];
-  const preset = (url: string, apiKey: string, model: string) => ({ label, url, apiKey, model, missing: apiKey ? '' : 'Key' });
-  if (settings.provider === 'custom') {
-    const url = settings.customUrl.trim();
-    let endpointError: string | undefined;
-    if (url) {
-      try {
-        if (!/^https?:\/\//i.test(url)) throw new Error('请输入完整的 HTTP 或 HTTPS 接口地址。');
-        assertSafeHttpEndpoint_ACU(url);
-        const { username, password } = new URL(url);
-        if (username || password) throw new Error('请把密钥填写在 Key 栏。');
-      } catch (error) {
-        endpointError = error instanceof Error ? error.message : '接口地址无法使用。';
-      }
-    }
-    const missing = !url || endpointError ? '接口地址' : (!settings.customModel ? '模型名' : '');
-    return { label, url, apiKey: settings.customApiKey, model: settings.customModel, missing, ...(endpointError ? { endpointError } : {}) };
-  }
-  if (settings.provider === 'openrouter') return preset(DECISION_API_URL_ACU, settings.openrouterApiKey, settings.openrouterModel);
-  if (settings.provider === 'aihubmix') return preset(AIHUBMIX_DECISION_API_URL_ACU, settings.aihubmixApiKey, settings.aihubmixModel);
-  return preset(SILICONFLOW_DECISION_API_URL_ACU, settings.siliconflowApiKey, settings.siliconflowModel);
+  const resolved = resolveDecisionPresetForFeature_ACU('decisionRecall', settings.decisionPresetId);
+  return {
+    status: resolved.status,
+    presetId: resolved.presetId,
+    presetName: resolved.presetName,
+    provider: resolved.provider,
+    label: resolved.label,
+    url: resolved.url,
+    apiKey: resolved.apiKey,
+    model: resolved.model,
+    version: resolved.version,
+    missing: resolved.missing,
+    ...(resolved.endpointError ? { endpointError: resolved.endpointError } : {}),
+    message: resolved.message,
+    ...(resolved.isLegacyFallback ? { isLegacyFallback: true } : {}),
+  };
 }
 
 /** 单独召回生效中：发送前由决策召回占用剧情推进的规划位，剧情推进暂停。 */

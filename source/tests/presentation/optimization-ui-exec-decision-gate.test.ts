@@ -84,10 +84,20 @@ vi.mock('../../src/presentation/dom-utils', () => ({
 }));
 vi.mock('../../src/service/runtime/state-manager', () => ({
   currentChatFileIdentifier_ACU: 'chat-test',
-  settings_ACU: { contentOptimizationSettings: {} },
+  settings_ACU: {
+    dataIsolationCode: '',
+    decisionApiPresets: [
+      { id: 'dp_or', name: 'OR', provider: 'openrouter', apiKey: 'sk-or-test', model: '~typesafe/jev-latest' },
+      { id: 'dp_sf', name: 'SF', provider: 'siliconflow', apiKey: 'sk-sf', model: 'SemIf' },
+      { id: 'dp_local', name: 'Local', provider: 'custom', customUrl: 'http://127.0.0.1:8080/v1/systemone', apiKey: '', model: 'local-m' },
+    ],
+    decisionApiPresetsMigrationVersion: 1,
+    contentOptimizationSettings: {},
+  },
 }));
 vi.mock('../../src/shared/html-helpers', () => ({ escapeHtml_ACU: (value: any) => String(value) }));
-vi.mock('../../src/shared/utils', () => ({
+vi.mock('../../src/shared/utils', async importOriginal => ({
+  ...(await importOriginal<any>()),
   logDebug_ACU: h.logDebug,
   logError_ACU: h.logError,
 }));
@@ -142,7 +152,7 @@ function useSettings(overrides: Record<string, any> = {}) {
     extractRules: [],
     excludeTags: '',
     excludeRules: [],
-    decisionGate: { enabled: true, apiKey: 'sk-or-test' },
+    decisionGate: { enabled: true, decisionPresetId: 'dp_or' },
     ...overrides,
   };
 }
@@ -208,15 +218,15 @@ describe('替换前判定（executeContentOptimization_ACU）', () => {
     expect(h.toast).not.toHaveBeenCalledWith('info', expect.stringContaining('不替换'));
   });
 
-  it('选硅基流动：填了它的 key 就判定；只填了 OpenRouter 的 key 视同未开启，不闪「正在判定」', async () => {
+  it('绑定免密合法自定义预设时照常参与判定；未绑定或预设缺失视同未开启，不闪「正在判定」', async () => {
     h.judge.mockResolvedValue({ kind: 'decided', replace: true, choice: '好', goodProbability: 0.9, model: 'm' });
-    useSettings({ decisionGate: { enabled: true, provider: 'siliconflow', siliconflowApiKey: 'sk-sf' } });
+    useSettings({ decisionGate: { enabled: true, decisionPresetId: 'dp_local' } });
     await executeContentOptimization_ACU(1);
     expect(h.judge).toHaveBeenCalledTimes(1);
 
     h.judge.mockClear();
     h.showOverlay.mockClear();
-    useSettings({ decisionGate: { enabled: true, provider: 'siliconflow', apiKey: 'sk-or-test' } });
+    useSettings({ decisionGate: { enabled: true, decisionPresetId: 'missing' } });
     await executeContentOptimization_ACU(1);
     expect(h.judge).not.toHaveBeenCalled();
     expect(h.showOverlay).not.toHaveBeenCalledWith(expect.stringContaining('判定'));
@@ -301,13 +311,22 @@ describe('替换前判定（executeContentOptimization_ACU）', () => {
     expect(onCancelled).toHaveBeenCalledTimes(1);
   });
 
-  it('开了判定但没填 key：不闪「正在判定」，直接替换', async () => {
-    useSettings({ decisionGate: { enabled: true, apiKey: '' } });
+  it('开了判定但未选择预设：不闪「正在判定」，直接替换', async () => {
+    useSettings({ decisionGate: { enabled: true, decisionPresetId: '' } });
 
     await executeContentOptimization_ACU(1);
 
     expect(h.judge).not.toHaveBeenCalled();
     expect(h.showOverlay).not.toHaveBeenCalledWith(expect.stringContaining('判定'));
     expect(h.perform).toHaveBeenCalledTimes(1);
+  });
+
+  it('判定返回 cancelled（预设变更/删除/取消）：停止本楼处理，不触发自动替换', async () => {
+    h.judge.mockResolvedValue({ kind: 'cancelled' });
+    const onCancelled = vi.fn();
+    expect(await executeContentOptimization_ACU(1, { onCancelled })).toBe(false);
+    expect(onCancelled).toHaveBeenCalledTimes(1);
+    expect(h.perform).not.toHaveBeenCalled();
+    expect(h.toast).not.toHaveBeenCalled();
   });
 });

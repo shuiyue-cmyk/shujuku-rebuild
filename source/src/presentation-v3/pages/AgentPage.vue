@@ -43,74 +43,13 @@
         />
       </UbRow>
       <template v-else-if="choiceSettings">
-        <UbCallout v-if="choiceEndpoint?.endpointError" kind="warning">
-          {{ choiceEndpoint.endpointError }}
-        </UbCallout>
-        <UbCallout v-else-if="choiceEndpoint?.missing" kind="warning">
-          尚未填写 {{ choiceEndpoint.label }} {{ choiceEndpoint.missing }}，发起测试或正式决策前请补全。
-        </UbCallout>
-        <UbRow :label="copy.choiceSettings.providerLabel" :hint="copy.choiceSettings.description">
-          <UbSelect
-            :options="choiceProviderOptions"
-            :model-value="choiceSettings.provider"
-            aria-label="决策模型服务商"
-            @update:model-value="onChoiceProviderChange"
-          />
-        </UbRow>
-        <UbRow
-          v-if="choiceSettings.provider === 'custom'"
-          :label="copy.choiceSettings.customUrlLabel"
-          :hint="copy.choiceSettings.customUrlHint"
-          stack
-        >
-          <UbInput
-            :model-value="choiceSettings.customUrl"
-            :placeholder="copy.choiceSettings.customUrlPlaceholder"
-            autocomplete="off"
-            aria-label="决策模型接口地址"
-            @change="onChoiceSettingChange({ customUrl: String($event) })"
-          />
-        </UbRow>
-        <UbRow
-          :key="`choice-key-${choiceSettings.provider}`"
-          :label="copy.choiceSettings.keyLabel(choiceEndpoint?.label || '')"
-          :hint="choiceSettings.provider === 'custom' ? copy.choiceSettings.customKeyHint : copy.choiceSettings.keyHint"
-          stack
-        >
-          <UbInput
-            type="password"
-            :model-value="choiceEndpoint?.apiKey || ''"
-            autocomplete="off"
-            :aria-label="copy.choiceSettings.keyLabel(choiceEndpoint?.label || '')"
-            @change="onChoiceKeyChange(String($event))"
-          />
-        </UbRow>
-        <UbRow :label="copy.choiceSettings.modelLabel" :hint="copy.choiceSettings.modelHint" stack>
-          <UbInput
-            :key="`choice-model-${choiceSettings.provider}`"
-            :model-value="choiceEndpoint?.model || ''"
-            :placeholder="copy.choiceSettings.modelPlaceholder"
-            autocomplete="off"
-            aria-label="决策模型名称"
-            @change="onChoiceModelChange(String($event))"
-          />
-          <div v-if="choiceSettings.provider !== 'custom'" class="ub-agent__picker">
-            <UbSelect
-              :options="choiceModelOptions"
-              :model-value="choiceEndpoint?.model || ''"
-              placeholder="从常用模型里选"
-              aria-label="常用决策模型"
-              @update:model-value="onChoiceModelChange(String($event))"
-            />
-            <UbButton
-              v-if="choiceSettings.provider === 'openrouter'"
-              size="sm"
-              icon="fa-solid fa-rotate"
-              :disabled="agentControl.choiceModelsLoading?.value"
-              @click="agentControl.loadChoiceModels?.()"
-            >刷新</UbButton>
-          </div>
-        </UbRow>
+        <DecisionPresetSelector
+          feature="agentChoice"
+          :model-value="choiceSettings.decisionPresetId"
+          hint="仅「决策引擎 = 决策模型」时使用；多个功能可共用同一预设，也可各自绑定。"
+          unavailable-suffix="发起测试或正式决策前请先选择可用的决策模型预设；不会自动切换为传统大语言模型。"
+          @update:model-value="onChoicePresetChange"
+        />
       </template>
       <UbRow :label="copy.apiPresets.skillLabel" :hint="copy.apiPresets.skillHint" :flagged="agentStale">
         <UbSelect
@@ -358,15 +297,13 @@ import { useWorldbookSelector } from '../../presentation-v2/composables/useWorld
 import { plotCopy } from '../../presentation-v2/copy/plot-copy';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
 import type { AgentDecisionEngine_ACU, AgentWorldbookControlMode_ACU } from '../../shared/models/agent-worldbook-model';
-import { AGENT_CHOICE_PROVIDER_LABELS_ACU } from '../../service/agent/agent-choice-settings';
-import type { AgentChoiceProvider_ACU, AgentChoiceSettings_ACU } from '../../shared/agent-choice-defaults';
 import AgentAdvancedSheet from '../parts/AgentAdvancedSheet.vue';
+import DecisionPresetSelector from '../parts/DecisionPresetSelector.vue';
 import WorldbookEntries from '../parts/WorldbookEntries.vue';
 import WorldbookSourcePicker from '../parts/WorldbookSourcePicker.vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
-import UbInput from '../ui/UbInput.vue';
 import UbPage from '../ui/UbPage.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
@@ -424,19 +361,11 @@ const decisionEngineOptions = [
   { value: 'decision', label: copy.decisionEngine.options.decision },
 ];
 
-const choiceProviderOptions = (Object.entries(AGENT_CHOICE_PROVIDER_LABELS_ACU) as Array<[AgentChoiceProvider_ACU, string]>)
-  .map(([value, label]) => ({ value, label }));
-
 const activeDecisionEngine = computed<AgentDecisionEngine_ACU>(() =>
   agentControl.decisionEngine?.value === 'decision' ? 'decision' : 'llm',
 );
 const isChoiceEngine = computed(() => activeDecisionEngine.value === 'decision');
 const choiceSettings = computed(() => agentControl.choiceSettings?.value ?? null);
-const choiceEndpoint = computed(() => agentControl.choiceEndpoint?.value ?? null);
-const choiceModelOptions = computed(() => (agentControl.choiceModels?.value ?? []).map(m => ({
-  value: m.id,
-  label: m.free ? `${m.name}（免费）` : m.name,
-})));
 const previewEstimate = computed(() => agentControl.previewEstimate?.value ?? null);
 const previewResult = computed(() => agentControl.previewResult?.value ?? null);
 const previewBusy = computed(() => agentControl.previewBusy?.value === true);
@@ -487,28 +416,8 @@ async function onDecisionEngineChange(value: string): Promise<void> {
   await agentControl.setDecisionEngine?.(value === 'decision' ? 'decision' : 'llm');
 }
 
-function onChoiceSettingChange(patch: Partial<AgentChoiceSettings_ACU>): void {
-  agentControl.updateChoiceSettings?.(patch);
-}
-
-function onChoiceProviderChange(value: string): void {
-  onChoiceSettingChange({ provider: value as AgentChoiceProvider_ACU });
-}
-
-function onChoiceKeyChange(value: string): void {
-  const provider = choiceSettings.value?.provider;
-  if (provider === 'custom') onChoiceSettingChange({ customApiKey: value });
-  else if (provider === 'openrouter') onChoiceSettingChange({ openrouterApiKey: value });
-  else if (provider === 'siliconflow') onChoiceSettingChange({ siliconflowApiKey: value });
-  else if (provider === 'aihubmix') onChoiceSettingChange({ aihubmixApiKey: value });
-}
-
-function onChoiceModelChange(value: string): void {
-  const provider = choiceSettings.value?.provider;
-  if (provider === 'custom') onChoiceSettingChange({ customModel: value });
-  else if (provider === 'openrouter') onChoiceSettingChange({ openrouterModel: value });
-  else if (provider === 'siliconflow') onChoiceSettingChange({ siliconflowModel: value });
-  else if (provider === 'aihubmix') onChoiceSettingChange({ aihubmixModel: value });
+function onChoicePresetChange(presetId: string): void {
+  agentControl.updateChoiceSettings?.({ decisionPresetId: presetId });
 }
 
 function stageLabel(stage: string, taskId?: string): string {

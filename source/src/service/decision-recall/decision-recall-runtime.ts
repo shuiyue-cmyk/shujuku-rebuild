@@ -12,6 +12,10 @@ import {
   DECISION_RECALL_TOTAL_TIMEOUT_MS_ACU,
 } from '../../shared/decision-recall-defaults';
 import {
+  acquireDecisionRequestScope_ACU,
+  buildDecisionAuthHeaders_ACU,
+} from '../settings/decision-api-preset-service';
+import {
   normalizeDecisionRecallSettings_ACU,
   resolveDecisionRecallEndpoint_ACU,
   type DecisionRecallSettings_ACU,
@@ -200,12 +204,10 @@ async function collectAndScoreDecisionRecall_ACU(
   if (runSignal.aborted) return stoppedBeforeScoring();
   const candidateCodes = collectIndexedCodes_ACU(indexContent, loaded.rows);
   const plan = planDecisionRecall_ACU(loaded.rows, { candidateCodes, recallCount: settings.recallCount });
-  const endpoint = resolveDecisionRecallEndpoint_ACU(settings);
-  const base = {
+  const baseBase = {
     fixed: plan.fixed,
     candidateCount: plan.pool.length,
     candidateSource: candidateCodes ? 'crossfire_index' as const : 'all_rows' as const,
-    providerLabel: endpoint.label,
     judgeRuns: settings.judgeRuns,
     failedRunCount: 0,
     worldbookChars: 0,
@@ -213,30 +215,37 @@ async function collectAndScoreDecisionRecall_ACU(
 
   if (!plan.needsScoring) {
     return {
-      status: 'ok', ...base, selected: pickDecisionRecallRows_ACU(plan.fixed, plan.pool.map(row => ({ row, score: 0 })), plan.pool.length),
+      status: 'ok', ...baseBase, providerLabel: '', selected: pickDecisionRecallRows_ACU(plan.fixed, plan.pool.map(row => ({ row, score: 0 })), plan.pool.length),
       scored: [], batchCount: 0, failedBatchCount: 0, unscoredCount: 0, missingKey: false, errors: [],
     };
   }
-  if (endpoint.missing) {
+  const endpoint = resolveDecisionRecallEndpoint_ACU(settings);
+  const base = {
+    ...baseBase,
+    providerLabel: endpoint.presetName || endpoint.label || '决策模型预设',
+  };
+  if (endpoint.status !== 'ok') {
     return {
       status: 'ok', ...base, selected: [...plan.fixed], scored: [], batchCount: 0, failedBatchCount: 0,
       unscoredCount: plan.pool.length, missingKey: true, missingField: endpoint.missing,
-      errors: endpoint.endpointError ? [endpoint.endpointError] : [],
+      errors: endpoint.message ? [endpoint.message] : (endpoint.endpointError ? [endpoint.endpointError] : []),
     };
   }
 
+  const requestScope = acquireDecisionRequestScope_ACU('decisionRecall', endpoint.presetId, runSignal);
+  try {
   // 确定要打分才读世界书；绿灯条目的关键词按发给决策模型的前文与本轮输入触发
   const aiFloors = collectDecisionRecallAiFloors_ACU(sources.loadChat(), settings.contextAiFloors);
   let worldbookContent = '';
   try {
     const scanText = [...aiFloors, options.userInput].join('\n');
     // 宿主的世界书读取可能一直等待。终止只结束本轮的等待，迟到结果由本轮丢弃。
-    worldbookContent = await runWithAbortSignal_ACU(runSignal, () => sources.loadWorldbookContent(scanText, runSignal));
+    worldbookContent = await runWithAbortSignal_ACU(requestScope.signal, () => sources.loadWorldbookContent(scanText, requestScope.signal));
   } catch (error) {
-    if (isAborted()) return { status: 'aborted' };
-    if (!runSignal.aborted) logWarn_ACU('[决策召回] 读取附加世界书失败，本次继续召回。');
+    if (isAborted() || !requestScope.isCurrent()) return { status: 'aborted' };
+    if (!requestScope.signal.aborted) logWarn_ACU('[决策召回] 读取附加世界书失败，本次继续召回。');
   }
-  if (runSignal.aborted) return stoppedBeforeScoring();
+  if (requestScope.signal.aborted || !requestScope.isCurrent()) return isAborted() || !requestScope.isCurrent() ? { status: 'aborted' } : stoppedBeforeScoring();
   const worldbook = String(worldbookContent || '').trim();
   const state = buildDecisionRecallState_ACU({ aiFloors, userInput: options.userInput, worldbook });
   const groups = chunkDecisionRecallRows_ACU(plan.pool, settings.batchSize);
@@ -249,15 +258,13 @@ async function collectAndScoreDecisionRecall_ACU(
     const rows = groups[groupIndex];
     const body = groupBodies[groupIndex] ??= JSON.stringify(buildDecisionRecallBatchBody_ACU(endpoint.model, state, rows, settings.scoringContent));
     const outcome = await runWithDeadline_ACU<GroupRequestOutcome_ACU>(
-      { timeoutMs: deps.timeoutMs ?? DECISION_RECALL_TIMEOUT_MS_ACU, signal: runSignal },
+      { timeoutMs: deps.timeoutMs ?? DECISION_RECALL_TIMEOUT_MS_ACU, signal: requestScope.signal },
       async requestSignal => {
         const response = await fetchImpl(endpoint.url, {
           method: 'POST',
           redirect: 'error',
           credentials: 'omit',
-          headers: apiKey
-            ? { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }
-            : { 'Content-Type': 'application/json' },
+          headers: buildDecisionAuthHeaders_ACU(apiKey),
           body,
           signal: requestSignal,
         });
@@ -282,19 +289,19 @@ async function collectAndScoreDecisionRecall_ACU(
   const scoreGroup = async (groupIndex: number): Promise<GroupOutcome_ACU> => {
     let lastError = '';
     for (let attempt = 0; attempt <= settings.maxRetries; attempt++) {
-      if (isAborted()) return { kind: 'aborted' };
-      if (runSignal.aborted) return { kind: 'failed', error: getStopError() };
+      if (isAborted() || !requestScope.isCurrent()) return { kind: 'aborted' };
+      if (requestScope.signal.aborted) return { kind: 'failed', error: getStopError() };
       const outcome = await requestGroup(groupIndex);
-      if (isAborted()) return { kind: 'aborted' };
+      if (isAborted() || !requestScope.isCurrent()) return { kind: 'aborted' };
       if (outcome.scores && outcome.scores.size > 0) return { kind: 'scored', scores: outcome.scores };
-      if (runSignal.aborted) return { kind: 'failed', error: getStopError() };
+      if (requestScope.signal.aborted) return { kind: 'failed', error: getStopError() };
       lastError = outcome.error || '决策模型没有给出任何打分';
       if (outcome.fatal) {
         stopWith(lastError);
         break;
       }
       if (outcome.retryable === false) break;
-      if (attempt < settings.maxRetries) await sleep(retryDelayMs_ACU(attempt, outcome.rateLimited === true), runSignal);
+      if (attempt < settings.maxRetries) await sleep(retryDelayMs_ACU(attempt, outcome.rateLimited === true), requestScope.signal);
     }
     return { kind: 'failed', error: lastError };
   };
@@ -305,13 +312,13 @@ async function collectAndScoreDecisionRecall_ACU(
   const outcomes: GroupOutcome_ACU[] = new Array(units.length);
   let nextUnit = 0;
   const worker = async () => {
-    while (nextUnit < units.length && !isAborted()) {
+    while (nextUnit < units.length && !isAborted() && requestScope.isCurrent()) {
       const index = nextUnit++;
       outcomes[index] = await scoreGroup(units[index]);
     }
   };
   await Promise.all(Array.from({ length: Math.min(settings.concurrency, units.length) }, worker));
-  if (isAborted() || outcomes.some(outcome => outcome?.kind === 'aborted')) return { status: 'aborted' };
+  if (isAborted() || !requestScope.isCurrent() || outcomes.some(outcome => outcome?.kind === 'aborted')) return { status: 'aborted' };
 
   const scored: DecisionRecallScoredEntry_ACU[] = [];
   const errors: string[] = [];
@@ -360,12 +367,20 @@ async function collectAndScoreDecisionRecall_ACU(
     scored, batchCount: groups.length, failedBatchCount, failedRunCount, unscoredCount, missingKey: false, errors,
     worldbookChars: worldbook.length,
   };
+  } finally {
+    requestScope.release();
+  }
 }
 
 /** 打分有失败或没填 Key 时的提示；全部正常时返回空串。单独召回与替换剧情推进任务共用。 */
 export function describeDecisionRecallWarning_ACU(result: DecisionRecallRunResult_ACU): string {
   if (result.status !== 'ok') return '';
-  if (result.missingKey) return `决策召回还没填 ${result.providerLabel} ${result.missingField || 'Key'}，本次只带上最新 ${result.fixed.length} 条纪要。`;
+  if (result.missingKey) {
+    if (Array.isArray(result.errors) && result.errors.length > 0) {
+      return `决策召回暂不可用（${result.errors[0]}），本次只带上最新 ${result.fixed.length} 条纪要。`;
+    }
+    return `决策召回还没填 ${result.providerLabel} ${result.missingField || 'Key'}，本次只带上最新 ${result.fixed.length} 条纪要。`;
+  }
   if (result.batchCount > 0 && result.failedBatchCount >= result.batchCount) {
     return `决策召回全部 ${result.batchCount} 组打分都失败了，本次只带上最新 ${result.fixed.length} 条纪要。`;
   }

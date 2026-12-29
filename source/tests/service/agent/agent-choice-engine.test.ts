@@ -7,17 +7,28 @@ const mocks = vi.hoisted(() => ({
   resolveScopeBooks: vi.fn(async () => [] as string[]),
   isRecallTask: vi.fn(() => false),
   settings: {
+    dataIsolationCode: '',
+    decisionApiPresets: [
+      {
+        id: 'dp_local',
+        name: '本地决策',
+        provider: 'custom',
+        customUrl: 'http://127.0.0.1:8080/v1/systemone',
+        apiKey: '',
+        model: 'local-choice',
+      },
+      {
+        id: 'dp_secret',
+        name: '带密决策',
+        provider: 'custom',
+        customUrl: 'http://127.0.0.1:8080/v1/systemone',
+        apiKey: 'secret-123',
+        model: 'm',
+      },
+    ],
+    decisionApiPresetsMigrationVersion: 1,
     agentChoiceSettings: {
-      provider: 'custom',
-      customUrl: 'http://127.0.0.1:8080/v1/systemone',
-      customApiKey: '',
-      customModel: 'local-choice',
-      openrouterApiKey: '',
-      openrouterModel: 'or-m',
-      siliconflowApiKey: '',
-      siliconflowModel: 'sf-m',
-      aihubmixApiKey: '',
-      aihubmixModel: 'ah-m',
+      decisionPresetId: 'dp_local',
       batchSize: 20,
       concurrency: 3,
       threshold: 3.5,
@@ -205,7 +216,7 @@ describe('agent-choice-engine & mutual exclusion routing', () => {
       enabledTasks: tasks,
       executionMode: 'sequential',
       requireCompleteDecision: true,
-    }, { fetch: fetchImpl, settings: { ...buildDefaultAgentChoiceSettings_ACU(), provider: 'custom', customUrl: 'http://127.0.0.1:8080/v1/systemone', customModel: 'local-m' } });
+    }, { fetch: fetchImpl, settings: { ...buildDefaultAgentChoiceSettings_ACU(), decisionPresetId: 'dp_local' } });
 
     expect(result.active).toBe(true);
     expect(diagnostics.totalRequests).toBe(8);
@@ -228,7 +239,7 @@ describe('agent-choice-engine & mutual exclusion routing', () => {
       enabledTasks: tasks,
       executionMode: 'sequential',
       requireCompleteDecision: true,
-    }, { fetch: fetchImpl, settings: { ...buildDefaultAgentChoiceSettings_ACU(), provider: 'custom', customUrl: 'http://127.0.0.1:8080/v1/systemone', customModel: 'local-m' } });
+    }, { fetch: fetchImpl, settings: { ...buildDefaultAgentChoiceSettings_ACU(), decisionPresetId: 'dp_local' } });
     expect(res2.diagnostics.totalRequests).toBe(7);
   });
 
@@ -260,7 +271,7 @@ describe('agent-choice-engine & mutual exclusion routing', () => {
       enabledTasks: [],
       executionMode: 'concurrent',
       requireCompleteDecision: true,
-    }, { fetch: fetchImpl, sleep: async () => undefined, settings: { ...buildDefaultAgentChoiceSettings_ACU(), provider: 'custom', customUrl: 'http://127.0.0.1:8080/v1/systemone', customModel: 'local-m', maxRetries: 1 } });
+    }, { fetch: fetchImpl, sleep: async () => undefined, settings: { ...buildDefaultAgentChoiceSettings_ACU(), decisionPresetId: 'dp_local', maxRetries: 1 } });
 
     expect(sentSizes).toEqual([3, 1]);
     expect(result.finalGenerationGreenlights.map(r => r.uid)).toEqual([0, 2]);
@@ -283,7 +294,7 @@ describe('agent-choice-engine & mutual exclusion routing', () => {
         ],
       },
     });
-    const baseSettings = { ...buildDefaultAgentChoiceSettings_ACU(), provider: 'custom' as const, customUrl: 'http://127.0.0.1:8080/v1/systemone', customModel: 'm', maxRetries: 1 };
+    const baseSettings = { ...buildDefaultAgentChoiceSettings_ACU(), decisionPresetId: 'dp_local', maxRetries: 1 };
 
     // pending 被排除 + 空响应体重试后返回 empty_agent_response
     const emptyFetch = vi.fn(async (_url: string, init: any) => {
@@ -317,7 +328,7 @@ describe('agent-choice-engine & mutual exclusion routing', () => {
       enabledTasks: [],
       executionMode: 'concurrent',
       requireCompleteDecision: true,
-    }, { fetch: authFetch, settings: { ...baseSettings, customApiKey: 'secret-123' } })).rejects.toThrow('choice_http_401');
+    }, { fetch: authFetch, settings: { ...baseSettings, decisionPresetId: 'dp_secret' } })).rejects.toThrow('choice_http_401');
     expect(authFetch).toHaveBeenCalledTimes(1);
 
     // 依赖无效抛错

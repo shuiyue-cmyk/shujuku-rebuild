@@ -45,6 +45,7 @@ export interface AgentSelectionPreviewEstimate_ACU {
   breakdown?: AgentChoiceRequestEstimate_ACU;
   endpointMissing?: string;
   endpointError?: string;
+  endpointMessage?: string;
 }
 
 export interface AgentSelectionPreviewResult_ACU {
@@ -161,6 +162,7 @@ export async function estimateAgentSelectionPreview_ACU(params: {
       breakdown,
       ...(endpoint.missing ? { endpointMissing: endpoint.missing } : {}),
       ...(endpoint.endpointError ? { endpointError: endpoint.endpointError } : {}),
+      ...(endpoint.message ? { endpointMessage: endpoint.message } : {}),
     };
   }
 

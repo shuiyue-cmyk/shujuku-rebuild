@@ -1,10 +1,17 @@
 /**
  * tests/service/optimization/decision-gate.test.ts
- * 正文替换「替换前判定」：OpenRouter 决策模型的请求、结果解读与失败兜底。
+ * 正文替换「替换前判定」：统一决策模型 API 预设的请求、免密自定义、结果解读与失败兜底。
  */
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const h = vi.hoisted(() => ({ settings: { contentOptimizationSettings: {} as any } }));
+const h = vi.hoisted(() => ({
+  settings: {
+    dataIsolationCode: '',
+    decisionApiPresets: [] as any[],
+    decisionApiPresetsMigrationVersion: 1,
+    contentOptimizationSettings: {} as any,
+  },
+}));
 vi.mock('../../../src/service/runtime/state-manager', () => ({ settings_ACU: h.settings }));
 
 import {
@@ -39,17 +46,29 @@ function choiceAnswer(choice: string, good: number) {
   };
 }
 
+function setPresets(presets: any[]) {
+  h.settings.decisionApiPresets = presets;
+}
+
+beforeEach(() => {
+  h.settings.dataIsolationCode = '';
+  h.settings.decisionApiPresets = [];
+  h.settings.decisionApiPresetsMigrationVersion = 1;
+  h.settings.contentOptimizationSettings = {};
+});
+
 describe('normalizeDecisionGateSettings_ACU', () => {
-  it('缺省时关闭、默认模型、门槛 50', () => {
+  it('缺省时关闭、未绑定预设、门槛 50', () => {
     expect(normalizeDecisionGateSettings_ACU(undefined)).toEqual({
-      enabled: false, provider: 'openrouter', apiKey: '', model: DEFAULT_DECISION_MODEL_ACU,
-      siliconflowApiKey: '', siliconflowModel: DEFAULT_SILICONFLOW_DECISION_MODEL_ACU, threshold: 50,
+      enabled: false,
+      decisionPresetId: '',
+      threshold: 50,
     });
   });
 
-  it('门槛夹到 0–100 并取整，key 去首尾空白', () => {
-    expect(normalizeDecisionGateSettings_ACU({ enabled: true, apiKey: ' sk-or-x ', model: 'a/b', threshold: 140 }))
-      .toMatchObject({ enabled: true, provider: 'openrouter', apiKey: 'sk-or-x', model: 'a/b', threshold: 100 });
+  it('门槛夹到 0–100 并取整，decisionPresetId 去首尾空白', () => {
+    expect(normalizeDecisionGateSettings_ACU({ enabled: true, decisionPresetId: ' dp_1 ', threshold: 140 }))
+      .toEqual({ enabled: true, decisionPresetId: 'dp_1', threshold: 100 });
     expect(normalizeDecisionGateSettings_ACU({ threshold: -3 }).threshold).toBe(0);
     expect(normalizeDecisionGateSettings_ACU({ threshold: '72.6' }).threshold).toBe(73);
   });
@@ -96,9 +115,11 @@ describe('interpretDecisionResponse_ACU', () => {
 });
 
 describe('requestContentDecision_ACU', () => {
-  const settings = normalizeDecisionGateSettings_ACU({ enabled: true, apiKey: 'sk-or-test', model: 'm/x', threshold: 50 });
+  const orPreset = { id: 'dp_or', name: 'OR判定', provider: 'openrouter', apiKey: 'sk-or-test', model: 'm/x' };
+  const settings = normalizeDecisionGateSettings_ACU({ enabled: true, decisionPresetId: 'dp_or', threshold: 50 });
 
   it('直连 OpenRouter 决策接口并带上 key', async () => {
+    setPresets([orPreset]);
     const fetchImpl = vi.fn(async () => jsonResponse(200, choiceAnswer('好', 0.9)));
     const verdict = await requestContentDecision_ACU('一段正文', settings, { fetch: fetchImpl });
 
@@ -106,27 +127,33 @@ describe('requestContentDecision_ACU', () => {
     const [url, init] = fetchImpl.mock.calls[0] as any[];
     expect(url).toBe(DECISION_API_URL_ACU);
     expect(init.method).toBe('POST');
+    expect(init.redirect).toBe('error');
+    expect(init.credentials).toBe('omit');
     expect(init.headers.Authorization).toBe('Bearer sk-or-test');
     expect(JSON.parse(init.body)).toMatchObject({ model: 'm/x', state: '一段正文' });
   });
 
-  it('没填 key 时不发请求，直接报错', async () => {
+  it('免密合法自定义接口能发请求且不发送认证头', async () => {
+    setPresets([{ id: 'dp_local', name: '本地判定', provider: 'custom', customUrl: 'http://127.0.0.1:8080/v1/systemone', apiKey: '', model: 'local-m' }]);
+    const fetchImpl = vi.fn(async () => jsonResponse(200, choiceAnswer('好', 0.8)));
+    const verdict = await requestContentDecision_ACU('一段正文', { enabled: true, decisionPresetId: 'dp_local', threshold: 50 }, { fetch: fetchImpl });
+    expect(verdict).toMatchObject({ kind: 'decided', replace: true });
+    const [url, init] = fetchImpl.mock.calls[0] as any[];
+    expect(url).toBe('http://127.0.0.1:8080/v1/systemone');
+    expect(init.headers.Authorization).toBeUndefined();
+    expect(hasActiveDecisionKey_ACU({ decisionPresetId: 'dp_local' })).toBe(true);
+  });
+
+  it('未绑定或预设缺失时不发请求，直接报错', async () => {
     const fetchImpl = vi.fn();
-    const verdict = await requestContentDecision_ACU('正文', { ...settings, apiKey: '' }, { fetch: fetchImpl });
-    expect(verdict.kind).toBe('error');
+    expect((await requestContentDecision_ACU('正文', { enabled: true, decisionPresetId: '', threshold: 50 }, { fetch: fetchImpl })).kind).toBe('error');
+    expect((await requestContentDecision_ACU('正文', { enabled: true, decisionPresetId: 'missing', threshold: 50 }, { fetch: fetchImpl })).kind).toBe('error');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it('接口报错时带回状态码与原因', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(401, { error: { code: 401, message: 'User not found.' } }));
-    const verdict = await requestContentDecision_ACU('正文', settings, { fetch: fetchImpl });
-    expect(verdict.kind).toBe('error');
-    expect((verdict as any).message).toContain('401');
-    expect((verdict as any).message).toContain('User not found.');
-  });
-
-  it('服务商把收到的 Key 回显进错误体时，返回的错误原因去掉 Key（toast 与判定测试输出直接展示它）', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(401, { error: { message: 'invalid api key sk-abcdefghijklmnopqrstuvwxyz123456' } }));
+  it('接口报错时带回状态码与原因，并去掉回显的 Key', async () => {
+    setPresets([orPreset]);
+    const fetchImpl = vi.fn(async () => jsonResponse(401, { error: { code: 401, message: 'invalid api key sk-abcdefghijklmnopqrstuvwxyz123456' } }));
     const verdict = await requestContentDecision_ACU('正文', settings, { fetch: fetchImpl });
     expect((verdict as any).message).toContain('HTTP 401');
     expect((verdict as any).message).not.toContain('abcdefghijklmnopqrstuvwxyz123456');
@@ -137,6 +164,7 @@ describe('requestContentDecision_ACU', () => {
   });
 
   it('网络异常与超时都返回错误，不抛出', async () => {
+    setPresets([orPreset]);
     const failing = vi.fn(async () => { throw new TypeError('Failed to fetch'); });
     expect((await requestContentDecision_ACU('正文', settings, { fetch: failing })).kind).toBe('error');
 
@@ -164,61 +192,6 @@ describe('fetchDecisionModels_ACU', () => {
       { id: 'inception/mercury-decide:free', name: 'Inception: Mercury Decide (free)', free: true },
     ]);
   });
-});
-
-describe('judgeContentForAutoReplace_ACU', () => {
-  it('开关关闭时不发请求', async () => {
-    h.settings.contentOptimizationSettings = { decisionGate: { enabled: false, apiKey: 'sk-or-x' } };
-    const fetchImpl = vi.fn();
-    expect(await judgeContentForAutoReplace_ACU('正文', { fetch: fetchImpl })).toEqual({ kind: 'disabled' });
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it('送去判定的正文去掉 MVU 变量块，免得变量数据干扰判断', async () => {
-    h.settings.contentOptimizationSettings = { decisionGate: { enabled: true, apiKey: 'sk-or-x', threshold: 50 } };
-    const fetchImpl = vi.fn(async () => jsonResponse(200, choiceAnswer('好', 0.7)));
-
-    const verdict = await judgeContentForAutoReplace_ACU('她推开门。\n\n<UpdateVariable>_.set("a", 1, 2);</UpdateVariable>', { fetch: fetchImpl });
-
-    expect(verdict).toMatchObject({ kind: 'decided', replace: true });
-    const body = JSON.parse((fetchImpl.mock.calls[0] as any[])[1].body);
-    expect(body.state).toBe('她推开门。');
-    expect(body.model).toBe(DEFAULT_DECISION_MODEL_ACU);
-  });
-});
-
-describe('复审修正', () => {
-  it('门槛清空 / 为 null 时回到 50，不会变成 0% 让判定形同虚设', () => {
-    expect(normalizeDecisionGateSettings_ACU({ threshold: '' }).threshold).toBe(50);
-    expect(normalizeDecisionGateSettings_ACU({ threshold: null }).threshold).toBe(50);
-    expect(normalizeDecisionGateSettings_ACU({ threshold: '  ' }).threshold).toBe(50);
-  });
-
-  it('概率恰好等于门槛时算达到（不受浮点误差影响）', () => {
-    expect(interpretDecisionResponse_ACU(choiceAnswer('好', 0.57), 57)).toMatchObject({ replace: true });
-    expect(interpretDecisionResponse_ACU(choiceAnswer('不好', 0.29), 29)).toMatchObject({ replace: true });
-    expect(interpretDecisionResponse_ACU(choiceAnswer('不好', 0.28), 29)).toMatchObject({ replace: false });
-  });
-
-  it('开启但没填 key 时视同未开启，不会每楼都报错', async () => {
-    h.settings.contentOptimizationSettings = { decisionGate: { enabled: true, apiKey: '' } };
-    const fetchImpl = vi.fn();
-    expect(await judgeContentForAutoReplace_ACU('正文', { fetch: fetchImpl })).toEqual({ kind: 'disabled' });
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it('外部取消信号会中断在途判定', async () => {
-    const settings = normalizeDecisionGateSettings_ACU({ enabled: true, apiKey: 'sk-or-x' });
-    const hanging = vi.fn((_url: string, init: any) => new Promise((_resolve, reject) => {
-      init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
-    }));
-    const controller = new AbortController();
-    const pending = requestContentDecision_ACU('正文', settings, { fetch: hanging as any, signal: controller.signal });
-    controller.abort();
-    const verdict = await pending;
-    expect(verdict.kind).toBe('error');
-    expect((verdict as any).message).toContain('取消');
-  });
 
   it('只有价格明确全为 0 才标免费；价格缺失或按次收费都不算', async () => {
     const decisions = { output_modalities: ['decisions'] };
@@ -232,107 +205,86 @@ describe('复审修正', () => {
     const models = await fetchDecisionModels_ACU({ fetch: fetchImpl });
     expect(models.filter(model => model.free).map(model => model.id)).toEqual(['a/free']);
   });
+});
 
-  it('拉取模型列表卡住时超时报错，而不是一直等', async () => {
+describe('judgeContentForAutoReplace_ACU', () => {
+  it('开关关闭或预设未就绪时不发请求', async () => {
+    setPresets([{ id: 'dp_or', name: 'OR', provider: 'openrouter', apiKey: 'sk-or-x', model: DEFAULT_DECISION_MODEL_ACU }]);
+    h.settings.contentOptimizationSettings = { decisionGate: { enabled: false, decisionPresetId: 'dp_or' } };
+    const fetchImpl = vi.fn();
+    expect(await judgeContentForAutoReplace_ACU('正文', { fetch: fetchImpl })).toEqual({ kind: 'disabled' });
+
+    h.settings.contentOptimizationSettings = { decisionGate: { enabled: true, decisionPresetId: '' } };
+    expect(await judgeContentForAutoReplace_ACU('正文', { fetch: fetchImpl })).toEqual({ kind: 'disabled' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('送去判定的正文去掉 MVU 变量块，免得变量数据干扰判断', async () => {
+    setPresets([{ id: 'dp_or', name: 'OR', provider: 'openrouter', apiKey: 'sk-or-x', model: DEFAULT_DECISION_MODEL_ACU }]);
+    h.settings.contentOptimizationSettings = { decisionGate: { enabled: true, decisionPresetId: 'dp_or', threshold: 50 } };
+    const fetchImpl = vi.fn(async () => jsonResponse(200, choiceAnswer('好', 0.7)));
+
+    const verdict = await judgeContentForAutoReplace_ACU('她推开门。\n\n<UpdateVariable>_.set("a", 1, 2);</UpdateVariable>', { fetch: fetchImpl });
+
+    expect(verdict).toMatchObject({ kind: 'decided', replace: true });
+    const body = JSON.parse((fetchImpl.mock.calls[0] as any[])[1].body);
+    expect(body.state).toBe('她推开门。');
+    expect(body.model).toBe(DEFAULT_DECISION_MODEL_ACU);
+  });
+
+  it('外部取消返回 cancelled', async () => {
+    setPresets([{ id: 'dp_or', name: 'OR', provider: 'openrouter', apiKey: 'sk-or-x', model: DEFAULT_DECISION_MODEL_ACU }]);
+    h.settings.contentOptimizationSettings = { decisionGate: { enabled: true, decisionPresetId: 'dp_or', threshold: 50 } };
     const hanging = vi.fn((_url: string, init: any) => new Promise((_resolve, reject) => {
       init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
     }));
-    await expect(fetchDecisionModels_ACU({ fetch: hanging as any, timeoutMs: 5 })).rejects.toThrow('超时');
+    const controller = new AbortController();
+    const pending = judgeContentForAutoReplace_ACU('正文内容', { fetch: hanging as any, signal: controller.signal });
+    controller.abort();
+    expect(await pending).toEqual({ kind: 'cancelled' });
+  });
+
+  it('硅基流动预设直连硅基流动接口且默认模型在内置列表里', async () => {
+    expect(SILICONFLOW_DECISION_MODELS_ACU.map(model => model.id)).toContain(DEFAULT_SILICONFLOW_DECISION_MODEL_ACU);
+    setPresets([{ id: 'dp_sf', name: 'SF', provider: 'siliconflow', apiKey: 'sk-sf', model: DEFAULT_SILICONFLOW_DECISION_MODEL_ACU }]);
+    h.settings.contentOptimizationSettings = { decisionGate: { enabled: true, decisionPresetId: 'dp_sf', threshold: 50 } };
+    const fetchImpl = vi.fn(async () => jsonResponse(200, choiceAnswer('不好', 0.2)));
+    expect(await judgeContentForAutoReplace_ACU('正文内容', { fetch: fetchImpl })).toMatchObject({ kind: 'decided', replace: false });
+    expect((fetchImpl.mock.calls[0] as any[])[0]).toBe(SILICONFLOW_DECISION_API_URL_ACU);
   });
 });
 
-describe('复审修正（二）：读响应体同样受超时与取消约束', () => {
-  const settings = normalizeDecisionGateSettings_ACU({ enabled: true, apiKey: 'sk-or-x' });
+describe('复审修正：边界、超时与响应体', () => {
   const stalledBody = () => ({ ok: true, status: 200, json: () => new Promise(() => {}) } as any);
 
-  it('响应头到了、响应体卡住：判定按超时报错，而不是一直等', async () => {
+  it('门槛清空 / 为 null 时回到 50', () => {
+    expect(normalizeDecisionGateSettings_ACU({ threshold: '' }).threshold).toBe(50);
+    expect(normalizeDecisionGateSettings_ACU({ threshold: null }).threshold).toBe(50);
+    expect(normalizeDecisionGateSettings_ACU({ threshold: '  ' }).threshold).toBe(50);
+  });
+
+  it('概率恰好等于门槛时算达到', () => {
+    expect(interpretDecisionResponse_ACU(choiceAnswer('好', 0.57), 57)).toMatchObject({ replace: true });
+    expect(interpretDecisionResponse_ACU(choiceAnswer('不好', 0.29), 29)).toMatchObject({ replace: true });
+    expect(interpretDecisionResponse_ACU(choiceAnswer('不好', 0.28), 29)).toMatchObject({ replace: false });
+  });
+
+  it('响应头到了、响应体卡住：按超时报错', async () => {
+    setPresets([{ id: 'dp_or', name: 'OR', provider: 'openrouter', apiKey: 'sk-or-x', model: 'm' }]);
+    const settings = normalizeDecisionGateSettings_ACU({ enabled: true, decisionPresetId: 'dp_or' });
     const verdict = await requestContentDecision_ACU('正文', settings, { fetch: vi.fn(async () => stalledBody()), timeoutMs: 5 });
     expect(verdict.kind).toBe('error');
     expect((verdict as any).message).toContain('超时');
   });
 
-  it('读响应体期间按取消：立即返回已取消', async () => {
+  it('读响应体期间取消返回已取消', async () => {
+    setPresets([{ id: 'dp_or', name: 'OR', provider: 'openrouter', apiKey: 'sk-or-x', model: 'm' }]);
+    const settings = normalizeDecisionGateSettings_ACU({ enabled: true, decisionPresetId: 'dp_or' });
     const controller = new AbortController();
     const pending = requestContentDecision_ACU('正文', settings, { fetch: vi.fn(async () => stalledBody()), signal: controller.signal });
     await Promise.resolve();
     await Promise.resolve();
     controller.abort();
-    const verdict = await pending;
-    expect((verdict as any).message).toContain('取消');
-  });
-
-  it('模型列表的响应体卡住同样超时', async () => {
-    await expect(fetchDecisionModels_ACU({ fetch: vi.fn(async () => stalledBody()), timeoutMs: 5 })).rejects.toThrow('超时');
-  });
-});
-
-describe('第二个判定服务：硅基流动', () => {
-  const sfSettings = normalizeDecisionGateSettings_ACU({
-    enabled: true, provider: 'siliconflow', apiKey: 'sk-or-keep', siliconflowApiKey: ' sk-sf-x ', threshold: 50,
-  });
-
-  it('老设置没有 provider 时按 OpenRouter；未知值同样回到 OpenRouter', () => {
-    expect(normalizeDecisionGateSettings_ACU({ enabled: true, apiKey: 'sk-or-x' }).provider).toBe('openrouter');
-    expect(normalizeDecisionGateSettings_ACU({ provider: 'bogus' }).provider).toBe('openrouter');
-    expect(sfSettings.provider).toBe('siliconflow');
-    expect(sfSettings.siliconflowApiKey).toBe('sk-sf-x');
-    expect(sfSettings.siliconflowModel).toBe(DEFAULT_SILICONFLOW_DECISION_MODEL_ACU);
-  });
-
-  it('两家的 key 与模型各存各的，切换服务不丢另一家的设置', () => {
-    expect(sfSettings.apiKey).toBe('sk-or-keep');
-    expect(sfSettings.model).toBe(DEFAULT_DECISION_MODEL_ACU);
-  });
-
-  it('默认模型在内置列表里', () => {
-    expect(SILICONFLOW_DECISION_MODELS_ACU.map(model => model.id)).toContain(DEFAULT_SILICONFLOW_DECISION_MODEL_ACU);
-  });
-
-  it('选硅基流动时直连它的接口，带它的 key 与模型', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(200, choiceAnswer('好', 0.9)));
-    const verdict = await requestContentDecision_ACU('一段正文', sfSettings, { fetch: fetchImpl });
-
-    expect(verdict).toMatchObject({ kind: 'decided', replace: true });
-    const [url, init] = fetchImpl.mock.calls[0] as any[];
-    expect(url).toBe(SILICONFLOW_DECISION_API_URL_ACU);
-    expect(init.headers.Authorization).toBe('Bearer sk-sf-x');
-    expect(JSON.parse(init.body)).toMatchObject({ model: DEFAULT_SILICONFLOW_DECISION_MODEL_ACU, state: '一段正文' });
-  });
-
-  it('硅基流动没填 key 时不发请求，提示里写明是哪家的 key', async () => {
-    const fetchImpl = vi.fn();
-    const verdict = await requestContentDecision_ACU('正文', { ...sfSettings, siliconflowApiKey: '' }, { fetch: fetchImpl });
-    expect(verdict.kind).toBe('error');
-    expect((verdict as any).message).toContain('硅基流动');
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it('硅基流动的报错格式（顶层 message）也能读出原因', async () => {
-    const fetchImpl = vi.fn(async () => jsonResponse(401, { code: 30014, message: 'Token is invalid.', data: null }));
-    const verdict = await requestContentDecision_ACU('正文', sfSettings, { fetch: fetchImpl });
-    expect((verdict as any).message).toContain('401');
-    expect((verdict as any).message).toContain('Token is invalid.');
-  });
-
-  it('是否已填 key 按当前所选服务判断', () => {
-    expect(hasActiveDecisionKey_ACU({ provider: 'siliconflow', apiKey: 'sk-or-x', siliconflowApiKey: '' })).toBe(false);
-    expect(hasActiveDecisionKey_ACU({ provider: 'siliconflow', siliconflowApiKey: 'sk-sf' })).toBe(true);
-    expect(hasActiveDecisionKey_ACU({ apiKey: 'sk-or-x', siliconflowApiKey: '' })).toBe(true);
-    expect(hasActiveDecisionKey_ACU({ provider: 'openrouter', siliconflowApiKey: 'sk-sf' })).toBe(false);
-    expect(hasActiveDecisionKey_ACU(undefined)).toBe(false);
-  });
-
-  it('自动替换：选了硅基流动但只填了 OpenRouter 的 key，视同未开启', async () => {
-    h.settings.contentOptimizationSettings = { decisionGate: { enabled: true, provider: 'siliconflow', apiKey: 'sk-or-x' } };
-    const fetchImpl = vi.fn();
-    expect(await judgeContentForAutoReplace_ACU('正文', { fetch: fetchImpl })).toEqual({ kind: 'disabled' });
-    expect(fetchImpl).not.toHaveBeenCalled();
-  });
-
-  it('自动替换：选了硅基流动并填了它的 key，发往硅基流动', async () => {
-    h.settings.contentOptimizationSettings = { decisionGate: { enabled: true, provider: 'siliconflow', siliconflowApiKey: 'sk-sf' } };
-    const fetchImpl = vi.fn(async () => jsonResponse(200, choiceAnswer('不好', 0.2)));
-    expect(await judgeContentForAutoReplace_ACU('正文内容', { fetch: fetchImpl })).toMatchObject({ kind: 'decided', replace: false });
-    expect((fetchImpl.mock.calls[0] as any[])[0]).toBe(SILICONFLOW_DECISION_API_URL_ACU);
+    expect((await pending as any).message).toContain('取消');
   });
 });

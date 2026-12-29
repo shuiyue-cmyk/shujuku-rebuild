@@ -1,43 +1,199 @@
 <template>
   <div class="ub-api">
+    <UbCallout v-if="store.decisionMigrationWarning" kind="warning">
+      {{ store.decisionMigrationWarning.reason }}
+    </UbCallout>
+    <UbCallout v-if="store.decisionMigrationSummary && store.decisionMigrationSummary.sharedGroups.length" kind="info">
+      旧决策配置已迁移，以下功能将共用同一决策预设：{{ store.decisionMigrationSummary.sharedGroups.map(g => `${g.features.join('、')} → 「${g.presetName}」`).join('；') }}
+    </UbCallout>
+
     <UbSection
       :id="`${idPrefix}-preset`"
       title="当前 API 预设"
-      description="数据库各功能默认用这里选中的预设。星标 = 新聊天默认使用的预设。"
+      description="数据库各功能默认用这里选中的普通预设。星标 = 新聊天默认使用的普通预设。决策预设仅供世界书 Agent、纪要召回和替换前判定选用。"
       icon="fa-solid fa-plug"
     >
       <div class="ub-api__picker">
         <UbPresetPicker
           title="选择 API 预设"
-          :items="presetItems"
-          :model-value="formMode === 'create' ? '' : store.activePresetName"
-          :default-name="store.defaultApiPresetName"
-          :disabled="!store.hasPresets"
-          :placeholder="formMode === 'create' ? '新建中（未保存）' : '未选择 API 预设'"
-          @update:model-value="selectPreset"
-          @set-default="store.setDefaultPreset($event)"
+          :items="combinedPresetItems"
+          :model-value="pickerModelValue"
+          :default-name="store.defaultApiPresetName ? normalItemValue(store.defaultApiPresetName) : ''"
+          :disabled="!store.hasAnyPresets"
+          :placeholder="pickerPlaceholder"
+          @update:model-value="onPickPresetItem"
+          @set-default="onSetDefaultItem"
         />
         <UbIconButton icon="fa-solid fa-plus" variant="solid" title="新建预设" @click="startCreateDraft" />
         <UbIconButton
           icon="fa-solid fa-trash-can"
           variant="danger"
-          title="删除当前预设"
-          :disabled="!store.activePreset"
-          @click="store.activePreset && deletePreset(store.activePreset.name)"
+          :title="isDecisionFormActive ? '删除当前决策预设' : '删除当前预设'"
+          :disabled="!canDeleteCurrent"
+          @click="onDeleteCurrent"
         />
       </div>
       <div v-if="formMode === 'empty'" class="ub-api__empty">
         <UbCallout kind="warning">暂无可用 API 预设，请新建并设为当前或全局默认。</UbCallout>
       </div>
-      <div v-else-if="formMode === 'create'" class="ub-api__empty">
+      <div v-else-if="formMode === 'create' && !isDecisionFormActive" class="ub-api__empty">
         <UbCallout kind="info">正在新建预设：填好下面的连接信息后保存，会自动切换为当前聊天使用。</UbCallout>
+      </div>
+      <div v-else-if="isDecisionFormActive" class="ub-api__empty ub-api__stack-sm">
+        <p class="ub-api__active-hint">
+          当前聊天仍使用：<strong>{{ store.activePresetName || '未绑定普通预设' }}</strong>
+        </p>
+        <UbCallout v-if="saveAsNewMode" kind="info">
+          已切换类型，本次将<strong>另存为新决策预设</strong>，原普通预设及其引用保持不变；密钥不会自动复制。
+        </UbCallout>
+        <UbCallout v-else-if="activeDecisionUsages.length" kind="info">
+          正在使用此预设：{{ activeDecisionUsages.map(u => `${u.label}${u.enabled ? '' : '（当前已关闭）'}`).join('、') }}
+        </UbCallout>
+        <UbCallout v-else-if="formMode === 'edit'" kind="info">
+          此决策预设尚未被功能绑定。可在「世界书 Agent」「纪要召回」或「正文替换 → 替换前判定」中选择使用。
+        </UbCallout>
+      </div>
+      <div v-else-if="saveAsNewMode && !isDecisionFormActive" class="ub-api__empty">
+        <UbCallout kind="info">
+          已切换类型，本次将<strong>另存为新普通预设</strong>，原决策预设及其引用保持不变；密钥不会自动复制。
+        </UbCallout>
       </div>
     </UbSection>
 
-    <form v-if="formMode !== 'empty'" class="ub-api__form" novalidate @submit.prevent="saveActiveDraft">
+    <!-- 决策模型预设表单 -->
+    <form v-if="formMode !== 'empty' && isDecisionFormActive" class="ub-api__form" novalidate @submit.prevent="saveActiveDraft">
+      <UbSection :id="`${idPrefix}-connection`" title="决策连接" icon="fa-solid fa-scale-balanced">
+        <UbRow label="预设名称" stack>
+          <UbInput v-model="decisionDraft.name" autocomplete="off" aria-label="预设名称" />
+        </UbRow>
+        <UbRow
+          label="决策模型"
+          hint="勾选后保存为独立的决策模型预设，供世界书 Agent、纪要召回与替换前判定共用，不会改变当前聊天模型。"
+        >
+          <label class="ub-api__checkbox">
+            <input
+              type="checkbox"
+              :checked="activeKind === 'decision'"
+              aria-label="决策模型"
+              @change="onToggleDecisionKind(($event.target as HTMLInputElement).checked)"
+            />
+            <span>决策模型</span>
+          </label>
+        </UbRow>
+        <UbRow label="服务商" :hint="decisionProviderHint">
+          <UbSelect
+            :options="decisionProviderOptions"
+            :model-value="decisionDraft.provider"
+            aria-label="决策服务商"
+            @update:model-value="onDecisionProviderChange($event)"
+          />
+        </UbRow>
+        <UbRow
+          v-if="decisionDraft.provider === 'custom'"
+          label="决策接口地址"
+          hint="填写完整的 HTTP 或 HTTPS 决策接口地址（例如 https://example.com/v1/systemone），不会追加聊天路径。"
+          stack
+        >
+          <UbInput
+            v-model="decisionDraft.customUrl"
+            placeholder="https://example.com/v1/systemone"
+            autocomplete="off"
+            aria-label="决策接口地址"
+          />
+        </UbRow>
+        <UbRow
+          v-else
+          label="决策接口地址"
+          hint="固定使用项目内置的决策接口地址。"
+          stack
+        >
+          <UbInput
+            :model-value="fixedDecisionUrl"
+            disabled
+            aria-label="决策接口地址"
+          />
+        </UbRow>
+        <UbRow
+          label="API 密钥"
+          :hint="decisionDraft.provider === 'custom' ? '本地或无需鉴权的自定义服务可以留空（不发送认证头）。' : '只保存在当前隔离档案的决策预设中。'"
+          stack
+        >
+          <UbInput v-model="decisionDraft.apiKey" type="password" autocomplete="off" aria-label="API 密钥" />
+        </UbRow>
+        <UbRow label="模型名" stack>
+          <div class="ub-api__model">
+            <UbInput
+              v-model="decisionDraft.model"
+              :placeholder="decisionModelPlaceholder"
+              autocomplete="off"
+              aria-label="模型名"
+            />
+            <UbButton
+              v-if="decisionDraft.provider === 'openrouter'"
+              :busy="store.decisionModelLoadStatus === 'loading'"
+              icon="fa-solid fa-cloud-arrow-down"
+              @click="loadDecisionModels"
+            >加载模型</UbButton>
+          </div>
+          <UbSelect
+            v-if="decisionModelSelectOptions.length"
+            :options="decisionModelSelectOptions"
+            :model-value="decisionDraft.model"
+            placeholder="从常用决策模型中选择"
+            aria-label="决策模型列表"
+            @update:model-value="decisionDraft.model = $event"
+          />
+          <p v-if="store.decisionModelLoadStatus === 'error'" class="ub-api__error">{{ store.decisionModelLoadError }}</p>
+        </UbRow>
+        <UbRow label="测试连接">
+          <template #hint>
+            发送一道固定、不含任何用户数据的选择题，验证接口返回题号与合法答案。可能产生少量计费；测试不会保存或绑定预设。
+            <span v-if="decisionTestResult" class="ub-api__test-result" :class="decisionTestResult.ok ? 'is-ok' : 'is-error'" role="status">
+              <template v-if="decisionTestResult.ok">
+                连接成功（{{ formatElapsed(decisionTestResult.elapsedMs) }}）<template v-if="decisionTestResult.choice">：返回「{{ decisionTestResult.choice }}」</template><template v-if="decisionTestResult.model"> · {{ decisionTestResult.model }}</template>
+              </template>
+              <template v-else>
+                连接失败<template v-if="decisionTestResult.elapsedMs">（{{ formatElapsed(decisionTestResult.elapsedMs) }}）</template>：{{ decisionTestResult.error }}
+              </template>
+            </span>
+          </template>
+          <UbButton :busy="decisionTesting" icon="fa-solid fa-plug-circle-check" @click="testDecisionConnectionForActive">测试连接</UbButton>
+        </UbRow>
+      </UbSection>
+
+      <div class="ub-api__savebar" :class="{ 'is-dirty': draftDirty || !!draftError }">
+        <p class="ub-api__savebar-text" :class="{ 'is-error': !!draftError }">
+          <template v-if="draftError">{{ draftError }}</template>
+          <template v-else-if="saveAsNewMode">将另存为新决策预设</template>
+          <template v-else-if="draftDirty">有未保存的修改</template>
+          <template v-else>已是最新</template>
+        </p>
+        <UbButton variant="ghost" :disabled="!draftDirty && !saveAsNewMode" @click="discardActiveDraft">放弃修改</UbButton>
+        <UbButton variant="primary" native-type="submit" icon="fa-solid fa-floppy-disk" :disabled="!draftDirty && !saveAsNewMode">
+          {{ saveAsNewMode ? '另存为新决策预设' : '保存决策预设' }}
+        </UbButton>
+      </div>
+    </form>
+
+    <!-- 普通预设表单（原有能力保持不变） -->
+    <form v-else-if="formMode !== 'empty'" class="ub-api__form" novalidate @submit.prevent="saveActiveDraft">
       <UbSection :id="`${idPrefix}-connection`" title="连接" icon="fa-solid fa-link">
         <UbRow label="预设名称" stack>
           <UbInput v-model="draft.name" autocomplete="off" aria-label="预设名称" />
+        </UbRow>
+        <UbRow
+          label="决策模型"
+          hint="勾选后保存为独立的决策模型预设，供世界书 Agent、纪要召回与替换前判定共用。普通预设保持原有聊天功能。"
+        >
+          <label class="ub-api__checkbox">
+            <input
+              type="checkbox"
+              :checked="activeKind === 'decision'"
+              aria-label="决策模型"
+              @change="onToggleDecisionKind(($event.target as HTMLInputElement).checked)"
+            />
+            <span>决策模型</span>
+          </label>
         </UbRow>
         <UbRow
           v-if="savedEndpoints.length"
@@ -98,7 +254,6 @@
           />
           <p v-if="store.modelLoadStatus === 'error'" class="ub-api__error">{{ store.modelLoadError }}</p>
         </UbRow>
-        <!-- 按钮放右侧、上下居中（与其它行的控件同位）；结果跟在左侧说明下面，不挤占按钮 -->
         <UbRow label="测试连接">
           <template #hint>
             用上面填写的内容（不用先保存）发一条很短的测试消息，看能不能收到模型回复。会按所选的发送方式、接口协议和请求改写发出，消耗少量额度。
@@ -256,15 +411,50 @@
       <div class="ub-api__savebar" :class="{ 'is-dirty': draftDirty || !!draftError }">
         <p class="ub-api__savebar-text" :class="{ 'is-error': !!draftError }">
           <template v-if="draftError">{{ draftError }}</template>
+          <template v-else-if="saveAsNewMode">将另存为新普通预设</template>
           <template v-else-if="draftDirty">有未保存的修改</template>
           <template v-else>已是最新</template>
         </p>
-        <UbButton variant="ghost" :disabled="!draftDirty" @click="syncActiveDraft">放弃修改</UbButton>
-        <UbButton variant="primary" native-type="submit" icon="fa-solid fa-floppy-disk" :disabled="!draftDirty">
-          {{ formMode === 'create' ? '保存并选中预设' : '保存当前预设' }}
+        <UbButton variant="ghost" :disabled="!draftDirty && !saveAsNewMode" @click="discardActiveDraft">放弃修改</UbButton>
+        <UbButton variant="primary" native-type="submit" icon="fa-solid fa-floppy-disk" :disabled="!draftDirty && !saveAsNewMode">
+          {{ saveAsNewMode ? '另存为新预设' : (formMode === 'create' ? '保存并选中预设' : '保存当前预设') }}
         </UbButton>
       </div>
     </form>
+
+    <!-- 删除决策预设（含改绑或解除绑定）弹窗 -->
+    <UbSheet
+      :is-open="deleteDecisionSheetOpen"
+      title="删除决策模型预设"
+      width="460px"
+      @close="deleteDecisionSheetOpen = false"
+    >
+      <template v-if="deleteTargetDecision">
+        <p class="ub-api__delete-text">
+          确定删除决策预设「<strong>{{ deleteTargetDecision.name }}</strong>」？
+        </p>
+        <template v-if="deleteTargetUsages.length">
+          <UbCallout kind="warning">
+            以下功能正在引用此预设：{{ deleteTargetUsages.map(u => `${u.label}${u.enabled ? '' : '（当前已关闭）'}`).join('、') }}。
+          </UbCallout>
+          <UbRow label="受影响功能的处理" stack>
+            <UbSelect
+              :options="deleteRebindOptions"
+              :model-value="deleteRebindTargetId"
+              aria-label="删除后改绑目标"
+              @update:model-value="deleteRebindTargetId = $event"
+            />
+          </UbRow>
+        </template>
+        <p v-if="deleteDecisionError" class="ub-api__error">{{ deleteDecisionError }}</p>
+        <div class="ub-api__delete-actions">
+          <UbButton variant="ghost" @click="deleteDecisionSheetOpen = false">取消</UbButton>
+          <UbButton variant="danger" icon="fa-solid fa-trash-can" @click="confirmDeleteDecisionPreset">
+            {{ deleteTargetUsages.length ? '确认删除并应用绑定变更' : '删除决策预设' }}
+          </UbButton>
+        </div>
+      </template>
+    </UbSheet>
   </div>
 </template>
 
@@ -287,7 +477,11 @@ import {
   apiPresetDraftFromPreset,
   apiPresetFromDraft,
   createEmptyApiPresetDraft,
+  createEmptyDecisionApiPresetDraft,
+  decisionPresetDraftFromPreset,
+  decisionPresetInputFromDraft,
   type ApiPresetDraft,
+  type DecisionApiPresetDraft,
 } from '../../presentation-v2/composables/useApiPresetManagement';
 import { useUiCloseGuard } from '../../presentation-v2/composables/useUiCloseGuard';
 import { useApiPresetStore } from '../../presentation-v2/stores/api-preset-store';
@@ -301,6 +495,18 @@ import {
   normalizeContextLimitTokens_ACU,
 } from '../../service/settings/api-preset-service';
 import {
+  DECISION_PRESET_DEFAULT_MODELS_ACU,
+  DECISION_PRESET_FIXED_URLS_ACU,
+  DECISION_PRESET_PROVIDERS_ACU,
+  DECISION_PRESET_PROVIDER_LABELS_ACU,
+  formatDecisionPresetSummary_ACU,
+  validateDecisionConnection_ACU,
+  type DecisionApiPreset_ACU,
+  type DecisionConnectionTestResult_ACU,
+  type DecisionPresetProvider_ACU,
+  type DecisionPresetUsage_ACU,
+} from '../../service/settings/decision-api-preset-service';
+import {
   EXTRA_PROMPT_KIND_KEYS_ACU,
   SCOPE_GUARD_TARGET_KEYS_ACU,
   type ExtraPromptKind_ACU,
@@ -312,15 +518,22 @@ import UbCallout from '../ui/UbCallout.vue';
 import UbIconButton from '../ui/UbIconButton.vue';
 import UbInput from '../ui/UbInput.vue';
 import UbMultiSelect, { type UbMultiSelectOption } from '../ui/UbMultiSelect.vue';
-import UbPresetPicker from '../ui/UbPresetPicker.vue';
+import UbPresetPicker, { type UbPresetItem } from '../ui/UbPresetPicker.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
 import UbSelect, { type UbSelectOption } from '../ui/UbSelect.vue';
+import UbSheet from '../ui/UbSheet.vue';
 import UbSwitch from '../ui/UbSwitch.vue';
 import UbTextarea from '../ui/UbTextarea.vue';
 import OpencodeGoUsage from './OpencodeGoUsage.vue';
 
 withDefaults(defineProps<{ idPrefix?: string }>(), { idPrefix: 'api' });
+const emit = defineEmits<{ (e: 'update:editingKind', kind: 'normal' | 'decision'): void }>();
+
+const NORMAL_PREFIX = 'normal:';
+const DECISION_PREFIX = 'decision:';
+const normalItemValue = (name: string) => `${NORMAL_PREFIX}${name}`;
+const decisionItemValue = (id: string) => `${DECISION_PREFIX}${id}`;
 
 const reasoningEffortOptions: UbSelectOption[] = [
   { value: 'minimal', label: 'Minimal' },
@@ -356,6 +569,18 @@ const promptPostProcessingOptions: UbSelectOption[] = [
   { value: 'strict', label: '严格（强制对话角色交替、用户最先）', group: '纯文本消息改写' },
   { value: 'single', label: '单一用户消息（无工具）' },
 ];
+
+const decisionProviderOptions: UbSelectOption[] = DECISION_PRESET_PROVIDERS_ACU.map(value => ({
+  value,
+  label: DECISION_PRESET_PROVIDER_LABELS_ACU[value],
+}));
+
+const DECISION_PROVIDER_HINTS: Record<DecisionPresetProvider_ACU, string> = {
+  custom: '完整决策接口地址，允许无密钥的本地服务，不追加聊天路径。',
+  siliconflow: '固定使用硅基流动 /v1/systemone；SemIf 响应快。',
+  openrouter: '固定使用 OpenRouter 决策接口；按输入计费、输出不收费。',
+  aihubmix: '固定使用 AIHubMix /v1/systemone；Mammoth 1 / Elephant 1 免费但上下文较短。',
+};
 
 const clientPresetOptions: UbSelectOption[] = [
   { value: CLIENT_HEADER_PRESET_NONE_ACU, label: '不使用预设' },
@@ -394,15 +619,51 @@ const dialogStore = useDialogStore();
 const toast = useToastStore();
 
 const formMode = ref<'empty' | 'edit' | 'create'>('empty');
+// 正在编辑的原记录类型与标识（与当前聊天普通预设解耦）
+const originalTarget = ref<{ kind: 'normal' | 'decision'; key: string } | null>(null);
+const activeKind = ref<'normal' | 'decision'>('normal');
+
 const draft = reactive<ApiPresetDraft>(createEmptyApiPresetDraft());
 const draftOriginalName = ref('');
 const draftSnapshot = ref('');
+
+const decisionDraft = reactive<DecisionApiPresetDraft>(createEmptyDecisionApiPresetDraft());
+const decisionDraftSnapshot = ref('');
+const decisionKeysByProvider = reactive<Record<DecisionPresetProvider_ACU, string>>({
+  custom: '',
+  siliconflow: '',
+  openrouter: '',
+  aihubmix: '',
+});
+const decisionModelsByProvider = reactive<Record<DecisionPresetProvider_ACU, string>>({
+  custom: '',
+  siliconflow: DECISION_PRESET_DEFAULT_MODELS_ACU.siliconflow,
+  openrouter: DECISION_PRESET_DEFAULT_MODELS_ACU.openrouter,
+  aihubmix: DECISION_PRESET_DEFAULT_MODELS_ACU.aihubmix,
+});
+
 const draftError = ref('');
 const connectionTesting = ref(false);
-// 测试结果只对应当时填写的内容：切换预设、新建或放弃修改时清掉，避免张冠李戴
 const connectionResult = ref<ApiConnectionTestResult_ACU | null>(null);
-// 每次清掉结果都换一代：在途测试迟到返回时代次已变，就不再显示到别的预设下
 let connectionTestController: AbortController | null = null;
+
+const decisionTesting = ref(false);
+const decisionTestResult = ref<DecisionConnectionTestResult_ACU | null>(null);
+let decisionTestController: AbortController | null = null;
+
+const deleteDecisionSheetOpen = ref(false);
+const deleteTargetDecision = ref<DecisionApiPreset_ACU | null>(null);
+const deleteTargetUsages = ref<DecisionPresetUsage_ACU[]>([]);
+const deleteRebindTargetId = ref('');
+const deleteDecisionError = ref('');
+
+const isDecisionFormActive = computed(() => activeKind.value === 'decision');
+const saveAsNewMode = computed(() =>
+  formMode.value === 'edit' && originalTarget.value !== null && originalTarget.value.kind !== activeKind.value,
+);
+
+watch(activeKind, kind => emit('update:editingKind', kind), { immediate: true });
+
 function clearConnectionResult(): void {
   connectionTestController?.abort();
   connectionTestController = null;
@@ -410,27 +671,112 @@ function clearConnectionResult(): void {
   connectionResult.value = null;
 }
 
-const draftDirty = computed(() => {
+function clearDecisionTestResult(): void {
+  decisionTestController?.abort();
+  decisionTestController = null;
+  decisionTesting.value = false;
+  decisionTestResult.value = null;
+}
+
+function resetDecisionProviderMemory(): void {
+  decisionKeysByProvider.custom = '';
+  decisionKeysByProvider.siliconflow = '';
+  decisionKeysByProvider.openrouter = '';
+  decisionKeysByProvider.aihubmix = '';
+  decisionModelsByProvider.custom = '';
+  decisionModelsByProvider.siliconflow = DECISION_PRESET_DEFAULT_MODELS_ACU.siliconflow;
+  decisionModelsByProvider.openrouter = DECISION_PRESET_DEFAULT_MODELS_ACU.openrouter;
+  decisionModelsByProvider.aihubmix = DECISION_PRESET_DEFAULT_MODELS_ACU.aihubmix;
+}
+
+const normalDirty = computed(() => {
   if (formMode.value === 'create') return JSON.stringify(draft) !== draftSnapshot.value;
-  return !!store.activePreset && JSON.stringify(draft) !== draftSnapshot.value;
+  if (originalTarget.value?.kind === 'normal') return JSON.stringify(draft) !== draftSnapshot.value;
+  return Boolean(draft.name.trim() || draft.url.trim() || draft.model.trim() || draft.apiKey.trim());
 });
 
-// 编辑端点会暂时沿用旧密钥。自动查询只允许发往已保存的 Go 用量地址。
+const decisionDirty = computed(() => {
+  if (formMode.value === 'create') return JSON.stringify(decisionDraft) !== decisionDraftSnapshot.value;
+  if (originalTarget.value?.kind === 'decision') return JSON.stringify(decisionDraft) !== decisionDraftSnapshot.value;
+  return Boolean(decisionDraft.name.trim() || decisionDraft.customUrl.trim() || decisionDraft.model.trim() || decisionDraft.apiKey.trim());
+});
+
+const draftDirty = computed(() => (isDecisionFormActive.value ? decisionDirty.value : normalDirty.value));
+
+const activeDecisionUsages = computed<DecisionPresetUsage_ACU[]>(() => {
+  if (!isDecisionFormActive.value || formMode.value !== 'edit' || saveAsNewMode.value || !decisionDraft.id) return [];
+  return store.getDecisionPresetUsage(decisionDraft.id);
+});
+
 const canQueryGoUsage = computed(() => {
   const preset = store.activePreset;
-  if (formMode.value !== 'edit' || !preset || preset.name !== draftOriginalName.value) return false;
+  if (isDecisionFormActive.value || formMode.value !== 'edit' || saveAsNewMode.value || !preset || preset.name !== draftOriginalName.value) return false;
   const savedUsageUrl = opencodeGoUsageUrl_ACU(preset.apiConfig.url.trim());
   return savedUsageUrl !== null && savedUsageUrl === opencodeGoUsageUrl_ACU(draft.url.trim())
     && draft.apiKey.trim() === String(preset.apiConfig.apiKey || '').trim();
 });
 
-const presetItems = computed(() => store.presets.map(p => ({ name: p.name, meta: p.apiConfig.model || '自定义' })));
+const combinedPresetItems = computed<UbPresetItem[]>(() => {
+  const normalItems: UbPresetItem[] = store.presets.map(p => ({
+    value: normalItemValue(p.name),
+    label: p.name,
+    meta: p.apiConfig.model || '自定义',
+    badge: '普通',
+    badgeVariant: 'neutral',
+    hideDefaultAction: false,
+    isActive: store.activePresetName === p.name,
+  }));
+  const decisionItems: UbPresetItem[] = store.decisionPresets.map(p => ({
+    value: decisionItemValue(p.id),
+    label: p.name,
+    meta: formatDecisionPresetSummary_ACU(p),
+    badge: '决策',
+    badgeVariant: 'accent',
+    hideDefaultAction: true,
+    isActive: formMode.value === 'edit' && originalTarget.value?.kind === 'decision' && originalTarget.value.key === p.id,
+  }));
+  return [...normalItems, ...decisionItems];
+});
+
+const pickerModelValue = computed(() => {
+  if (formMode.value === 'create' || formMode.value === 'empty') return '';
+  if (originalTarget.value?.kind === 'decision') return decisionItemValue(originalTarget.value.key);
+  return store.activePresetName ? normalItemValue(store.activePresetName) : '';
+});
+
+const pickerPlaceholder = computed(() => {
+  if (formMode.value === 'create') return '新建中（未保存）';
+  if (!store.hasAnyPresets) return '未选择 API 预设';
+  return '选择 API 预设';
+});
+
+const canDeleteCurrent = computed(() => {
+  if (formMode.value !== 'edit' || saveAsNewMode.value || !originalTarget.value) return false;
+  if (originalTarget.value.kind === 'decision') {
+    return store.decisionPresets.some(item => item.id === originalTarget.value?.key);
+  }
+  return Boolean(store.activePreset);
+});
+
 const modelSelectOptions = computed<UbSelectOption[]>(() => store.modelOptions.map(m => ({ value: m, label: m })));
+const decisionProviderHint = computed(() => DECISION_PROVIDER_HINTS[decisionDraft.provider]);
+const fixedDecisionUrl = computed(() => DECISION_PRESET_FIXED_URLS_ACU[decisionDraft.provider] || '');
+const decisionModelPlaceholder = computed(() => DECISION_PRESET_DEFAULT_MODELS_ACU[decisionDraft.provider] || '例如 SemIf、jev-latest');
+const decisionModelSelectOptions = computed<UbSelectOption[]>(() =>
+  store.decisionModelOptions.map(m => ({ value: m.id, label: m.free ? `${m.name}（免费）` : m.name })),
+);
+
+const deleteRebindOptions = computed<UbSelectOption[]>(() => {
+  const others = store.decisionPresets.filter(item => item.id !== deleteTargetDecision.value?.id);
+  return [
+    { value: '', label: '解除绑定（设为「未选择」）' },
+    ...others.map(item => ({ value: item.id, label: `改绑至「${item.name}」` })),
+  ];
+});
 
 const matchedClientPresetId = computed(() => {
   const matched = matchClientHeaderPreset_ACU(draft.requestHeaders);
   if (matched) return matched;
-  // 没有任何受管身份键时显示「不使用预设」；手改过的残留不回显
   return hasManagedClientKeys_ACU(draft.requestHeaders) ? '' : CLIENT_HEADER_PRESET_NONE_ACU;
 });
 
@@ -439,12 +785,16 @@ const savedEndpointOptions = computed<UbSelectOption[]>(() => [
   { value: SAVED_API_ENDPOINT_MANUAL_ACU, label: '手填' },
   ...savedEndpoints.value.map(e => ({ value: e.id, label: e.label })),
 ]);
-// 按当前端点回显；手改过端点即显示「手填」
 const matchedSavedEndpointId = computed(
   () => matchSavedApiEndpoint_ACU(savedEndpoints.value, draft.url)?.id ?? SAVED_API_ENDPOINT_MANUAL_ACU,
 );
 
-/** 只填端点（协议按模型不同，留给用户选）；选「手填」不动已有内容。 */
+// 切换决策连接字段时立即清除旧测试状态。
+watch(
+  () => [decisionDraft.provider, decisionDraft.customUrl, decisionDraft.model, decisionDraft.apiKey],
+  () => clearDecisionTestResult(),
+);
+
 function applySavedEndpoint(id: string): void {
   const endpoint = savedEndpoints.value.find(e => e.id === id);
   if (endpoint) draft.url = endpoint.url;
@@ -483,51 +833,250 @@ function applyClientPreset(id: string): void {
   if (preset) draft.requestHeaders = applyClientHeaderPreset_ACU(draft.requestHeaders, preset);
 }
 
-/** 保存流程内的表单重载（含新建 / 改名触发的 activePresetName 变化）不清模型列表。 */
 let savingDraft = false;
 
-function syncActiveDraft(): void {
-  const preset = store.activePreset;
+function loadNormalPresetIntoForm(preset = store.activePreset): void {
   if (!preset) {
     Object.assign(draft, createEmptyApiPresetDraft());
     draftOriginalName.value = '';
+    originalTarget.value = null;
     formMode.value = 'empty';
   } else {
     Object.assign(draft, createEmptyApiPresetDraft(), apiPresetDraftFromPreset(preset));
     draftOriginalName.value = preset.name;
+    originalTarget.value = { kind: 'normal', key: preset.name };
     formMode.value = 'edit';
   }
+  activeKind.value = 'normal';
   draftSnapshot.value = JSON.stringify(draft);
   draftError.value = '';
   clearConnectionResult();
-  // 模型列表只属于加载它时的那份草稿，表单重载（切预设/放弃修改/重新挂载）时一并清掉；
-  // 保存后重载的还是同一份内容，保留列表
-  if (!savingDraft) store.resetModelListState();
+  clearDecisionTestResult();
+  if (!savingDraft) {
+    store.resetModelListState();
+    store.resetDecisionModelListState();
+  }
+}
+
+function loadDecisionPresetIntoForm(preset: DecisionApiPreset_ACU): void {
+  resetDecisionProviderMemory();
+  Object.assign(decisionDraft, decisionPresetDraftFromPreset(preset));
+  decisionKeysByProvider[preset.provider] = preset.apiKey;
+  decisionModelsByProvider[preset.provider] = preset.model;
+  originalTarget.value = { kind: 'decision', key: preset.id };
+  activeKind.value = 'decision';
+  formMode.value = 'edit';
+  decisionDraftSnapshot.value = JSON.stringify(decisionDraft);
+  draftError.value = '';
+  clearConnectionResult();
+  clearDecisionTestResult();
+  if (!savingDraft) {
+    store.resetModelListState();
+    store.resetDecisionModelListState();
+    if (preset.provider !== 'custom') {
+      void store.loadDecisionModelsForProvider(preset.provider);
+    }
+  }
+}
+
+function syncActiveDraft(): void {
+  if (store.activePreset) {
+    loadNormalPresetIntoForm(store.activePreset);
+    return;
+  }
+  if (store.decisionPresets.length > 0) {
+    loadDecisionPresetIntoForm(store.decisionPresets[0]);
+    return;
+  }
+  loadNormalPresetIntoForm(null);
+}
+
+function discardActiveDraft(): void {
+  if (originalTarget.value?.kind === 'decision') {
+    const preset = store.decisionPresets.find(item => item.id === originalTarget.value?.key);
+    if (preset) {
+      loadDecisionPresetIntoForm(preset);
+      return;
+    }
+  }
+  if (formMode.value === 'create') {
+    startCreateDraft();
+    return;
+  }
+  syncActiveDraft();
 }
 
 function startCreateDraft(): void {
   Object.assign(draft, createEmptyApiPresetDraft());
   draftOriginalName.value = '';
-  formMode.value = 'create';
   draftSnapshot.value = JSON.stringify(draft);
+
+  resetDecisionProviderMemory();
+  Object.assign(decisionDraft, createEmptyDecisionApiPresetDraft('custom'));
+  decisionDraftSnapshot.value = JSON.stringify(decisionDraft);
+
+  originalTarget.value = null;
+  activeKind.value = 'normal';
+  formMode.value = 'create';
   draftError.value = '';
   clearConnectionResult();
-  // 新建草稿同样不沿用上一个预设加载出来的模型列表
+  clearDecisionTestResult();
   store.resetModelListState();
+  store.resetDecisionModelListState();
 }
 
-async function selectPreset(name: string): Promise<void> {
-  if (draftDirty.value) {
-    const confirmed = await dialogStore.confirm({
-      title: '切换预设',
-      message: '当前预设有未保存的修改，切换将丢失这些修改，确定要切换吗？',
-      confirmLabel: '切换',
-      confirmVariant: 'danger',
-    });
-    if (!confirmed) return;
+function onToggleDecisionKind(checked: boolean): void {
+  const nextKind: 'normal' | 'decision' = checked ? 'decision' : 'normal';
+  if (nextKind === activeKind.value) return;
+
+  clearConnectionResult();
+  clearDecisionTestResult();
+  store.resetModelListState();
+  store.resetDecisionModelListState();
+  draftError.value = '';
+
+  if (formMode.value === 'create') {
+    // 保留预设名称，其余两份草稿各自独立，禁止带入旧密钥。
+    if (nextKind === 'decision') {
+      decisionDraft.name = draft.name;
+    } else {
+      draft.name = decisionDraft.name;
+    }
+    activeKind.value = nextKind;
+    if (nextKind === 'decision' && decisionDraft.provider !== 'custom') {
+      void store.loadDecisionModelsForProvider(decisionDraft.provider);
+    }
+    return;
   }
+
+  // 编辑已有记录时切换类型：进入「另存为新预设」模式，不复制旧密钥。
+  if (nextKind === 'decision') {
+    if (originalTarget.value?.kind === 'normal') {
+      resetDecisionProviderMemory();
+      Object.assign(decisionDraft, createEmptyDecisionApiPresetDraft('custom'));
+      decisionDraft.name = draft.name ? `${draft.name}（决策）` : '';
+      decisionDraftSnapshot.value = JSON.stringify(decisionDraft);
+    }
+    activeKind.value = 'decision';
+    if (decisionDraft.provider !== 'custom') {
+      void store.loadDecisionModelsForProvider(decisionDraft.provider);
+    }
+  } else {
+    if (originalTarget.value?.kind === 'decision') {
+      Object.assign(draft, createEmptyApiPresetDraft());
+      draft.name = decisionDraft.name ? `${decisionDraft.name}（普通）` : '';
+      draftOriginalName.value = '';
+      draftSnapshot.value = JSON.stringify(draft);
+    }
+    activeKind.value = 'normal';
+  }
+}
+
+function onDecisionProviderChange(nextValue: string): void {
+  const nextProvider = DECISION_PRESET_PROVIDERS_ACU.includes(nextValue as DecisionPresetProvider_ACU)
+    ? (nextValue as DecisionPresetProvider_ACU)
+    : 'custom';
+  if (nextProvider === decisionDraft.provider) return;
+  decisionKeysByProvider[decisionDraft.provider] = decisionDraft.apiKey;
+  decisionModelsByProvider[decisionDraft.provider] = decisionDraft.model;
+  decisionDraft.provider = nextProvider;
+  decisionDraft.apiKey = decisionKeysByProvider[nextProvider] || '';
+  decisionDraft.model = decisionModelsByProvider[nextProvider] || DECISION_PRESET_DEFAULT_MODELS_ACU[nextProvider] || '';
+  clearDecisionTestResult();
+  store.resetDecisionModelListState();
+  if (nextProvider !== 'custom') {
+    void store.loadDecisionModelsForProvider(nextProvider);
+  }
+}
+
+async function loadDecisionModels(): Promise<void> {
+  await store.loadDecisionModelsForProvider(decisionDraft.provider);
+}
+
+async function testDecisionConnectionForActive(): Promise<void> {
+  if (decisionTesting.value) return;
+  clearDecisionTestResult();
+  decisionTesting.value = true;
+  const controller = new AbortController();
+  decisionTestController = controller;
+  try {
+    const result = await store.testDecisionConnection(
+      {
+        provider: decisionDraft.provider,
+        customUrl: decisionDraft.customUrl,
+        apiKey: decisionDraft.apiKey,
+        model: decisionDraft.model,
+      },
+      { signal: controller.signal },
+    );
+    if (decisionTestController === controller) decisionTestResult.value = result;
+  } finally {
+    if (decisionTestController === controller) {
+      decisionTestController = null;
+      decisionTesting.value = false;
+    }
+  }
+}
+
+async function confirmDiscardUnsavedIfNeeded(): Promise<boolean> {
+  if (!draftDirty.value && !saveAsNewMode.value) return true;
+  return dialogStore.confirm({
+    title: '切换预设',
+    message: '当前预设有未保存的修改，切换将丢失这些修改，确定要切换吗？',
+    confirmLabel: '切换',
+    confirmVariant: 'danger',
+  });
+}
+
+async function onPickPresetItem(rawValue: string): Promise<void> {
+  if (!(await confirmDiscardUnsavedIfNeeded())) return;
+  if (rawValue.startsWith(DECISION_PREFIX)) {
+    const id = rawValue.slice(DECISION_PREFIX.length);
+    const preset = store.decisionPresets.find(item => item.id === id);
+    if (preset) loadDecisionPresetIntoForm(preset);
+    return;
+  }
+  const name = rawValue.startsWith(NORMAL_PREFIX) ? rawValue.slice(NORMAL_PREFIX.length) : rawValue;
   store.setActivePresetForCurrentChat(name);
-  // 选的若正是当前预设（如点「+」新建后又选回它），activePresetName 不变、watch 不触发，这里显式载入表单
+  loadNormalPresetIntoForm(store.presets.find(item => item.name === name) ?? store.activePreset);
+}
+
+function onSetDefaultItem(rawValue: string): void {
+  if (rawValue.startsWith(DECISION_PREFIX)) return;
+  const name = rawValue.startsWith(NORMAL_PREFIX) ? rawValue.slice(NORMAL_PREFIX.length) : rawValue;
+  store.setDefaultPreset(name);
+}
+
+function onDeleteCurrent(): void {
+  if (!originalTarget.value) return;
+  if (originalTarget.value.kind === 'decision') {
+    const target = store.decisionPresets.find(item => item.id === originalTarget.value?.key);
+    if (!target) return;
+    deleteTargetDecision.value = target;
+    deleteTargetUsages.value = store.getDecisionPresetUsage(target.id);
+    deleteRebindTargetId.value = '';
+    deleteDecisionError.value = '';
+    deleteDecisionSheetOpen.value = true;
+    return;
+  }
+  if (store.activePreset) {
+    void deletePreset(store.activePreset.name);
+  }
+}
+
+function confirmDeleteDecisionPreset(): void {
+  const target = deleteTargetDecision.value;
+  if (!target) return;
+  const result = store.deleteDecisionPreset(target.id, { rebindToId: deleteRebindTargetId.value || undefined });
+  if (!result.ok) {
+    deleteDecisionError.value = result.message || '删除失败。';
+    return;
+  }
+  deleteDecisionSheetOpen.value = false;
+  deleteTargetDecision.value = null;
+  deleteTargetUsages.value = [];
+  deleteRebindTargetId.value = '';
+  toast.success(`已删除决策预设「${target.name}」。`);
   syncActiveDraft();
 }
 
@@ -541,7 +1090,7 @@ async function deletePreset(name: string): Promise<void> {
   if (confirmed) store.deletePreset(name);
 }
 
-function validateDraft(): boolean {
+function validateNormalDraft(): boolean {
   if (!draft.name.trim()) {
     draftError.value = '预设名称不能为空。';
     return false;
@@ -580,28 +1129,79 @@ function validateDraft(): boolean {
   return true;
 }
 
+function validateDecisionDraft(): boolean {
+  if (!decisionDraft.name.trim()) {
+    draftError.value = '预设名称不能为空。';
+    return false;
+  }
+  const checked = validateDecisionConnection_ACU({
+    provider: decisionDraft.provider,
+    customUrl: decisionDraft.customUrl,
+    apiKey: decisionDraft.apiKey,
+    model: decisionDraft.model,
+  });
+  if (checked.endpointError) {
+    draftError.value = checked.endpointError;
+    return false;
+  }
+  if (checked.missing) {
+    draftError.value = `请填写${checked.missing}。`;
+    return false;
+  }
+  draftError.value = '';
+  return true;
+}
+
 function saveActiveDraft(): void {
-  if (!validateDraft()) return;
+  if (isDecisionFormActive.value) {
+    if (!validateDecisionDraft()) return;
+    savingDraft = true;
+    try {
+      const payload = decisionPresetInputFromDraft(
+        saveAsNewMode.value || formMode.value === 'create'
+          ? { ...decisionDraft, id: '' }
+          : decisionDraft,
+      );
+      const result = store.saveDecisionPreset(payload);
+      if (!result.ok || !result.preset) {
+        draftError.value = result.message || '决策预设保存失败。';
+        return;
+      }
+      loadDecisionPresetIntoForm(result.preset);
+      const usages = store.getDecisionPresetUsage(result.preset.id);
+      if (usages.length) {
+        toast.success('已保存决策预设，关联功能将在下一轮使用新连接。');
+      } else {
+        toast.success('已保存决策预设。可在「世界书 Agent」「纪要召回」或「正文替换 → 替换前判定」中选择使用。');
+      }
+    } finally {
+      savingDraft = false;
+    }
+    return;
+  }
+
+  if (!validateNormalDraft()) return;
   savingDraft = true;
   try {
-    saveValidatedDraft();
+    saveValidatedNormalDraft();
   } finally {
     savingDraft = false;
   }
 }
 
-function saveValidatedDraft(): void {
+function saveValidatedNormalDraft(): void {
   const preset = apiPresetFromDraft(draft);
-  if (!store.savePreset(preset, draftOriginalName.value)) {
+  const originalName = saveAsNewMode.value ? '' : draftOriginalName.value;
+  if (!store.savePreset(preset, originalName)) {
     draftError.value = '预设保存失败。';
     return;
   }
-  if (formMode.value === 'create' && !store.setActivePresetForCurrentChat(preset.name)) {
+  if ((formMode.value === 'create' || saveAsNewMode.value) && !store.setActivePresetForCurrentChat(preset.name)) {
     draftError.value = '预设已保存，但切换为当前聊天预设失败。';
     return;
   }
   store.refreshFromSettings();
-  syncActiveDraft();
+  loadNormalPresetIntoForm(store.activePreset);
   toast.success('已保存当前 API 预设。');
 }
 
@@ -632,7 +1232,6 @@ async function testConnectionForActive(): Promise<void> {
 }
 
 async function loadModelsForActive(): Promise<void> {
-  // 探活必须带接口协议：非 OpenAI 兼容端点的模型列表不同源
   await store.loadModelsForConfig({
     url: draft.url,
     apiKey: draft.apiKey,
@@ -647,7 +1246,7 @@ onMounted(() => {
 });
 
 useUiCloseGuard(async () => {
-  if (!draftDirty.value) return true;
+  if (!draftDirty.value && !saveAsNewMode.value) return true;
   return dialogStore.confirm({
     title: '关闭 UnbirthDB',
     message: '你有未保存的 API 修改，确定要关闭吗？',
@@ -656,8 +1255,20 @@ useUiCloseGuard(async () => {
   });
 });
 
-onBeforeUnmount(clearConnectionResult);
-watch(() => store.activePresetName, () => syncActiveDraft(), { flush: 'sync' });
+onBeforeUnmount(() => {
+  clearConnectionResult();
+  clearDecisionTestResult();
+});
+
+// 普通活动预设变化不得覆盖正在编辑的决策预设或决策草稿。
+watch(
+  () => store.activePresetName,
+  () => {
+    if (isDecisionFormActive.value || originalTarget.value?.kind === 'decision') return;
+    loadNormalPresetIntoForm(store.activePreset);
+  },
+  { flush: 'sync' },
+);
 </script>
 
 <style scoped>
@@ -678,6 +1289,32 @@ watch(() => store.activePresetName, () => syncActiveDraft(), { flush: 'sync' });
 
 .ub-api__empty {
   padding: 0 var(--ub-s4) var(--ub-s3);
+}
+
+.ub-api__stack-sm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ub-s2);
+}
+
+.ub-api__active-hint {
+  margin: 0;
+  color: var(--ub-text-3);
+  font-size: var(--ub-fs-xs);
+}
+
+.ub-api__active-hint strong {
+  color: var(--ub-text);
+}
+
+.ub-api__checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ub-s2);
+  color: var(--ub-text);
+  font-size: var(--ub-fs-sm);
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .ub-api__model {
@@ -719,6 +1356,18 @@ watch(() => store.activePresetName, () => syncActiveDraft(), { flush: 'sync' });
 .ub-api__danger-hint {
   color: var(--ub-danger);
   font-weight: 600;
+}
+
+.ub-api__delete-text {
+  margin: 0;
+  color: var(--ub-text);
+  font-size: var(--ub-fs-sm);
+}
+
+.ub-api__delete-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ub-s2);
 }
 
 .ub-api__savebar {
