@@ -52,30 +52,79 @@
 
     <UbSection
       id="dash-advanced-toggles"
-      title="功能与进阶"
-      description="配置好后基本不用再动；改动可能影响数据库运行，请谨慎。"
+      title="已开启与可选功能"
       icon="fa-solid fa-layer-group"
     >
+      <div class="ub-dash-features">
+        <p v-if="!activeFeatureItems.length" class="ub-dash-features__empty">
+          当前未开启额外可选功能。点下方「管理功能」按需启用。
+        </p>
+        <div v-else class="ub-dash-features__list">
+          <button
+            v-for="feat in activeFeatureItems"
+            :key="feat.pageId"
+            type="button"
+            class="ub-dash-feature"
+            :class="{ 'is-paused': feat.paused }"
+            @click="routerStore.setActivePage(feat.pageId)"
+          >
+            <i :class="feat.icon" aria-hidden="true"></i>
+            <span class="ub-dash-feature__name">{{ feat.title }}</span>
+            <UbBadge :variant="feat.paused ? 'warning' : 'success'">{{ feat.paused ? '已暂停' : '已开启' }}</UbBadge>
+            <span v-if="feat.pauseReason" class="ub-dash-feature__reason">{{ feat.pauseReason }}</span>
+          </button>
+        </div>
+      </div>
+
+      <UbDisclosure
+        id="dash-manage-features"
+        label="管理功能"
+        :meta="manageFeaturesMeta"
+        :expanded="manageFeaturesOpen"
+        flush
+        @toggle="manageFeaturesOpen = !manageFeaturesOpen"
+      >
+        <UbRow
+          v-for="item in featureToggles"
+          :key="item.key"
+          :label="item.label"
+          :hint="item.description"
+        >
+          <UbSwitch
+            :model-value="item.value"
+            :aria-label="item.label"
+            :data-acu-toggle-key="item.key"
+            :disabled="item.disabled === true"
+            @update:model-value="handleToggleChange(item.key, $event)"
+          />
+        </UbRow>
+        <UbRow label="Token 节省" hint="开启后，可在侧栏的「Token 节省」里设置自动压缩或手动预览。">
+          <UbSwitch
+            :model-value="routerStore.featureGates[FEATURE_GATE_TOKEN_SAVINGS]"
+            aria-label="Token 节省"
+            data-acu-toggle-key="tokenSavingsEnabled"
+            @update:model-value="toggleTokenSavings"
+          />
+        </UbRow>
+      </UbDisclosure>
+    </UbSection>
+
+    <UbSection
+      v-if="developerToggle"
+      id="dash-developer"
+      title="开发者选项"
+      icon="fa-solid fa-flask"
+    >
       <UbRow
-        v-for="item in dashboard.advancedToggles.value"
-        :key="item.key"
-        :label="item.label"
-        :hint="item.description"
+        :label="developerToggle.label"
+        :hint="developerToggle.description"
       >
         <UbSwitch
-          :model-value="item.value"
-          :aria-label="item.label"
-          :data-acu-toggle-key="item.key"
-          :disabled="item.disabled === true"
-          @update:model-value="handleToggleChange(item.key, $event)"
-        />
-      </UbRow>
-      <UbRow label="Token 节省" hint="开启后，可在侧栏的「Token 节省」里设置自动压缩或手动预览。">
-        <UbSwitch
-          :model-value="routerStore.featureGates[FEATURE_GATE_TOKEN_SAVINGS]"
-          aria-label="Token 节省"
-          data-acu-toggle-key="tokenSavingsEnabled"
-          @update:model-value="toggleTokenSavings"
+          :model-value="developerToggle.value"
+          :aria-label="developerToggle.label"
+          :data-acu-toggle-key="developerToggle.key"
+          :disabled="developerToggle.disabled === true"
+          @update:model-value="handleToggleChange(developerToggle.key, $event)"
         />
       </UbRow>
     </UbSection>
@@ -83,22 +132,30 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { captureChatActionScope_ACU } from '../../presentation-v2/composables/chat-action-scope';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import { useDashboardPage } from '../../presentation-v2/composables/useDashboardPage';
 import { useTemplateRuntimeChangeTick } from '../../presentation-v2/composables/useTemplateRuntimeChangeListener';
 import { dashboardCopy } from '../../presentation-v2/copy/dashboard-copy';
-import { FEATURE_GATE_TOKEN_SAVINGS } from '../../presentation-v2/router/page-registry';
+import {
+  ACU_V2_PAGE_REGISTRY,
+  FEATURE_FLAG_PLOT_PAUSED,
+  FEATURE_GATE_TOKEN_SAVINGS,
+  PLOT_PAUSED_HINT,
+} from '../../presentation-v2/router/page-registry';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { useDecisionRecallStore } from '../../presentation-v2/stores/decision-recall-store';
 import { usePlotPresetStore } from '../../presentation-v2/stores/plot-preset-store';
 import { useRouterStore } from '../../presentation-v2/stores/router-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
+import { isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
+import { settings_ACU } from '../../service/runtime/state-manager';
 import { logError_ACU } from '../../shared/utils';
 import { updateTokenSavingsSettings_UB } from '../composables/token-savings-settings';
 import { syncFeaturePageGates_UB } from '../composables/feature-gates';
 import UbBadge from '../ui/UbBadge.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbPage from '../ui/UbPage.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
@@ -110,7 +167,50 @@ const routerStore = useRouterStore();
 const dialogStore = useDialogStore();
 const toastStore = useToastStore();
 
+const manageFeaturesOpen = ref(false);
+
 const healthCards = computed(() => [...dashboard.healthItems.value, dashboard.logHealthItem.value]);
+const featureToggles = computed(() =>
+  dashboard.advancedToggles.value.filter(item => item.key !== 'developerOptionsEnabled'),
+);
+const developerToggle = computed(() =>
+  dashboard.advancedToggles.value.find(item => item.key === 'developerOptionsEnabled') ?? null,
+);
+
+const optionalFeaturePages = computed(() =>
+  ACU_V2_PAGE_REGISTRY.filter(page => Boolean(page.featureGate)),
+);
+
+const activeFeatureItems = computed(() => {
+  const localRecallActive = isLocalRecallActive_ACU(settings_ACU?.decisionRecallSettings);
+  const plotPaused = routerStore.featureGates[FEATURE_FLAG_PLOT_PAUSED] === true;
+  return optionalFeaturePages.value
+    .filter(page => page.featureGate && routerStore.featureGates[page.featureGate] === true)
+    .map(page => {
+      let paused = false;
+      let pauseReason = '';
+      if (page.id === 'plot' && plotPaused) {
+        paused = true;
+        pauseReason = PLOT_PAUSED_HINT;
+      } else if (page.id === 'vector-index' && localRecallActive) {
+        paused = true;
+        pauseReason = '本地纪要召回生效中，自动检索已暂停';
+      }
+      return {
+        pageId: page.id,
+        title: page.title,
+        icon: page.icon,
+        paused,
+        pauseReason,
+      };
+    });
+});
+
+const manageFeaturesMeta = computed(() => {
+  const total = optionalFeaturePages.value.length;
+  const active = activeFeatureItems.value.length;
+  return `已开启 ${active} / ${total} 项`;
+});
 
 function syncGates(): void {
   syncFeaturePageGates_UB(routerStore, dashboard.contentReplaceGateEnabled.value, plotStore.enabled === true);
@@ -276,7 +376,7 @@ watch(useTemplateRuntimeChangeTick(), () => void refreshAll());
 .ub-health__summary {
   color: var(--ub-text-2);
   font-size: var(--ub-fs-xs);
-  line-height: 1.6;
+  line-height: 1.55;
 }
 
 .ub-health__action {
@@ -297,5 +397,54 @@ watch(useTemplateRuntimeChangeTick(), () => void refreshAll());
 
 .ub-health__action:hover {
   text-decoration: underline;
+}
+
+.ub-dash-features {
+  padding: var(--ub-s3) var(--ub-s4);
+}
+
+.ub-dash-features__empty {
+  color: var(--ub-text-3);
+  font-size: var(--ub-fs-xs);
+}
+
+.ub-dash-features__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ub-s2);
+}
+
+.ub-dash-feature {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ub-s2);
+  min-height: var(--ub-control-h-sm);
+  padding: var(--ub-s1) var(--ub-s3);
+  border: 1px solid var(--ub-line-soft);
+  border-radius: var(--ub-r-control);
+  background: var(--ub-sunken);
+  color: var(--ub-text);
+  font: inherit;
+  font-size: var(--ub-fs-xs);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ub-dash-feature:hover {
+  border-color: var(--ub-accent);
+}
+
+.ub-dash-feature.is-paused {
+  border-color: color-mix(in srgb, var(--ub-warn) 45%, var(--ub-line-soft));
+  background: var(--ub-warn-soft);
+}
+
+.ub-dash-feature__reason {
+  flex-basis: 100%;
+  color: var(--ub-text-2);
+  font-size: var(--ub-fs-2xs);
+  font-weight: 500;
 }
 </style>

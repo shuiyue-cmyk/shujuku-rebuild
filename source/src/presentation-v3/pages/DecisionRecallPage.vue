@@ -1,5 +1,5 @@
 <template>
-  <UbPage :lead="local ? '在设备上检索纪要，无需向量库和模型接口。' : '用决策模型给纪要打分，按表号顺序带进本轮输入。'" :sections="sections">
+  <UbPage :lead="local ? '在设备上检索纪要，无需向量库和模型接口。' : '用决策模型给纪要打分，按表号顺序带进本轮输入。'" :sections="sections" @before-jump="onBeforeJump">
     <UbSection id="dr-mode" title="用法" icon="fa-solid fa-toggle-on">
       <UbRow label="召回引擎" :hint="local ? '本地召回生效时暂停交火自动检索和索引更新。两个引擎共用召回条数和前文楼数。' : '通过下方服务商打分。已有接口配置在切换后保留。'">
         <UbSegmented :options="engineOptions" :model-value="store.settings.engine" aria-label="召回引擎" @update:model-value="setEngine" />
@@ -63,17 +63,15 @@
           @change="setNumber('maxRetries', $event)"
         />
       </UbRow>
-      <button
-        type="button"
-        class="ub-dr__more"
-        :aria-expanded="advancedOpen ? 'true' : 'false'"
-        @click="advancedOpen = !advancedOpen"
+      <UbDisclosure
+        label="打分分组与并发"
+        :meta="advancedSummary"
+        :badge="advancedCustomized ? '自定义' : '默认'"
+        :badge-variant="advancedCustomized ? 'accent' : 'neutral'"
+        :expanded="advancedOpen"
+        flush
+        @toggle="advancedOpen = !advancedOpen"
       >
-        <i class="fa-solid fa-chevron-right ub-dr__chevron" :class="{ 'is-open': advancedOpen }" aria-hidden="true"></i>
-        高级设置
-        <UbBadge :variant="advancedCustomized ? 'accent' : 'neutral'">{{ advancedCustomized ? '自定义' : '默认' }}</UbBadge>
-      </button>
-      <template v-if="advancedOpen">
         <UbRow label="召回条数" :hint="`打分后挑选几条（1–${maxCount}），另外固定带上最新 ${fixedCount} 条，合计最多 ${maxTotal} 条。相关的不够时用分数低的补满。`">
           <UbInput
             :key="`count-${inputKey}`"
@@ -134,7 +132,7 @@
             @change="setNumber('concurrency', $event)"
           />
         </UbRow>
-      </template>
+      </UbDisclosure>
     </UbSection>
 
     <UbSection
@@ -148,10 +146,16 @@
       <WorldbookEntriesPanel id-prefix="dr" exclude-agent-greenlights :get-config="getCurrentDecisionRecallWorldbookConfig_ACU" />
     </UbSection>
 
-    <UbSection id="dr-directive" title="注入指令" description="只用于单独召回：选中的编码写进本轮输入时用这段文字包裹。替换剧情推进任务时用预设自己的最终注入指令。" icon="fa-solid fa-quote-left" padded>
-      <template #actions>
-        <UbBadge v-if="directiveDirty" variant="accent">未保存</UbBadge>
-      </template>
+    <UbDisclosure
+      id="dr-directive"
+      label="注入指令"
+      :meta="directiveSummary"
+      :badge="directiveDirty ? '未保存' : undefined"
+      :badge-variant="directiveDirty ? 'accent' : 'neutral'"
+      :expanded="directiveOpen || directiveDirty"
+      @toggle="directiveOpen = !directiveOpen"
+    >
+      <p class="ub-dr__meta">只用于单独召回：选中的编码写进本轮输入时用这段文字包裹。替换剧情推进任务时用预设自己的最终注入指令。</p>
       <UbTextarea
         :model-value="directiveDraft"
         :rows="7"
@@ -166,7 +170,7 @@
         <UbButton size="sm" icon="fa-solid fa-rotate-left" @click="resetDirective">恢复默认</UbButton>
         <UbButton size="sm" variant="primary" icon="fa-solid fa-floppy-disk" :disabled="!directiveDirty" @click="saveDirective">保存指令</UbButton>
       </div>
-    </UbSection>
+    </UbDisclosure>
 
     <UbSection id="dr-test" title="测试召回" :description="local ? '查看匹配词和选中的纪要。只在本地计算，不写进聊天。' : `用下面这句输入${store.settings.contextAiFloors > 0 ? `、当前聊天最近 ${store.settings.contextAiFloors} 楼 AI 回复` : ''}和所选的世界书条目跑一次完整打分，只显示结果，不写进聊天。会按所选服务商实际计费。`" icon="fa-solid fa-flask-vial" padded>
       <UbTextarea
@@ -213,9 +217,9 @@ import {
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
 import DecisionPresetSelector from '../parts/DecisionPresetSelector.vue';
 import WorldbookEntriesPanel from '../parts/WorldbookEntriesPanel.vue';
-import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbInput from '../ui/UbInput.vue';
 import UbPage from '../ui/UbPage.vue';
 import UbRow from '../ui/UbRow.vue';
@@ -249,8 +253,9 @@ const maxTotal = DECISION_RECALL_MAX_TOTAL_ACU;
 const maxRetries = DECISION_RECALL_MAX_RETRIES_LIMIT_ACU;
 const maxBatchSize = DECISION_RECALL_MAX_BATCH_SIZE_ACU;
 const maxContextFloors = DECISION_RECALL_MAX_CONTEXT_AI_FLOORS_ACU;
-/** 召回规则里不常改的几项收起（同填表工作台的高级参数）；改过任何一项就标为自定义。 */
+/** 召回规则里不常改的几项收起（同填表工作台的分组折叠）；改过任何一项就标为自定义。 */
 const advancedOpen = ref(false);
+const directiveOpen = ref(false);
 const advancedCustomized = computed(() => {
   const value = store.settings;
   return value.recallCount !== DEFAULT_DECISION_RECALL_COUNT_ACU
@@ -259,6 +264,16 @@ const advancedCustomized = computed(() => {
     || value.judgeRuns !== DEFAULT_DECISION_RECALL_JUDGE_RUNS_ACU
     || value.concurrency !== DECISION_RECALL_CONCURRENCY_ACU;
 });
+const advancedSummary = computed(() =>
+  `召回 ${store.settings.recallCount} 条 · 每组 ${store.settings.batchSize} 条 · 并发 ${store.settings.concurrency}`,
+);
+const directiveSummary = computed(() =>
+  directiveDraft.value === DEFAULT_DECISION_RECALL_DIRECTIVE_ACU ? '默认指令' : '已自定义',
+);
+
+function onBeforeJump(id: string): void {
+  if (id === 'dr-directive') directiveOpen.value = true;
+}
 const maxJudgeRuns = DECISION_RECALL_MAX_JUDGE_RUNS_ACU;
 const maxConcurrency = DECISION_RECALL_MAX_CONCURRENCY_ACU;
 /** 总时限按判定次数放宽。 */
@@ -328,46 +343,6 @@ onBeforeUnmount(() => store.cancelTest(''));
 </script>
 
 <style scoped>
-.ub-dr__more {
-  display: flex;
-  align-items: center;
-  gap: var(--ub-s2);
-  width: 100%;
-  padding: var(--ub-s3) var(--ub-s4);
-  border: 0;
-  border-top: 1px solid var(--ub-line-soft);
-  background: var(--ub-sunken);
-  color: var(--ub-text-2);
-  font: inherit;
-  font-size: var(--ub-fs-sm);
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-}
-
-.ub-dr__more:hover {
-  color: var(--ub-text);
-}
-
-.ub-dr__chevron {
-  font-size: 0.75em;
-  transition: transform 0.16s ease;
-}
-
-.ub-dr__chevron.is-open {
-  transform: rotate(90deg);
-}
-
-.ub-dr__more ~ .ub-row {
-  background: color-mix(in srgb, var(--ub-sunken) 50%, transparent);
-}
-
-.ub-dr__picker {
-  display: flex;
-  align-items: center;
-  gap: var(--ub-s2);
-}
-
 .ub-dr__meta {
   margin: 0;
   color: var(--ub-text-3);

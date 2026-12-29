@@ -1,5 +1,13 @@
 <template>
-  <div class="ub-api">
+  <div ref="editorRoot" class="ub-api">
+    <UbCallout v-if="store.readError" kind="error">
+      <div class="ub-api__read-error">
+        <span>读取失败：{{ store.readError }}。为避免覆盖已有配置，已暂停编辑。</span>
+        <UbButton size="sm" variant="primary" icon="fa-solid fa-rotate-right" @click="retryReadConfig">读取失败，重试</UbButton>
+      </div>
+    </UbCallout>
+
+    <template v-else>
     <UbCallout v-if="store.decisionMigrationWarning" kind="warning">
       {{ store.decisionMigrationWarning.reason }}
     </UbCallout>
@@ -7,12 +15,60 @@
       旧决策配置已迁移，以下功能将共用同一决策预设：{{ store.decisionMigrationSummary.sharedGroups.map(g => `${g.features.join('、')} → 「${g.presetName}」`).join('；') }}
     </UbCallout>
 
+    <!-- 基础配置摘要卡片：已配好普通预设且未点「编辑」时，只显示当前模型摘要 + 更换 / 编辑 -->
     <UbSection
+      v-if="showCompactSummary"
       :id="`${idPrefix}-preset`"
-      title="当前 API 预设"
-      description="数据库各功能默认用这里选中的普通预设。星标 = 新聊天默认使用的普通预设。决策预设仅供世界书 Agent、纪要召回和替换前判定选用。"
+      title="模型连接（API）"
       icon="fa-solid fa-plug"
     >
+      <div class="ub-api__summary-bar">
+        <div class="ub-api__summary-info">
+          <strong class="ub-api__summary-name">{{ store.activePresetName }}</strong>
+          <span class="ub-api__summary-meta">
+            当前聊天使用<template v-if="store.activePreset?.apiConfig.model"> · {{ store.activePreset.apiConfig.model }}</template>
+          </span>
+        </div>
+        <div class="ub-api__summary-actions">
+          <UbButton size="sm" variant="primary" icon="fa-solid fa-repeat" @click="compactPickerOpen = !compactPickerOpen">
+            {{ compactPickerOpen ? '收起列表' : '更换' }}
+          </UbButton>
+          <UbButton size="sm" icon="fa-solid fa-pen" @click="openCompactEditor">编辑</UbButton>
+        </div>
+      </div>
+      <div v-if="compactPickerOpen" class="ub-api__picker ub-api__picker--border-top">
+        <UbPresetPicker
+          title="选择 API 预设"
+          :items="combinedPresetItems"
+          :model-value="pickerModelValue"
+          :default-name="store.defaultApiPresetName ? normalItemValue(store.defaultApiPresetName) : ''"
+          :disabled="!store.hasAnyPresets"
+          :placeholder="pickerPlaceholder"
+          @update:model-value="onCompactPickPresetItem"
+          @set-default="onSetDefaultItem"
+        />
+        <UbButton size="sm" variant="soft" icon="fa-solid fa-plus" title="新建预设" @click="startCompactCreateDraft">新建</UbButton>
+      </div>
+    </UbSection>
+
+    <template v-else>
+    <UbSection
+      :id="`${idPrefix}-preset`"
+      :title="mode === 'compact' ? '模型连接（API）' : '当前 API 预设'"
+      :description="mode === 'compact' ? undefined : '数据库各功能默认用这里选中的普通预设。星标 = 新聊天默认使用的普通预设。决策预设仅供世界书 Agent、纪要召回和替换前判定选用。'"
+      icon="fa-solid fa-plug"
+    >
+      <template v-if="mode === 'compact' && store.hasPresets" #actions>
+        <UbButton size="sm" variant="ghost" icon="fa-solid fa-chevron-up" @click="closeCompactEditor">收起编辑</UbButton>
+      </template>
+      <div v-if="onlyDecisionPresets" class="ub-api__empty ub-api__stack-sm">
+        <UbCallout kind="warning">
+          <div class="ub-api__read-error">
+            <span>还没有聊天模型。当前仅有决策预设，不会用于普通聊天与填表。</span>
+            <UbButton size="sm" variant="primary" icon="fa-solid fa-plus" @click="startCreateDraft">新建聊天模型</UbButton>
+          </div>
+        </UbCallout>
+      </div>
       <div class="ub-api__picker">
         <UbPresetPicker
           title="选择 API 预设"
@@ -24,14 +80,15 @@
           @update:model-value="onPickPresetItem"
           @set-default="onSetDefaultItem"
         />
-        <UbIconButton icon="fa-solid fa-plus" variant="solid" title="新建预设" @click="startCreateDraft" />
-        <UbIconButton
-          icon="fa-solid fa-trash-can"
+        <UbButton size="sm" variant="soft" icon="fa-solid fa-plus" title="新建预设" @click="startCreateDraft">新建</UbButton>
+        <UbButton
+          size="sm"
           variant="danger"
+          icon="fa-solid fa-trash-can"
           :title="isDecisionFormActive ? '删除当前决策预设' : '删除当前预设'"
           :disabled="!canDeleteCurrent"
           @click="onDeleteCurrent"
-        />
+        >删除</UbButton>
       </div>
       <div v-if="formMode === 'empty'" class="ub-api__empty">
         <UbCallout kind="warning">暂无可用 API 预设，请新建并设为当前或全局默认。</UbCallout>
@@ -269,144 +326,171 @@
         </UbRow>
       </UbSection>
 
-      <UbSection :id="`${idPrefix}-generation`" title="生成参数" icon="fa-solid fa-gauge-high">
-        <UbRow label="最大回复长度">
-          <UbInput v-model="draft.max_tokens" type="number" :min="1" :step="1" aria-label="最大回复长度" />
-        </UbRow>
-        <UbRow
-          label="上下文上限"
-          hint="适用于填表、剧情推进任务和正文优化。输入估算超过此 token 数时，会按优先级随机削减世界书条目。留空即关闭，裁剪后仍超限会提示并继续发送。"
-        >
-          <UbInput v-model="draft.contextLimitTokens" type="number" :min="1" :step="1" placeholder="不限制" aria-label="上下文上限" />
-        </UbRow>
-        <UbRow label="温度">
-          <UbInput v-model="draft.temperature" type="number" :min="0" :max="2" :step="0.05" aria-label="温度" />
-        </UbRow>
-        <UbRow
-          label="思考强度"
-          hint="reasoning_effort，每个预设独立。小模型调高有助于输出正确；选 Auto 时不传该参数，由服务端决定。"
-        >
-          <UbSelect
-            :options="reasoningEffortOptions"
-            :model-value="draft.reasoningEffort || ''"
-            aria-label="思考强度"
-            @update:model-value="draft.reasoningEffort = $event"
-          />
-        </UbRow>
-      </UbSection>
+      <UbCallout v-if="draft.streamingEnabled === true" kind="warning">
+        流式输出已开，原生工具提交暂不可用。
+      </UbCallout>
 
-      <UbSection :id="`${idPrefix}-behavior`" title="请求行为" description="以下选项都只作用于这个预设。" icon="fa-solid fa-sliders">
-        <UbRow label="流式输出" hint="AI 响应以流式方式输出（用于对话类调用）。未拨动过时跟随全局流式开关。">
-          <UbSwitch
-            :model-value="draft.streamingEnabled === true"
-            aria-label="流式输出"
-            @update:model-value="draft.streamingEnabled = $event"
-          />
-        </UbRow>
-        <UbRow label="非预填充支持" hint="把 assistant 消息改写为 user，并在首行加「助手：」前缀。用于不支持 assistant 预填充的模型/接口。">
-          <UbSwitch v-model="draft.nonPrefillSupport" aria-label="非预填充支持" />
-        </UbRow>
-        <UbRow label="公益站兼容" hint="限速：每分钟最多 3 次请求（各预设独立计数），超出自动排队。用于有频率限制的公益站/共享接口。">
-          <UbSwitch v-model="draft.publicServiceMode" aria-label="公益站兼容" />
-        </UbRow>
-        <UbRow label="并发限制" hint="该预设同时进行的最大请求数，超出时自动排队等待。留空表示不限制。">
-          <UbInput v-model="draft.maxConcurrency" type="number" :min="1" :step="1" placeholder="不限制" aria-label="并发限制" />
-        </UbRow>
-        <UbRow label="需要时格式化输出" hint="需要返回 JSON 的调用（正文替换 / Skill 化 / 决策 / 改表助手 / 续写 Agent）会附加 response_format json_object。后端不支持时请勿开启，或在「排除主体参数」填 response_format。">
-          <UbSwitch v-model="draft.jsonFormatOutput" aria-label="需要时格式化输出" />
-        </UbRow>
-        <UbRow label="保留多个 system 消息" hint="默认开启。提示词后处理为严格/半严格时，中部 system 仍保留角色；关闭后按后处理模式改写。仅经酒馆转接发送时生效。">
-          <UbSwitch v-model="draft.preserveMultipleSystem" :disabled="draft.sendChannel === 'direct'" aria-label="保留多个 system 消息" />
-        </UbRow>
-      </UbSection>
+      <div class="ub-api__groups">
+        <UbDisclosure
+          :id="`${idPrefix}-generation`"
+          label="生成参数"
+          :meta="generationSummary"
+          :expanded="expandedGroups.generation"
+          @toggle="expandedGroups.generation = !expandedGroups.generation"
+        >
+          <UbRow label="最大回复长度">
+            <UbInput v-model="draft.max_tokens" type="number" :min="1" :step="1" aria-label="最大回复长度" />
+          </UbRow>
+          <UbRow
+            label="上下文上限"
+            hint="适用于填表、剧情推进任务和正文优化。输入估算超过此 token 数时，会按优先级随机削减世界书条目。留空即关闭，裁剪后仍超限会提示并继续发送。"
+          >
+            <UbInput v-model="draft.contextLimitTokens" type="number" :min="1" :step="1" placeholder="不限制" aria-label="上下文上限" />
+          </UbRow>
+          <UbRow label="温度">
+            <UbInput v-model="draft.temperature" type="number" :min="0" :max="2" :step="0.05" aria-label="温度" />
+          </UbRow>
+          <UbRow
+            label="思考强度"
+            hint="reasoning_effort，每个预设独立。小模型调高有助于输出正确；选 Auto 时不传该参数，由服务端决定。"
+          >
+            <UbSelect
+              :options="reasoningEffortOptions"
+              :model-value="draft.reasoningEffort || ''"
+              aria-label="思考强度"
+              @update:model-value="draft.reasoningEffort = $event"
+            />
+          </UbRow>
+        </UbDisclosure>
 
-      <UbSection :id="`${idPrefix}-advanced`" title="请求改写" description="一般不需要改，遇到特定后端兼容问题时再调整。" icon="fa-solid fa-code">
-        <UbRow label="附加主体参数" hint="填写 YAML 对象，合并进最终请求体（custom_include_body）。" stack>
-          <UbTextarea v-model="draft.bodyParams" :rows="3" mono aria-label="附加主体参数" placeholder="response_format:&#10;  type: json_object&#10;top_k: 50" />
-        </UbRow>
-        <UbRow label="排除主体参数" hint="从最终请求体删除这些字段（custom_exclude_body）。" stack>
-          <UbTextarea v-model="draft.excludeBodyParams" :rows="2" mono aria-label="排除主体参数" placeholder="top_p, reasoning_effort" />
-        </UbRow>
-        <UbRow
-          label="提示词后处理"
-          hint="默认严格（与旧版一致）；未选择＝原样透传，可保留中部 system 段角色。分组只决定消息改写策略，不剥离 tools 字段。仅经酒馆转接发送时生效。"
-          stack
+        <UbDisclosure
+          :id="`${idPrefix}-behavior`"
+          label="请求行为"
+          :meta="behaviorSummary"
+          :expanded="expandedGroups.behavior"
+          @toggle="expandedGroups.behavior = !expandedGroups.behavior"
         >
-          <UbSelect
-            :options="promptPostProcessingOptions"
-            :model-value="draft.promptPostProcessing"
-            :disabled="draft.sendChannel === 'direct'"
-            placeholder="未选择"
-            aria-label="提示词后处理"
-            @update:model-value="setPromptPostProcessing"
-          />
-        </UbRow>
-        <UbRow label="客户端伪装" stack>
-          <template #hint>
-            选择客户端身份后，其特征请求头会合并进下方附加请求标头（受管身份键统一替换，其余行保留），用于部分屏蔽第三方客户端的供应商。
-            <strong class="ub-api__danger-hint">不清楚用途请不要选择；启用后的风险自行评估，后果自担。</strong>
-          </template>
-          <UbSelect
-            :options="clientPresetOptions"
-            :model-value="matchedClientPresetId"
-            :disabled="draft.publicServiceMode"
-            :placeholder="draft.publicServiceMode ? '已开启公益站兼容，不可使用客户端伪装' : '请选择'"
-            aria-label="客户端伪装"
-            @update:model-value="applyClientPreset($event)"
-          />
-        </UbRow>
-        <UbRow label="附加请求标头" hint="每行一个 Header: Value，追加到请求头。" stack>
-          <UbTextarea v-model="draft.requestHeaders" :rows="2" mono aria-label="附加请求标头" placeholder="X-Custom-Header: value" />
-        </UbRow>
-        <UbRow
-          label="独特会话请求头"
-          hint="开启后自动附加按角色卡与功能（含剧情阶段/任务、填表分组）区分的稳定 UUID 请求头，用于辅助网关/中转做提示词缓存隔离；若「附加请求标头」已手写同名头则优先用你手写的。"
-        >
-          <UbSwitch
-            :model-value="draft.uniqueSessionHeaderEnabled"
-            aria-label="独特会话请求头"
-            @update:model-value="toggleUniqueSessionHeader($event)"
-          />
-        </UbRow>
-        <UbRow
-          v-if="draft.uniqueSessionHeaderEnabled"
-          label="会话请求头名称"
-          hint="默认 x-unbirthdb-session，可直接改中间的 unbirthdb 或整个标头名；留空时使用默认名。"
-          stack
-        >
-          <UbInput
-            v-model="draft.uniqueSessionHeaderName"
-            autocomplete="off"
-            :placeholder="DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU"
-            aria-label="会话请求头名称"
-          />
-        </UbRow>
-      </UbSection>
+          <UbRow label="流式输出" hint="AI 响应以流式方式输出（用于对话类调用）。「跟随全局」不覆盖全局流式设置，「明确关闭」强制使用非流式。">
+            <UbSegmented
+              :options="streamingModeOptions"
+              :model-value="streamingModeValue"
+              size="sm"
+              aria-label="流式输出"
+              @update:model-value="setStreamingMode($event)"
+            />
+          </UbRow>
+          <UbRow label="非预填充支持" hint="把 assistant 消息改写为 user，并在首行加「助手：」前缀。用于不支持 assistant 预填充的模型/接口。">
+            <UbSwitch v-model="draft.nonPrefillSupport" aria-label="非预填充支持" />
+          </UbRow>
+          <UbRow label="公益站兼容" hint="限速：每分钟最多 3 次请求（各预设独立计数），超出自动排队。用于有频率限制的公益站/共享接口。">
+            <UbSwitch v-model="draft.publicServiceMode" aria-label="公益站兼容" />
+          </UbRow>
+          <UbRow label="并发限制" hint="该预设同时进行的最大请求数，超出时自动排队等待。留空表示不限制。">
+            <UbInput v-model="draft.maxConcurrency" type="number" :min="1" :step="1" placeholder="不限制" aria-label="并发限制" />
+          </UbRow>
+          <UbRow label="需要时格式化输出" hint="需要返回 JSON 的调用（正文替换 / Skill 化 / 决策 / 改表助手 / 续写 Agent）会附加 response_format json_object。后端不支持时请勿开启，或在「排除主体参数」填 response_format。">
+            <UbSwitch v-model="draft.jsonFormatOutput" aria-label="需要时格式化输出" />
+          </UbRow>
+          <UbRow label="保留多个 system 消息" hint="默认开启。提示词后处理为严格/半严格时，中部 system 仍保留角色；关闭后按后处理模式改写。仅经酒馆转接发送时生效。">
+            <UbSwitch v-model="draft.preserveMultipleSystem" :disabled="draft.sendChannel === 'direct'" aria-label="保留多个 system 消息" />
+          </UbRow>
+        </UbDisclosure>
 
-      <UbSection
-        :id="`${idPrefix}-extra-prompts`"
-        title="附加提示词"
-        description="按需给这个预设的指定功能附加固定提示词，随当前预设一起保存。默认不附加，每条提示词可单独多选要附加到的部分。"
-        icon="fa-solid fa-file-lines"
-      >
-        <UbRow
-          v-for="kind in extraPromptKinds"
-          :key="kind.key"
-          :label="kind.label"
-          :hint="kind.hint"
+        <UbDisclosure
+          :id="`${idPrefix}-advanced`"
+          label="请求改写"
+          :meta="advancedSummary"
+          :expanded="expandedGroups.advanced"
+          @toggle="expandedGroups.advanced = !expandedGroups.advanced"
         >
-          <UbMultiSelect
-            :options="extraPromptTargetOptions"
-            :model-value="selectedTargetsForKind(kind.key)"
-            :title="`${kind.label} · 附加到`"
-            :hint="kind.targetsHint"
-            :aria-label="kind.label"
-            empty-label="不附加"
-            all-label="全部功能"
-            @update:model-value="setSelectedTargetsForKind(kind.key, $event)"
-          />
-        </UbRow>
-      </UbSection>
+          <UbRow label="附加主体参数" hint="填写 YAML 对象，合并进最终请求体（custom_include_body）。" stack>
+            <UbTextarea v-model="draft.bodyParams" :rows="3" mono aria-label="附加主体参数" placeholder="response_format:&#10;  type: json_object&#10;top_k: 50" />
+          </UbRow>
+          <UbRow label="排除主体参数" hint="从最终请求体删除这些字段（custom_exclude_body）。" stack>
+            <UbTextarea v-model="draft.excludeBodyParams" :rows="2" mono aria-label="排除主体参数" placeholder="top_p, reasoning_effort" />
+          </UbRow>
+          <UbRow
+            label="提示词后处理"
+            hint="默认严格（与旧版一致）；未选择＝原样透传，可保留中部 system 段角色。分组只决定消息改写策略，不剥离 tools 字段。仅经酒馆转接发送时生效。"
+            stack
+          >
+            <UbSelect
+              :options="promptPostProcessingOptions"
+              :model-value="draft.promptPostProcessing"
+              :disabled="draft.sendChannel === 'direct'"
+              placeholder="未选择"
+              aria-label="提示词后处理"
+              @update:model-value="setPromptPostProcessing"
+            />
+          </UbRow>
+          <UbRow label="客户端伪装" stack>
+            <template #hint>
+              选择客户端身份后，其特征请求头会合并进下方附加请求标头（受管身份键统一替换，其余行保留），用于部分屏蔽第三方客户端的供应商。
+              <strong class="ub-api__danger-hint">不清楚用途请不要选择；启用后的风险自行评估，后果自担。</strong>
+            </template>
+            <UbSelect
+              :options="clientPresetOptions"
+              :model-value="matchedClientPresetId"
+              :disabled="draft.publicServiceMode"
+              :placeholder="draft.publicServiceMode ? '已开启公益站兼容，不可使用客户端伪装' : '请选择'"
+              aria-label="客户端伪装"
+              @update:model-value="applyClientPreset($event)"
+            />
+          </UbRow>
+          <UbRow label="附加请求标头" hint="每行一个 Header: Value，追加到请求头。" stack>
+            <UbTextarea v-model="draft.requestHeaders" :rows="2" mono aria-label="附加请求标头" placeholder="X-Custom-Header: value" />
+          </UbRow>
+          <UbRow
+            label="独特会话请求头"
+            hint="开启后自动附加按角色卡与功能（含剧情阶段/任务、填表分组）区分的稳定 UUID 请求头，用于辅助网关/中转做提示词缓存隔离；若「附加请求标头」已手写同名头则优先用你手写的。"
+          >
+            <UbSwitch
+              :model-value="draft.uniqueSessionHeaderEnabled"
+              aria-label="独特会话请求头"
+              @update:model-value="toggleUniqueSessionHeader($event)"
+            />
+          </UbRow>
+          <UbRow
+            v-if="draft.uniqueSessionHeaderEnabled"
+            label="会话请求头名称"
+            hint="默认 x-unbirthdb-session，可直接改中间的 unbirthdb 或整个标头名；留空时使用默认名。"
+            stack
+          >
+            <UbInput
+              v-model="draft.uniqueSessionHeaderName"
+              autocomplete="off"
+              :placeholder="DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU"
+              aria-label="会话请求头名称"
+            />
+          </UbRow>
+        </UbDisclosure>
+
+        <UbDisclosure
+          :id="`${idPrefix}-extra-prompts`"
+          label="附加提示词"
+          :meta="extraPromptsSummary"
+          :expanded="expandedGroups.extraPrompts"
+          @toggle="expandedGroups.extraPrompts = !expandedGroups.extraPrompts"
+        >
+          <UbRow
+            v-for="kind in extraPromptKinds"
+            :key="kind.key"
+            :label="kind.label"
+            :hint="kind.hint"
+          >
+            <UbMultiSelect
+              :options="extraPromptTargetOptions"
+              :model-value="selectedTargetsForKind(kind.key)"
+              :title="`${kind.label} · 附加到`"
+              :hint="kind.targetsHint"
+              :aria-label="kind.label"
+              empty-label="不附加"
+              all-label="全部功能"
+              @update:model-value="setSelectedTargetsForKind(kind.key, $event)"
+            />
+          </UbRow>
+        </UbDisclosure>
+      </div>
 
       <div class="ub-api__savebar" :class="{ 'is-dirty': draftDirty || !!draftError }">
         <p class="ub-api__savebar-text" :class="{ 'is-error': !!draftError }">
@@ -421,6 +505,8 @@
         </UbButton>
       </div>
     </form>
+    </template>
+    </template>
 
     <!-- 删除决策预设（含改绑或解除绑定）弹窗 -->
     <UbSheet
@@ -459,7 +545,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import {
   CLIENT_HEADER_PRESETS_ACU,
   CLIENT_HEADER_PRESET_NONE_ACU,
@@ -515,19 +601,23 @@ import {
 import { assertSafeHttpEndpoint_ACU } from '../../shared/utils';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
-import UbIconButton from '../ui/UbIconButton.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbInput from '../ui/UbInput.vue';
 import UbMultiSelect, { type UbMultiSelectOption } from '../ui/UbMultiSelect.vue';
 import UbPresetPicker, { type UbPresetItem } from '../ui/UbPresetPicker.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
+import UbSegmented from '../ui/UbSegmented.vue';
 import UbSelect, { type UbSelectOption } from '../ui/UbSelect.vue';
 import UbSheet from '../ui/UbSheet.vue';
 import UbSwitch from '../ui/UbSwitch.vue';
 import UbTextarea from '../ui/UbTextarea.vue';
 import OpencodeGoUsage from './OpencodeGoUsage.vue';
 
-withDefaults(defineProps<{ idPrefix?: string }>(), { idPrefix: 'api' });
+const props = withDefaults(defineProps<{ idPrefix?: string; mode?: 'full' | 'compact' }>(), {
+  idPrefix: 'api',
+  mode: 'full',
+});
 const emit = defineEmits<{ (e: 'update:editingKind', kind: 'normal' | 'decision'): void }>();
 
 const NORMAL_PREFIX = 'normal:';
@@ -617,6 +707,131 @@ const extraPromptKinds = EXTRA_PROMPT_KIND_KEYS_ACU.map(key => ({ key, ...EXTRA_
 const store = useApiPresetStore();
 const dialogStore = useDialogStore();
 const toast = useToastStore();
+
+const editorRoot = ref<HTMLElement | null>(null);
+const compactEditing = ref(false);
+const compactPickerOpen = ref(false);
+const expandedGroups = reactive({
+  generation: false,
+  behavior: false,
+  advanced: false,
+  extraPrompts: false,
+});
+
+const streamingModeOptions = [
+  { value: 'inherit', label: '跟随全局' },
+  { value: 'on', label: '开启' },
+  { value: 'off', label: '明确关闭' },
+];
+
+const onlyDecisionPresets = computed(() => !store.hasPresets && store.hasDecisionPresets);
+const showCompactSummary = computed(() =>
+  props.mode === 'compact' && store.hasPresets && !compactEditing.value,
+);
+
+const streamingModeValue = computed(() => {
+  if (draft.streamingEnabled === true) return 'on';
+  if (draft.streamingEnabled === false) return 'off';
+  return 'inherit';
+});
+
+function setStreamingMode(value: string): void {
+  if (value === 'on') draft.streamingEnabled = true;
+  else if (value === 'off') draft.streamingEnabled = false;
+  else draft.streamingEnabled = undefined;
+}
+
+const generationSummary = computed(() => {
+  const parts = [`最大回复 ${draft.max_tokens}`, `温度 ${draft.temperature}`];
+  if (String(draft.contextLimitTokens ?? '').trim() !== '') parts.push(`上限 ${draft.contextLimitTokens}`);
+  if (draft.reasoningEffort) parts.push(`思考 ${draft.reasoningEffort}`);
+  return parts.join(' · ');
+});
+
+const behaviorSummary = computed(() => {
+  const streamText = draft.streamingEnabled === true ? '流式开' : draft.streamingEnabled === false ? '流式关' : '流式跟随全局';
+  const parts = [streamText];
+  if (draft.publicServiceMode) parts.push('公益站限速');
+  if (String(draft.maxConcurrency ?? '').trim() !== '') parts.push(`并发 ${draft.maxConcurrency}`);
+  if (draft.nonPrefillSupport) parts.push('非预填充');
+  return parts.join(' · ');
+});
+
+const advancedSummary = computed(() => {
+  const custom: string[] = [];
+  if (draft.bodyParams.trim()) custom.push('附加主体');
+  if (draft.excludeBodyParams.trim()) custom.push('排除主体');
+  if (draft.promptPostProcessing !== 'strict') custom.push('后处理已改');
+  if (draft.requestHeaders.trim()) custom.push('自定义标头');
+  if (draft.uniqueSessionHeaderEnabled) custom.push('独特会话头');
+  return custom.length ? custom.join(' · ') : '默认';
+});
+
+const extraPromptsSummary = computed(() => {
+  const count = extraPromptKinds.filter(kind => selectedTargetsForKind(kind.key).length > 0).length;
+  return count > 0 ? `已附加 ${count} 项` : '不附加';
+});
+
+function retryReadConfig(): void {
+  store.refreshFromSettings();
+  if (!store.readError) syncActiveDraft();
+}
+
+function openCompactEditor(): void {
+  compactPickerOpen.value = false;
+  compactEditing.value = true;
+}
+
+async function closeCompactEditor(): Promise<void> {
+  if (!(await confirmDiscardUnsavedIfNeeded())) return;
+  compactEditing.value = false;
+  compactPickerOpen.value = false;
+  syncActiveDraft();
+}
+
+function startCompactCreateDraft(): void {
+  compactPickerOpen.value = false;
+  compactEditing.value = true;
+  startCreateDraft();
+}
+
+async function onCompactPickPresetItem(rawValue: string): Promise<void> {
+  await onPickPresetItem(rawValue);
+  if (rawValue.startsWith(DECISION_PREFIX)) {
+    compactEditing.value = true;
+  }
+  compactPickerOpen.value = false;
+}
+
+function revealSection(sectionId: string): void {
+  if (props.mode === 'compact' && !compactEditing.value && sectionId !== `${props.idPrefix}-preset`) {
+    compactEditing.value = true;
+  }
+  if (sectionId === `${props.idPrefix}-generation`) expandedGroups.generation = true;
+  else if (sectionId === `${props.idPrefix}-behavior`) expandedGroups.behavior = true;
+  else if (sectionId === `${props.idPrefix}-advanced`) expandedGroups.advanced = true;
+  else if (sectionId === `${props.idPrefix}-extra-prompts`) expandedGroups.extraPrompts = true;
+}
+
+function focusFieldAfterExpand(
+  group: keyof typeof expandedGroups | null,
+  ariaLabel: string,
+): void {
+  if (props.mode === 'compact') compactEditing.value = true;
+  if (group) expandedGroups[group] = true;
+  void nextTick(() => {
+    const field = editorRoot.value?.querySelector<HTMLElement>(`[aria-label="${ariaLabel}"]`);
+    if (!field) return;
+    try {
+      field.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch {
+      field.scrollIntoView?.();
+    }
+    field.focus?.();
+  });
+}
+
+defineExpose({ revealSection });
 
 const formMode = ref<'empty' | 'edit' | 'create'>('empty');
 // 正在编辑的原记录类型与标识（与当前聊天普通预设解耦）
@@ -888,6 +1103,11 @@ function syncActiveDraft(): void {
     loadDecisionPresetIntoForm(store.decisionPresets[0]);
     return;
   }
+  if (props.mode === 'compact') {
+    compactEditing.value = true;
+    startCreateDraft();
+    return;
+  }
   loadNormalPresetIntoForm(null);
 }
 
@@ -1093,24 +1313,29 @@ async function deletePreset(name: string): Promise<void> {
 function validateNormalDraft(): boolean {
   if (!draft.name.trim()) {
     draftError.value = '预设名称不能为空。';
+    focusFieldAfterExpand(null, '预设名称');
     return false;
   }
   if (!draft.url.trim()) {
     draftError.value = '自定义 API 需要填写端点（基础 URL）。';
+    focusFieldAfterExpand(null, '端点');
     return false;
   }
   try {
     assertSafeHttpEndpoint_ACU(draft.url.trim());
   } catch (e: any) {
     draftError.value = String(e?.message || '端点地址不安全，请检查 URL。');
+    focusFieldAfterExpand(null, '端点');
     return false;
   }
   if (!draft.model.trim()) {
     draftError.value = '自定义 API 需要填写模型。';
+    focusFieldAfterExpand(null, '模型名');
     return false;
   }
   if (String(draft.contextLimitTokens ?? '').trim() !== '' && normalizeContextLimitTokens_ACU(draft.contextLimitTokens) === undefined) {
     draftError.value = '上下文上限必须为正整数，或留空表示不限制。';
+    focusFieldAfterExpand('generation', '上下文上限');
     return false;
   }
   const rawMaxConcurrency = String(draft.maxConcurrency ?? '').trim();
@@ -1118,11 +1343,13 @@ function validateNormalDraft(): boolean {
     const parsedConcurrency = Number(rawMaxConcurrency);
     if (!Number.isFinite(parsedConcurrency) || !Number.isInteger(parsedConcurrency) || parsedConcurrency < 1) {
       draftError.value = '并发限制必须为正整数，或留空表示不限制。';
+      focusFieldAfterExpand('behavior', '并发限制');
       return false;
     }
   }
   if (draft.uniqueSessionHeaderEnabled && !isValidUniqueSessionHeaderName_ACU(draft.uniqueSessionHeaderName)) {
     draftError.value = '会话请求头名称仅支持字母、数字、连字符和下划线，且不能使用认证或协议保留标头。';
+    focusFieldAfterExpand('advanced', '会话请求头名称');
     return false;
   }
   draftError.value = '';
@@ -1132,6 +1359,7 @@ function validateNormalDraft(): boolean {
 function validateDecisionDraft(): boolean {
   if (!decisionDraft.name.trim()) {
     draftError.value = '预设名称不能为空。';
+    focusFieldAfterExpand(null, '预设名称');
     return false;
   }
   const checked = validateDecisionConnection_ACU({
@@ -1142,10 +1370,13 @@ function validateDecisionDraft(): boolean {
   });
   if (checked.endpointError) {
     draftError.value = checked.endpointError;
+    focusFieldAfterExpand(null, '决策接口地址');
     return false;
   }
   if (checked.missing) {
     draftError.value = `请填写${checked.missing}。`;
+    const missingLabel = checked.missing.includes('地址') ? '决策接口地址' : checked.missing.includes('密钥') ? 'API 密钥' : '模型名';
+    focusFieldAfterExpand(null, missingLabel);
     return false;
   }
   draftError.value = '';
@@ -1202,6 +1433,9 @@ function saveValidatedNormalDraft(): void {
   }
   store.refreshFromSettings();
   loadNormalPresetIntoForm(store.activePreset);
+  if (props.mode === 'compact' && store.hasPresets) {
+    compactEditing.value = false;
+  }
   toast.success('已保存当前 API 预设。');
 }
 
@@ -1282,9 +1516,65 @@ watch(
 
 .ub-api__picker {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--ub-s2);
   padding: var(--ub-s3) var(--ub-s4);
+}
+
+.ub-api__picker > :first-child {
+  flex: 1 1 calc(var(--ub-u) * 200);
+}
+
+.ub-api__picker--border-top {
+  border-top: 1px solid var(--ub-line-soft);
+}
+
+.ub-api__summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ub-s3);
+  padding: var(--ub-s4);
+}
+
+.ub-api__summary-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ub-api__summary-name {
+  color: var(--ub-text);
+  font-size: var(--ub-fs-md);
+  font-weight: 700;
+}
+
+.ub-api__summary-meta {
+  color: var(--ub-text-3);
+  font-size: var(--ub-fs-xs);
+}
+
+.ub-api__summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ub-s2);
+}
+
+.ub-api__read-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ub-s2);
+}
+
+.ub-api__groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ub-s3);
 }
 
 .ub-api__empty {

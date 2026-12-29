@@ -313,6 +313,9 @@ describe('FormFillPage', () => {
   it('标签筛选里的 tableEdit 解析开关会保存设置', async () => {
     const { mount, settings, saveSettings } = await mountFormFillPage(createSettings(), 'table');
 
+    document.querySelector<HTMLButtonElement>('#tbl-filter > button.ub-disc__head')!.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+
     const toggle = document.querySelector(
       'button[data-acu-setting-key="tableEditLastPairOnly"]',
     ) as HTMLButtonElement;
@@ -343,7 +346,8 @@ describe('FormFillPage', () => {
 
     const updatePanel = document.getElementById('ff-update')!;
     expect(updatePanel.querySelectorAll<HTMLInputElement>('input[type="number"]')).toHaveLength(0);
-    expect(updatePanel.textContent || '').toContain('高级参数');
+    expect(updatePanel.textContent || '').toContain('触发条件');
+    expect(updatePanel.textContent || '').toContain('批处理与重试');
 
     const intervalRow = Array.from(updatePanel.querySelectorAll<HTMLElement>('.ub-row'))
       .find(row => (row.textContent || '').includes('自动填表间隔'))!;
@@ -388,13 +392,13 @@ describe('FormFillPage', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('最大并发更新组数在填表工作台的高级参数里，修改后保存', async () => {
+  it('最大并发更新组数在填表工作台的「批处理与重试」里，修改后保存', async () => {
     const { mount, settings, saveSettings } = await mountFormFillPage({ ...createSettings(), maxConcurrentGroups: 1 });
 
     const updatePanel = document.getElementById('ff-update')!;
     expect(updatePanel.querySelector('input[aria-label="最大并发更新组数"]')).toBeNull();
     Array.from(updatePanel.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'))
-      .find(button => (button.textContent || '').includes('高级参数'))!.click();
+      .find(button => (button.textContent || '').includes('批处理与重试'))!.click();
     await new Promise(resolve => setTimeout(resolve, 0));
 
     const input = updatePanel.querySelector<HTMLInputElement>('input[aria-label="最大并发更新组数"]')!;
@@ -406,15 +410,17 @@ describe('FormFillPage', () => {
     expect(settings.maxConcurrentGroups).toBe(4);
     expect(saveSettings).toHaveBeenCalled();
     await new Promise(resolve => setTimeout(resolve, 0));
-    // 并发数改大也算自定义
-    expect(Array.from(updatePanel.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'))
-      .find(button => (button.textContent || '').includes('高级参数'))!.textContent).toContain('自定义');
+    // 并发数改大也算自定义，且折叠摘要显示实际并发数
+    const batchButtonText = Array.from(updatePanel.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'))
+      .find(button => (button.textContent || '').includes('批处理与重试'))!.textContent || '';
+    expect(batchButtonText).toContain('自定义');
+    expect(batchButtonText).toContain('并发 4 组');
 
     mount.__resetAcuV2MountForTests();
   });
 
-  it('G03-05：高级参数徽标看全部 8 项——改任一项即「自定义」，恢复默认值回「默认」', async () => {
-    // 全部字段取默认值：徽标起步必须是「默认」
+  it('G03-05：分组徽标看全部 8 项——改任一项即「自定义」，恢复默认值回「默认」', async () => {
+    // 全部字段取默认值：两个分组徽标起步必须是「默认」
     const defaults = {
       ...createSettings(),
       autoUpdateThreshold: 3,
@@ -429,11 +435,15 @@ describe('FormFillPage', () => {
     const { mount, settings } = await mountFormFillPage(defaults);
 
     const updatePanel = document.getElementById('ff-update')!;
-    const advancedButton = () => Array.from(updatePanel.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'))
-      .find(button => (button.textContent || '').includes('高级参数'))!;
-    expect(advancedButton().textContent).toContain('默认');
+    const triggerButton = () => Array.from(updatePanel.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'))
+      .find(button => (button.textContent || '').includes('触发条件'))!;
+    const batchButton = () => Array.from(updatePanel.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'))
+      .find(button => (button.textContent || '').includes('批处理与重试'))!;
+    expect(triggerButton().textContent).toContain('默认');
+    expect(batchButton().textContent).toContain('默认');
 
-    advancedButton().click();
+    triggerButton().click();
+    batchButton().click();
     await new Promise(resolve => setTimeout(resolve, 0));
 
     const setField = async (label: string, value: string) => {
@@ -445,24 +455,25 @@ describe('FormFillPage', () => {
       await new Promise(resolve => setTimeout(resolve, 0));
     };
 
-    // 这三项此前完全不参与判据：改任何一项都应显示「自定义」
+    // 批处理与重试里的重试与最小长度：改任何一项都应显示「自定义」
     await setField('填表最大重试', '5');
     expect(settings.tableMaxRetries).toBe(5);
-    expect(advancedButton().textContent).toContain('自定义');
+    expect(batchButton().textContent).toContain('自定义');
     await setField('填表最大重试', '3');
-    expect(advancedButton().textContent).toContain('默认');
+    expect(batchButton().textContent).toContain('默认');
 
     await setField('填表 AI 回复最小长度', '0');
     expect(settings.tableFillMinResponseLength).toBe(0);
-    expect(advancedButton().textContent).toContain('自定义');
+    expect(batchButton().textContent).toContain('自定义');
     await setField('填表 AI 回复最小长度', '500');
-    expect(advancedButton().textContent).toContain('默认');
+    expect(batchButton().textContent).toContain('默认');
 
+    // 触发条件里的正文最小长度
     await setField('正文回复最小长度', '800');
     expect(settings.autoUpdateTokenThreshold).toBe(800);
-    expect(advancedButton().textContent).toContain('自定义');
+    expect(triggerButton().textContent).toContain('自定义');
     await setField('正文回复最小长度', '500');
-    expect(advancedButton().textContent).toContain('默认');
+    expect(triggerButton().textContent).toContain('默认');
 
     // 保留例外：skipUpdateFloors=1 是本节外「最新层不填表」开关的档位，不算自定义
     const skipRow = Array.from(updatePanel.querySelectorAll<HTMLElement>('.ub-row'))
@@ -471,29 +482,32 @@ describe('FormFillPage', () => {
     await Promise.resolve();
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(settings.skipUpdateFloors).toBe(1);
-    expect(advancedButton().textContent).toContain('默认');
+    expect(triggerButton().textContent).toContain('默认');
 
     // 跳过多于 1 层才是自定义
     await setField('跳过最新回复数', '2');
     expect(settings.skipUpdateFloors).toBe(2);
-    expect(advancedButton().textContent).toContain('自定义');
+    expect(triggerButton().textContent).toContain('自定义');
     await setField('跳过最新回复数', '1');
 
-    // 自动填表间隔选内置档位（每 3 / 每 5 层）联动改了三项高级参数，但不算自定义；手调成非档位组合才算
+    // 自动填表间隔选内置档位（每 3 / 每 5 层）联动改了三项参数，但不算自定义；手调成非档位组合才算
     await setField('批处理层数', '5');
-    expect(advancedButton().textContent).toContain('自定义');
+    expect(batchButton().textContent).toContain('自定义');
     await setField('批处理层数', '3');
-    expect(advancedButton().textContent).toContain('默认');
+    expect(batchButton().textContent).toContain('默认');
     // 三项凑成「每 3 层」内置档位（上下文 3 / 频率 3 / 批处理 3）：仍是默认
     await setField('自动填表频率', '3');
     expect(settings.autoUpdateFrequency).toBe(3);
-    expect(advancedButton().textContent).toContain('默认');
+    expect(triggerButton().textContent).toContain('默认');
 
     mount.__resetAcuV2MountForTests();
   });
 
   it('添加排除规则会写入结构化规则', async () => {
     const { mount, settings, saveSettings } = await mountFormFillPage(createSettings(), 'table');
+
+    document.querySelector<HTMLButtonElement>('#tbl-filter > button.ub-disc__head')!.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
 
     const excludeList = Array.from(document.querySelectorAll<HTMLElement>('#tbl-filter .ub-rules'))
       .find(list => (list.querySelector('.ub-rules__label')?.textContent || '').includes('排除规则'))!;
@@ -603,10 +617,26 @@ describe('FormFillPage · 手动填表面板', () => {
     mount.__resetAcuV2MountForTests();
   });
 
+  async function openRangeRefillPanel(): Promise<HTMLElement> {
+    const panel = document.getElementById('ff-manual')!;
+    const toggle = Array.from(panel.querySelectorAll<HTMLButtonElement>('button'))
+      .find(btn => btn.textContent?.includes('按范围重填'))!;
+    if (toggle.getAttribute('aria-expanded') !== 'true') {
+      toggle.click();
+      await new Promise(r => setTimeout(r, 0));
+    }
+    return panel;
+  }
+
+  function findRefillExecButton(scope: ParentNode = document): HTMLButtonElement {
+    return Array.from(scope.querySelectorAll<HTMLButtonElement>('button'))
+      .find(btn => btn.textContent?.includes('重填所选表'))!;
+  }
+
   it('手动参数保存到独立字段，不改自动更新设置', async () => {
     const { mount, settings, saveSettings } = await mountFormFillPage();
 
-    const panel = document.getElementById('ff-manual')!;
+    const panel = await openRangeRefillPanel();
     const depthRow = Array.from(panel.querySelectorAll<HTMLElement>('.ub-row'))
       .find(row => (row.textContent || '').includes('手动处理最近 N 条 AI 回复'))!;
     const batchRow = Array.from(panel.querySelectorAll<HTMLElement>('.ub-row'))
@@ -664,9 +694,8 @@ describe('FormFillPage · 手动填表面板', () => {
       return { success: true };
     });
 
-    const button = Array.from(document.querySelectorAll('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
-    button.click();
+    const panel = await openRangeRefillPanel();
+    findRefillExecButton(panel).click();
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
 
@@ -684,9 +713,8 @@ describe('FormFillPage · 手动填表面板', () => {
     // service 层失败文案自带回滚说明（与 failManualRefillSession 同形），页面只展示一次。
     orchestrate.mockResolvedValueOnce({ success: false, error: '模型 404：API 不可用。（本次未写入任何数据，已回滚清理）', rolledBackCleanup: true });
 
-    const button = Array.from(document.querySelectorAll('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
-    button.click();
+    const panel = await openRangeRefillPanel();
+    findRefillExecButton(panel).click();
     await waitForDialogLayer();
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
@@ -703,9 +731,8 @@ describe('FormFillPage · 手动填表面板', () => {
     const { mount, orchestrate } = await mountFormFillPage();
     orchestrate.mockResolvedValueOnce({ success: false, error: '模型 404：API 不可用。' });
 
-    const button = Array.from(document.querySelectorAll('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
-    button.click();
+    const panel = await openRangeRefillPanel();
+    findRefillExecButton(panel).click();
     await waitForDialogLayer();
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
@@ -726,15 +753,13 @@ describe('FormFillPage · 手动填表面板', () => {
       { messageIndex: 4, aiFloor: 3, reason: 'periodic', createdAt: 2 },
     ]);
 
-    const panel = document.getElementById('ff-manual')!;
+    const panel = await openRangeRefillPanel();
     expect(panel.textContent || '').toContain('第 1 条 AI 回复（初始）');
     expect(panel.textContent || '').toContain('第 3 条 AI 回复（定期）');
-    expect(panel.textContent || '').toContain('预计处理范围：第 1~3 条 AI 回复');
+    expect(panel.textContent || '').toContain('预计重填范围：第 1~3 条 AI 回复');
     expect(panel.textContent || '').not.toContain('危险：本次重填会覆盖当前聊天里所有存档进度');
 
-    const button = Array.from(panel.querySelectorAll('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
-    button.click();
+    findRefillExecButton(panel).click();
     await waitForDialogLayer();
 
     const danger = document.querySelector<HTMLElement>('.ub-dialog__danger');
@@ -772,9 +797,8 @@ describe('FormFillPage · 手动填表面板', () => {
       return { success: true };
     });
 
-    const panel = document.getElementById('ff-manual')!;
-    const button = Array.from(panel.querySelectorAll('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
+    const panel = await openRangeRefillPanel();
+    const button = findRefillExecButton(panel);
     button.click();
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
@@ -808,10 +832,8 @@ describe('FormFillPage · 手动填表面板', () => {
       return { success: true };
     });
 
-    const panel = document.getElementById('ff-manual')!;
-    const button = Array.from(panel.querySelectorAll('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
-    button.click();
+    const panel = await openRangeRefillPanel();
+    findRefillExecButton(panel).click();
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
 
@@ -834,10 +856,8 @@ describe('FormFillPage · 手动填表面板', () => {
       return { success: false, error: '手动更新已终止。' };
     });
 
-    const panel = document.getElementById('ff-manual')!;
-    const button = Array.from(panel.querySelectorAll('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
-    button.click();
+    const panel = await openRangeRefillPanel();
+    findRefillExecButton(panel).click();
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
 
@@ -870,9 +890,8 @@ describe('FormFillPage · 手动填表面板', () => {
       return { success: false, error: '手动更新已终止。' };
     });
 
-    const panel = document.getElementById('ff-manual')!;
-    Array.from(panel.querySelectorAll<HTMLButtonElement>('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表'))!.click();
+    const panel = await openRangeRefillPanel();
+    findRefillExecButton(panel).click();
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
 
@@ -892,10 +911,10 @@ describe('FormFillPage · 手动填表面板', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('手动填表附加要求常驻显示，填写后传给本次执行', async () => {
+  it('展开按范围重填后填写附加要求，执行时传给本次填表', async () => {
     const { mount, manualExtraHintSetter } = await mountFormFillPage();
 
-    const panel = document.getElementById('ff-manual')!;
+    const panel = await openRangeRefillPanel();
     const textarea = panel.querySelector<HTMLTextAreaElement>('textarea[aria-label="本次填表附加要求"]')!;
     expect(textarea).not.toBeNull();
 
@@ -903,9 +922,7 @@ describe('FormFillPage · 手动填表面板', () => {
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
     await Promise.resolve();
 
-    const button = Array.from(panel.querySelectorAll('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表')) as HTMLButtonElement;
-    button.click();
+    findRefillExecButton(panel).click();
     await clickDialogButton('确认并继续');
     await new Promise(r => setTimeout(r, 0));
 
@@ -979,10 +996,10 @@ describe('FormFillPage · 手动填表面板', () => {
       await new Promise<void>(resolve => { releaseCatchUp = resolve; });
       return { success: false, outcome: 'stopped', committedBucketCount: 1 };
     });
+    const panel = await openRangeRefillPanel();
     const catchUpButton = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
       .find(btn => btn.textContent?.includes('一键追平还没填的内容'))!;
-    const manualButton = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
-      .find(btn => btn.textContent?.includes('执行手动填表'))!;
+    const manualButton = findRefillExecButton(panel);
 
     catchUpButton.click();
     await new Promise(r => setTimeout(r, 0));

@@ -111,7 +111,7 @@ function onWheel(ev: WheelEvent): void {
   background: var(--ub-input-bg);
   color: var(--ub-text);
   font: inherit;
-  font-size: var(--ub-fs-sm);
+  font-size: var(--ub-fs-md);
   outline: none;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }

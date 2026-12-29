@@ -100,7 +100,7 @@ function onChange(ev: Event): void {
   background: var(--ub-input-bg);
   color: var(--ub-text);
   font: inherit;
-  font-size: var(--ub-fs-sm);
+  font-size: var(--ub-fs-md);
   text-overflow: ellipsis;
   cursor: pointer;
   outline: none;

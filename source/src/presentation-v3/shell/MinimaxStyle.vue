@@ -23,9 +23,9 @@ void 0;
   --ub-r-panel: 8px;
   --ub-r-control: 6px;
   --ub-r-overlay: 12px;
-  --ub-control-h: calc(var(--ub-u) * 34);
-  --ub-control-h-sm: calc(var(--ub-u) * 28);
-  --ub-rail-w: calc(var(--ub-u) * 236);
+  --ub-control-h: calc(var(--ub-u) * 38);
+  --ub-control-h-sm: calc(var(--ub-u) * 34);
+  --ub-rail-w: calc(var(--ub-u) * 244);
 
   --ub-line: var(--acu-border-2);
   --ub-line-soft: var(--acu-border);
@@ -37,6 +37,13 @@ void 0;
   --ub-toast-bg: var(--acu-bg-1);
   --ub-card-shadow: none;
   --ub-focus-ring: 0 0 0 2px color-mix(in srgb, var(--acu-accent) 30%, transparent);
+}
+
+@media (pointer: coarse) {
+  .ub-app[data-ub-style="minimax"] {
+    --ub-control-h: max(44px, calc(var(--ub-u) * 44));
+    --ub-control-h-sm: max(44px, calc(var(--ub-u) * 44));
+  }
 }
 
 .ub-app[data-ub-style="minimax"] ::selection {
@@ -80,7 +87,7 @@ void 0;
 }
 
 .ub-app[data-ub-style="minimax"] .ub-section__title {
-  font-size: var(--ub-fs-md);
+  font-size: var(--ub-fs-lg);
   letter-spacing: 0;
 }
 

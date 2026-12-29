@@ -84,6 +84,8 @@ interface ApiPresetState {
   decisionModelListGeneration: number;
   decisionMigrationWarning: DecisionMigrationWarningState_ACU | null;
   decisionMigrationSummary: DecisionMigrationSummary_ACU | null;
+  /** 最近一次读取配置失败时的错误信息；存在时页面展示「读取失败，重试」并禁止覆盖为空白配置。 */
+  readError: string;
 }
 
 function clone<T>(value: T): T {
@@ -120,6 +122,7 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
     decisionModelListGeneration: 0,
     decisionMigrationWarning: null,
     decisionMigrationSummary: null,
+    readError: '',
   }),
   getters: {
     defaultPreset(state): AcuV2ApiPreset | null {
@@ -144,21 +147,26 @@ export const useApiPresetStore = defineStore('acu-v2-api-presets', {
      * 聊天切换后的运行配置投影由 service 层 reconcile（loadSettings_ACU 末尾）完成。
      */
     refreshFromSettings(): void {
-      ensureApiSettingsShape_ACU();
-      this.currentChatKey = getCurrentChatKey_ACU();
-      this.presets = clone(settings_ACU.apiPresets);
-      this.decisionPresets = listDecisionApiPresets_ACU();
-      this.decisionMigrationWarning = getDecisionMigrationWarning_ACU();
-      this.decisionMigrationSummary = getLastDecisionMigrationSummary_ACU();
-      const defaultName = findPresetByName_ACU(this.presets, settings_ACU.defaultApiPresetName)
-        ? settings_ACU.defaultApiPresetName
-        : '';
-      this.defaultApiPresetName = defaultName;
+      try {
+        ensureApiSettingsShape_ACU();
+        this.currentChatKey = getCurrentChatKey_ACU();
+        this.presets = clone(settings_ACU.apiPresets);
+        this.decisionPresets = listDecisionApiPresets_ACU();
+        this.decisionMigrationWarning = getDecisionMigrationWarning_ACU();
+        this.decisionMigrationSummary = getLastDecisionMigrationSummary_ACU();
+        const defaultName = findPresetByName_ACU(this.presets, settings_ACU.defaultApiPresetName)
+          ? settings_ACU.defaultApiPresetName
+          : '';
+        this.defaultApiPresetName = defaultName;
 
-      this.activePresetName = resolveDisplayedActiveApiPresetName_ACU(this.currentChatKey);
-      const currentConfig = resolveCurrentConfigStatus();
-      this.currentConfigReady = currentConfig.ready;
-      this.currentConfigLabel = currentConfig.label;
+        this.activePresetName = resolveDisplayedActiveApiPresetName_ACU(this.currentChatKey);
+        const currentConfig = resolveCurrentConfigStatus();
+        this.currentConfigReady = currentConfig.ready;
+        this.currentConfigLabel = currentConfig.label;
+        this.readError = '';
+      } catch (error: any) {
+        this.readError = error?.message || '读取 API 配置失败';
+      }
     },
     saveDecisionPreset(input: DecisionApiPresetInput_ACU): DecisionApiPresetWriteResult_ACU {
       const result = saveDecisionApiPreset_ACU(input);

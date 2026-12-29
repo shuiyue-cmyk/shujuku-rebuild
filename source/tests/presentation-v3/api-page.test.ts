@@ -42,6 +42,14 @@ function typeValue(el: HTMLInputElement, value: string): void {
   el.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+async function openDisclosure(pageEl: HTMLElement, id: string): Promise<void> {
+  const btn = pageEl.querySelector<HTMLButtonElement>(`#${id} > button.ub-disc__head`);
+  if (btn && btn.getAttribute('aria-expanded') !== 'true') {
+    btn.click();
+    await flush();
+  }
+}
+
 let cleanup: (() => void) | null = null;
 afterEach(() => {
   cleanup?.();
@@ -89,6 +97,7 @@ describe('API 页', () => {
 
   it('不合步进的数值（温度 0.73）也能保存：不交给浏览器原生校验去静默拦截', { timeout: 60_000 }, async () => {
     const { page, input, settings } = await mountApiPage();
+    await openDisclosure(page(), 'api-generation');
     typeValue(input('温度'), '0.73');
     await flush();
     byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
@@ -420,10 +429,11 @@ describe('API 页', () => {
     it('位于表单最下方，默认不附加；每条提示词独立多选目标，按预设保存与切换回显', { timeout: 60_000 }, async () => {
       const { page, settings } = await mountApiPage();
 
-      // 位于表单最下方（最后一个 section），采用多选下拉而非开关
-      const formSections = [...page().querySelectorAll<HTMLElement>('form > section[data-ub-section]')];
-      expect(formSections.at(-1)?.dataset.ubSection).toBe('api-extra-prompts');
-      expect(page().querySelector('[data-ub-section="api-extra-prompts"] [role="switch"]')).toBeNull();
+      // 位于折叠分组最下方（最后一个分组），展开后采用多选下拉而非开关
+      const disclosures = [...page().querySelectorAll<HTMLElement>('.ub-api__groups > .ub-disc')];
+      expect(disclosures.at(-1)?.id).toBe('api-extra-prompts');
+      await openDisclosure(page(), 'api-extra-prompts');
+      expect(page().querySelector('#api-extra-prompts [role="switch"]')).toBeNull();
 
       // 默认均为「不附加」
       expect(triggerOf(page, '执行边界提示词').textContent?.trim()).toBe('不附加');
@@ -488,8 +498,10 @@ describe('API 页', () => {
   });
 
   describe('并发限制', () => {
-    it('留空保存不写入 maxConcurrency 键；正整数正常保存与回显；非法值阻止保存并提示', { timeout: 60_000 }, async () => {
+    it('留空保存不写入 maxConcurrency 键；正整数正常保存与回显；非法值阻止保存并提示并自动展开定位', { timeout: 60_000 }, async () => {
       const { page, input, settings } = await mountApiPage();
+      await openDisclosure(page(), 'api-behavior');
+      await openDisclosure(page(), 'api-generation');
 
       const concurrencyInput = input('并发限制');
       expect(concurrencyInput).toBeTruthy();
@@ -504,13 +516,18 @@ describe('API 页', () => {
       const savedEmpty = settings.apiPresets.find((p: any) => p.name === 'beta');
       expect('maxConcurrency' in savedEmpty.apiConfig).toBe(false);
 
-      // 非法值 0 / 1.5 / -2 均阻止保存并提示
+      // 非法值 0 / 1.5 / -2 均阻止保存并提示；即使分组收起，保存失败也会自动展开定位
       for (const bad of ['0', '1.5', '-2']) {
         typeValue(input('并发限制'), bad);
         await flush();
+        // 收起「请求行为」再提交，验证保存失败时会自动展开
+        page().querySelector<HTMLButtonElement>('#api-behavior > button.ub-disc__head')!.click();
+        await flush();
+        expect(page().querySelector('#api-behavior > button.ub-disc__head')?.getAttribute('aria-expanded')).toBe('false');
         byText<HTMLButtonElement>('button', '保存当前预设', page())!.click();
         await flush();
         expect(page().textContent).toContain('并发限制必须为正整数，或留空表示不限制。');
+        expect(page().querySelector('#api-behavior > button.ub-disc__head')?.getAttribute('aria-expanded')).toBe('true');
         expect('maxConcurrency' in settings.apiPresets.find((p: any) => p.name === 'beta').apiConfig).toBe(false);
       }
 

@@ -1,5 +1,5 @@
 <template>
-  <UbPage :sections="sections">
+  <UbPage :sections="sections" @before-jump="onBeforeJump">
     <UbSection
       id="tbl-entries"
       :title="tableCopy.panels.entries.title"
@@ -49,11 +49,12 @@
       </div>
     </UbSection>
 
-    <UbSection
+    <UbDisclosure
       id="tbl-filter"
-      :title="formFillCopy.panels.filter.title"
-      :description="formFillCopy.panels.filter.description"
-      icon="fa-solid fa-filter"
+      :label="formFillCopy.panels.filter.title"
+      :meta="filterSummary"
+      :expanded="filterOpen"
+      @toggle="filterOpen = !filterOpen"
     >
       <UbRow
         label="丢弃纯越权 SQL 语句"
@@ -94,7 +95,7 @@
           @update:model-value="settings.setExcludeRules($event)"
         />
       </UbRow>
-    </UbSection>
+    </UbDisclosure>
 
     <PromptSegmentsSheet
       :is-open="promptSheetOpen"
@@ -131,6 +132,7 @@ import WorldbookTargetSelect from '../parts/WorldbookTargetSelect.vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbPage from '../ui/UbPage.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbRulePairs from '../ui/UbRulePairs.vue';
@@ -144,6 +146,17 @@ const injectionWb = useWorldbookSelector();
 
 const injectionTargetLabel = ref('');
 const promptSheetOpen = ref(false);
+const filterOpen = ref(false);
+
+const filterSummary = computed(() => {
+  const parts = [`提取 ${settings.extractRules.value.length} 条`, `排除 ${settings.excludeRules.value.length} 条`];
+  if (!settings.tableEditLastPairOnly.value) parts.push('识别全部标签');
+  return parts.join(' · ');
+});
+
+function onBeforeJump(id: string): void {
+  if (id === 'tbl-filter') filterOpen.value = true;
+}
 
 const sections = [
   { id: 'tbl-entries', label: '附加条目' },

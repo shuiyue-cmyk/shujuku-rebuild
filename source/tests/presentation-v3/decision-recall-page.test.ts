@@ -25,10 +25,18 @@ const switchByToggleKey = (key: string) => document.querySelector<HTMLButtonElem
 const navItem = (pageId: string) => document.querySelector<HTMLElement>(`.ub-nav__item[data-page-id="${pageId}"]`);
 const modeRadio = (label: string) => byText<HTMLButtonElement>('[role="radiogroup"][aria-label="决策召回用法"] [role="radio"]', label);
 const replaceSwitch = () => document.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="由决策召回执行 recall 任务"]');
-/** 召回规则里的「高级设置」默认收起。 */
+/** 召回规则里的「打分分组与并发」默认收起。 */
 async function openAdvancedRules() {
-  byText<HTMLButtonElement>('#dr-rule button[aria-expanded]', '高级设置')!.click();
+  byText<HTMLButtonElement>('#dr-rule button[aria-expanded]', '打分分组与并发')!.click();
   await flush();
+}
+/** 仪表盘里的「管理功能」默认收起。 */
+async function openManageFeatures() {
+  const btn = document.querySelector<HTMLButtonElement>('#dash-manage-features > button.ub-disc__head');
+  if (btn && btn.getAttribute('aria-expanded') !== 'true') {
+    btn.click();
+    await flush();
+  }
 }
 const visibleIds = (router: { visiblePages: Array<{ id: string }> }) => router.visiblePages.map(page => page.id);
 
@@ -50,6 +58,7 @@ describe('决策召回总开关', () => {
     expect(visibleIds(router)).not.toContain('decision-recall');
     expect(navItem('decision-recall')).toBeNull();
 
+    await openManageFeatures();
     switchByToggleKey('decisionRecallEnabled')!.click();
     await flush();
 
@@ -73,6 +82,7 @@ describe('决策召回总开关', () => {
 
   it('仪表盘开关剧情推进不动决策召回', async () => {
     const { settings } = await openPage('dashboard', { enabled: true });
+    await openManageFeatures();
     switchByToggleKey('plotEnabled')!.click();
     await flush();
     expect(settings.plotSettings.enabled).toBe(false);
@@ -198,15 +208,15 @@ describe('DecisionRecallPage', () => {
     for (const label of ['召回条数', '参考最近 AI 回复', '每组条数', '判定次数', '并发数']) {
       expect(rule.querySelector(`input[aria-label="${label}"]`)).toBeNull();
     }
-    const toggle = () => byText<HTMLButtonElement>('#dr-rule button[aria-expanded]', '高级设置')!;
+    const toggle = () => byText<HTMLButtonElement>('#dr-rule button[aria-expanded]', '打分分组与并发')!;
     expect(toggle().textContent).toContain('默认');
 
     await openAdvancedRules();
     for (const label of ['召回条数', '参考最近 AI 回复', '每组条数', '判定次数', '并发数']) {
       expect(rule.querySelector(`input[aria-label="${label}"]`)).not.toBeNull();
     }
-    // 不再套带边框的折叠框，各项直接铺在这一节里
-    expect(rule.querySelector('.ub-disc')).toBeNull();
+    // 复用统一无边框 flush 折叠控件
+    expect(rule.querySelector('.ub-disc--flush')).not.toBeNull();
 
     const input = rule.querySelector<HTMLInputElement>('input[aria-label="判定次数"]')!;
     input.value = '3';

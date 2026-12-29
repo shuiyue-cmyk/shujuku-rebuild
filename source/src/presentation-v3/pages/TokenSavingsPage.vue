@@ -37,14 +37,22 @@
           @update:model-value="toggleAuto"
         />
       </UbRow>
-      <UbRow label="压缩并发数" hint="手动或自动压缩时，每批最多同时处理的条目数。默认 2 条。">
-        <UbInput
-          v-model="concurrencyInput"
-          type="number" :min="1" :step="1"
-          aria-label="压缩并发数"
-          @change="saveConcurrency"
-        />
-      </UbRow>
+      <UbDisclosure
+        label="压缩并发"
+        :meta="`每批并发 ${preferences.concurrency} 条`"
+        :expanded="concurrencyExpanded"
+        flush
+        @toggle="concurrencyExpanded = !concurrencyExpanded"
+      >
+        <UbRow label="压缩并发数" hint="手动或自动压缩时，每批最多同时处理的条目数。默认 2 条。">
+          <UbInput
+            v-model="concurrencyInput"
+            type="number" :min="1" :step="1"
+            aria-label="压缩并发数"
+            @change="saveConcurrency"
+          />
+        </UbRow>
+      </UbDisclosure>
     </UbSection>
 
     <UbSection id="token-savings-manual" title="手动压缩" icon="fa-solid fa-compress" padded>
@@ -137,7 +145,7 @@ import { listWorldbookNamesLive_ACU, loadWorldbookFile_ACU, replaceWorldbookCont
 import {
   listChronicleCompressionItems_ACU,
   replaceChronicleContentsIfUnchanged_ACU,
-} from '../../presentation/bootstrap/api-groups/table-crud-api';
+} from '../../service/optimization/chronicle-compression-service';
 import { captureChatActionScope_ACU, isChatActionScopeCurrent_ACU } from '../../presentation-v2/composables/chat-action-scope';
 import { useApiPresetSelectOptions } from '../../presentation-v2/composables/useApiPresetSelectOptions';
 import { watchChatChanged_ACU } from '../../presentation-v2/composables/useChatChangedListener';
@@ -160,6 +168,7 @@ import { updateTokenSavingsSettings_UB } from '../composables/token-savings-sett
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
 import UbCheck from '../ui/UbCheck.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbInput from '../ui/UbInput.vue';
 import UbPage from '../ui/UbPage.vue';
 import UbRow from '../ui/UbRow.vue';
@@ -174,6 +183,7 @@ const { apiStore, apiPresetSelectOptions, followActiveApiLabel } = useApiPresetS
 const sections = [{ id: 'token-savings-settings', label: '压缩设置' }, { id: 'token-savings-manual', label: '手动压缩' }];
 const preferences = shallowRef(readTokenSavingsSettings_ACU());
 const concurrencyInput = ref<number | string>(preferences.value.concurrency);
+const concurrencyExpanded = ref(false);
 const changingAuto = ref(false);
 const settingsError = ref('');
 const presetOptions = computed(() => {

@@ -142,6 +142,9 @@ describe('PlotPage', () => {
 
     expect(page().textContent || '', '必须向用户暴露伪装发送楼层开关').toContain('伪装发送楼层');
 
+    page().querySelector<HTMLButtonElement>('#plot-experience > button.ub-disc__head')!.click();
+    await wait();
+
     const toggle = page().querySelector('[role="switch"][aria-label*="伪装"]');
     expect(toggle, '伪装开关必须渲染为 role=switch 控件').toBeTruthy();
     expect(toggle?.getAttribute('aria-checked'), '默认应关闭').toBe('false');

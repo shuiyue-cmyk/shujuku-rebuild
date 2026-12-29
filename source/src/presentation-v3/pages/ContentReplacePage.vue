@@ -1,5 +1,5 @@
 <template>
-  <UbPage lead="正文生成后自动检查并润色 AI 回复。下面从上到下依次是：调用参数、替换方式、提示词、标签筛选与手动测试。" :sections="sections">
+  <UbPage lead="正文生成后自动检查并润色 AI 回复。下面从上到下依次是：调用参数、替换方式、提示词、标签筛选与手动测试。" :sections="sections" @before-jump="onBeforeJump">
     <UbCallout v-if="store.message" :kind="store.message.kind">{{ store.message.text }}</UbCallout>
 
     <UbSection id="cr-basic" :title="copy.panels.basic.title" :description="copy.panels.basic.description" icon="fa-solid fa-sliders">
@@ -12,18 +12,26 @@
           @update:model-value="setApiPreset"
         />
       </UbRow>
-      <UbRow label="最小正文长度" hint="低于此值跳过优化。">
-        <UbInput :model-value="store.minLength" type="number" :min="0" :step="10" aria-label="最小正文长度" @change="store.setNumber('minLength', $event)" />
-      </UbRow>
-      <UbRow label="最大替换项数" hint="单次最多接受的建议条数。">
-        <UbInput :model-value="store.maxOptimizations" type="number" :min="1" :max="100" :step="1" aria-label="最大替换项数" @change="store.setNumber('maxOptimizations', $event)" />
-      </UbRow>
-      <UbRow label="循环优化次数" hint="再次检查优化结果，过高会增加等待时间。">
-        <UbInput :model-value="store.loopCount" type="number" :min="1" :max="10" :step="1" aria-label="循环优化次数" @change="store.setNumber('loopCount', $event)" />
-      </UbRow>
-      <UbRow label="自动重试次数" hint="失败时重试次数上限。">
-        <UbInput :model-value="store.retryCount" type="number" :min="1" :max="10" :step="1" aria-label="自动重试次数" @change="store.setNumber('retryCount', $event)" />
-      </UbRow>
+      <UbDisclosure
+        label="循环与重试"
+        :meta="loopRetrySummary"
+        :expanded="loopRetryOpen"
+        flush
+        @toggle="loopRetryOpen = !loopRetryOpen"
+      >
+        <UbRow label="最小正文长度" hint="低于此值跳过优化。">
+          <UbInput :model-value="store.minLength" type="number" :min="0" :step="10" aria-label="最小正文长度" @change="store.setNumber('minLength', $event)" />
+        </UbRow>
+        <UbRow label="最大替换项数" hint="单次最多接受的建议条数。">
+          <UbInput :model-value="store.maxOptimizations" type="number" :min="1" :max="100" :step="1" aria-label="最大替换项数" @change="store.setNumber('maxOptimizations', $event)" />
+        </UbRow>
+        <UbRow label="循环优化次数" hint="再次检查优化结果，过高会增加等待时间。">
+          <UbInput :model-value="store.loopCount" type="number" :min="1" :max="10" :step="1" aria-label="循环优化次数" @change="store.setNumber('loopCount', $event)" />
+        </UbRow>
+        <UbRow label="自动重试次数" hint="失败时重试次数上限。">
+          <UbInput :model-value="store.retryCount" type="number" :min="1" :max="10" :step="1" aria-label="自动重试次数" @change="store.setNumber('retryCount', $event)" />
+        </UbRow>
+      </UbDisclosure>
     </UbSection>
 
     <UbSection id="cr-mode" :title="copy.panels.mode.title" :description="copy.panels.mode.description" icon="fa-solid fa-shuffle">
@@ -97,15 +105,15 @@
             :show-default-action="false"
             @update:model-value="onSelectPreset($event)"
           />
-          <UbIconButton
+          <UbButton
+            size="sm"
             icon="fa-solid fa-pen"
-            variant="solid"
             :title="canEditCurrentPrompt ? '编辑当前提示词' : '默认预设不能直接编辑，请从默认新建后修改'"
             :disabled="!canEditCurrentPrompt"
             @click="openPromptSheetForCurrent"
-          />
-          <UbFileButton icon-only icon="fa-solid fa-download" title="导入预设 JSON" accept="application/json,.json" :disabled="!!store.busyAction" @file="store.importPresets" />
-          <UbIconButton icon="fa-solid fa-gear" title="管理预设" @click="presetSheetOpen = true" />
+          >编辑</UbButton>
+          <UbFileButton size="sm" icon="fa-solid fa-download" title="导入预设 JSON" accept="application/json,.json" :disabled="!!store.busyAction" @file="store.importPresets">导入</UbFileButton>
+          <UbButton size="sm" variant="ghost" icon="fa-solid fa-gear" title="管理预设" @click="presetSheetOpen = true">管理</UbButton>
         </div>
         <UbCallout v-if="promptGroupMissingContent" kind="warning">
           正文替换提示词缺少 $CONTENT 占位符，运行时无法知道要检查哪段正文；请打开编辑器载入默认提示词或补回占位符。
@@ -113,7 +121,13 @@
       </div>
     </UbSection>
 
-    <UbSection id="cr-filter" :title="copy.panels.filter.title" :description="copy.panels.filter.description" icon="fa-solid fa-filter">
+    <UbDisclosure
+      id="cr-filter"
+      :label="copy.panels.filter.title"
+      :meta="filterRulesSummary"
+      :expanded="filterOpen"
+      @toggle="filterOpen = !filterOpen"
+    >
       <UbRow label="提取标签" hint="多个标签逗号分隔，留空不提取。" stack>
         <UbInput :model-value="store.extractTags" placeholder="例如: content,正文" aria-label="提取标签" @update:model-value="store.setString('extractTags', String($event))" />
       </UbRow>
@@ -140,7 +154,7 @@
           @update:model-value="store.setExcludeRules"
         />
       </UbRow>
-    </UbSection>
+    </UbDisclosure>
 
     <UbSection id="cr-test" :title="copy.panels.test.title" :description="copy.panels.test.description" icon="fa-solid fa-flask-vial" padded>
       <UbTextarea
@@ -219,6 +233,7 @@ import PromptSegmentsSheet from '../parts/PromptSegmentsSheet.vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbFileButton from '../ui/UbFileButton.vue';
 import UbIconButton from '../ui/UbIconButton.vue';
 import UbInput from '../ui/UbInput.vue';
@@ -246,6 +261,24 @@ const { isStale: contentReplaceStale, markConfirmed: markContentReplaceConfirmed
 const presetSheetOpen = ref(false);
 const promptSheetOpen = ref(false);
 const editingPresetName = ref('');
+const loopRetryOpen = ref(false);
+const filterOpen = ref(false);
+
+const loopRetrySummary = computed(() =>
+  `循环 ${store.loopCount} 次 · 重试 ${store.retryCount} 次 · 最小 ${store.minLength} 字`,
+);
+
+const filterRulesSummary = computed(() => {
+  const count = (store.extractTags.trim() ? 1 : 0)
+    + (store.excludeTags.trim() ? 1 : 0)
+    + store.extractRules.length
+    + store.excludeRules.length;
+  return count > 0 ? `已配置 ${count} 项规则` : '未设置';
+});
+
+function onBeforeJump(id: string): void {
+  if (id === 'cr-filter') filterOpen.value = true;
+}
 
 const sections = [
   { id: 'cr-basic', label: copy.nav.basic },

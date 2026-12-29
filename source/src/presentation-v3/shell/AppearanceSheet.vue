@@ -77,15 +77,15 @@
             </span>
           </button>
           <div class="ub-theme__tools">
-            <UbIconButton icon="fa-solid fa-upload" size="sm" :title="'导出主题：' + t.name" @click="exportTheme(t.id)" />
-            <UbIconButton
+            <UbButton size="sm" variant="ghost" icon="fa-solid fa-upload" :title="'导出主题：' + t.name" @click="exportTheme(t.id)">导出</UbButton>
+            <UbButton
               v-if="isCustomThemeId(t.id)"
-              icon="fa-solid fa-trash-can"
               size="sm"
               variant="danger"
+              icon="fa-solid fa-trash-can"
               :title="'删除自定义主题：' + t.name"
               @click="deleteTheme(t.id)"
-            />
+            >删除</UbButton>
           </div>
         </div>
       </div>
@@ -116,8 +116,8 @@ import type { AcuV2ThemeId } from '../../presentation-v2/theme/theme-types';
 import { suggestClaudeStyleOnce_UB } from './claude-style-suggestion';
 import AstraChart from './AstraChart.vue';
 import UbBadge from '../ui/UbBadge.vue';
+import UbButton from '../ui/UbButton.vue';
 import UbFileButton from '../ui/UbFileButton.vue';
-import UbIconButton from '../ui/UbIconButton.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
 import UbSegmented from '../ui/UbSegmented.vue';

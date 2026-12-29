@@ -16,7 +16,7 @@ vi.mock('../../src/service/runtime/state-manager', () => ({
   getChatMutationAbortSignal_ACU: () => harness.signal,
   onTableFillRunEnded_ACU: (listener: () => void) => { harness.end = listener; },
 }));
-vi.mock('../../src/presentation/bootstrap/api-groups/table-crud-api', () => ({
+vi.mock('../../src/service/optimization/chronicle-compression-service', () => ({
   listChronicleCompressionItems_ACU: harness.read,
   replaceChronicleContentsIfUnchanged_ACU: harness.replace,
 }));

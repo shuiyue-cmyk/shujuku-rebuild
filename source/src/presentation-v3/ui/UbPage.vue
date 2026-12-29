@@ -32,21 +32,28 @@ export interface UbPageSection {
  * 页面骨架：一句话导语＋页内跳转胶囊＋单列内容。
  * 单列阅读比左右分栏更好扫，手机与桌面同一套顺序，不会出现"左列看完找右列"。
  */
-import { ref } from 'vue';
+import { nextTick, ref } from 'vue';
 
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   lead?: string;
   sections?: UbPageSection[];
   wide?: boolean;
+  onBeforeJump?: (id: string) => void | Promise<void>;
 }>(), {
   lead: undefined,
   sections: undefined,
   wide: false,
+  onBeforeJump: undefined,
 });
+
+const emit = defineEmits<{ (e: 'beforeJump', id: string): void }>();
 
 const root = ref<HTMLElement | null>(null);
 
-function jumpTo(id: string): void {
+async function jumpTo(id: string): Promise<void> {
+  emit('beforeJump', id);
+  if (props.onBeforeJump) await props.onBeforeJump(id);
+  await nextTick();
   const target = root.value?.ownerDocument.getElementById(id);
   if (!target) return;
   try {

@@ -1,5 +1,11 @@
 <template>
-  <UbPage lead="向量召回增强记忆。发送前：关键词生成（可关）→ 用户输入与关键词合并向量化 → 向量与 BM25 混合召回 → 可选重排 → 按纪要原顺序写入索引条目。" :sections="sections">
+  <UbPage lead="向量召回增强记忆。发送前：关键词生成（可关）→ 用户输入与关键词合并向量化 → 向量与 BM25 混合召回 → 可选重排 → 按纪要原顺序写入索引条目。" :sections="sections" @before-jump="onBeforeJump">
+    <UbCallout v-if="pausedByLocalRecall" kind="warning">
+      <div class="ub-vi__pause">
+        <span>本地纪要召回正在运行，交火自动检索与索引更新已暂停。</span>
+        <UbButton size="sm" icon="fa-solid fa-ranking-star" @click="routerStore.setActivePage('decision-recall')">去纪要召回页</UbButton>
+      </div>
+    </UbCallout>
     <UbSection id="vi-status" :title="copy.panels.status.title" :description="copy.panels.status.description" icon="fa-solid fa-signal">
       <template #actions>
         <UbBadge :variant="vector.statusVariant.value">{{ vector.statusLabel.value }}</UbBadge>
@@ -38,33 +44,40 @@
         <UbRow label="API 密钥" stack>
           <UbInput v-model="vectorApiConfig.form.embeddingApiKey" type="password" autocomplete="off" aria-label="Embedding API 密钥" />
         </UbRow>
-        <div class="ub-vi__group">Rerank（可选）</div>
-        <UbRow label="URL" stack>
-          <UbInput v-model="vectorApiConfig.form.rerankEndpoint" placeholder="https://example.com/rerank" aria-label="Rerank URL" />
-        </UbRow>
-        <UbRow label="模型名" stack>
-          <UbInput v-model="vectorApiConfig.form.rerankModel" placeholder="bge-reranker-v2-m3" aria-label="Rerank 模型名" />
-        </UbRow>
-        <UbRow label="API 密钥" stack>
-          <UbInput v-model="vectorApiConfig.form.rerankApiKey" type="password" autocomplete="off" aria-label="Rerank API 密钥" />
-        </UbRow>
-        <UbRow label="重排指令" hint="默认启用；清空后不向 Rerank 服务发送 instruction，可兼容不支持该字段的服务。" stack>
-          <UbTextarea v-model="vectorApiConfig.form.rerankInstruction" :rows="3" placeholder="留空则不发送 instruction" aria-label="重排指令" />
-        </UbRow>
-        <UbRow
-          label="每批条数"
-          :hint="`候选超过该数时分批并行请求再合并分数。服务商单请求通常限 500 条以内，范围 ${RERANK_BATCH_SIZE_LIMITS.min}–${RERANK_BATCH_SIZE_LIMITS.max}，默认 ${RERANK_BATCH_SIZE_LIMITS.default}。`"
+        <UbDisclosure
+          label="重排服务（Rerank，可选）"
+          :meta="rerankSummary"
+          :expanded="rerankOpen"
+          flush
+          @toggle="rerankOpen = !rerankOpen"
         >
-          <UbInput
-            :model-value="vectorApiConfig.form.rerankBatchSize"
-            type="number"
-            :min="RERANK_BATCH_SIZE_LIMITS.min"
-            :max="RERANK_BATCH_SIZE_LIMITS.max"
-            :step="10"
-            aria-label="每批条数"
-            @change="onRerankBatchSizeChange($event)"
-          />
-        </UbRow>
+          <UbRow label="URL" stack>
+            <UbInput v-model="vectorApiConfig.form.rerankEndpoint" placeholder="https://example.com/rerank" aria-label="Rerank URL" />
+          </UbRow>
+          <UbRow label="模型名" stack>
+            <UbInput v-model="vectorApiConfig.form.rerankModel" placeholder="bge-reranker-v2-m3" aria-label="Rerank 模型名" />
+          </UbRow>
+          <UbRow label="API 密钥" stack>
+            <UbInput v-model="vectorApiConfig.form.rerankApiKey" type="password" autocomplete="off" aria-label="Rerank API 密钥" />
+          </UbRow>
+          <UbRow label="重排指令" hint="默认启用；清空后不向 Rerank 服务发送 instruction，可兼容不支持该字段的服务。" stack>
+            <UbTextarea v-model="vectorApiConfig.form.rerankInstruction" :rows="3" placeholder="留空则不发送 instruction" aria-label="重排指令" />
+          </UbRow>
+          <UbRow
+            label="每批条数"
+            :hint="`候选超过该数时分批并行请求再合并分数。服务商单请求通常限 500 条以内，范围 ${RERANK_BATCH_SIZE_LIMITS.min}–${RERANK_BATCH_SIZE_LIMITS.max}，默认 ${RERANK_BATCH_SIZE_LIMITS.default}。`"
+          >
+            <UbInput
+              :model-value="vectorApiConfig.form.rerankBatchSize"
+              type="number"
+              :min="RERANK_BATCH_SIZE_LIMITS.min"
+              :max="RERANK_BATCH_SIZE_LIMITS.max"
+              :step="10"
+              aria-label="每批条数"
+              @change="onRerankBatchSizeChange($event)"
+            />
+          </UbRow>
+        </UbDisclosure>
         <div class="ub-vi__save">
           <UbCallout v-if="vectorApiConfig.errors.value.length" kind="error">
             <p v-for="error in vectorApiConfig.errors.value" :key="error">{{ error }}</p>
@@ -152,7 +165,13 @@
       </UbRow>
     </UbSection>
 
-    <UbSection id="vi-archive" :title="copy.panels.archive.title" :description="copy.panels.archive.description" icon="fa-solid fa-boxes-stacked">
+    <UbDisclosure
+      id="vi-archive"
+      :label="copy.panels.archive.title"
+      :meta="archiveSummary"
+      :expanded="archiveOpen"
+      @toggle="archiveOpen = !archiveOpen"
+    >
       <UbRow label="按句切分纪要正文" hint="默认关闭：每行一个向量。开启后按句数切分，召回更细但分片成倍增加；改动后需重建索引。">
         <UbSwitch
           :model-value="vector.form.summaryIndexChunkChronicleBySentence"
@@ -180,7 +199,7 @@
       <UbRow label="同时请求数" hint="最多同时进行的 embedding 请求；设为 1 即串行。">
         <UbInput :model-value="vector.form.summaryIndexArchiveEmbeddingConcurrency" type="number" :min="1" :step="1" aria-label="同时请求数" @change="vector.setNumberField('summaryIndexArchiveEmbeddingConcurrency', $event)" />
       </UbRow>
-    </UbSection>
+    </UbDisclosure>
 
     <PromptSegmentsSheet
       :is-open="promptSheetOpen"
@@ -212,10 +231,14 @@ import { RERANK_BATCH_SIZE_LIMITS, useVectorApiConfig } from '../../presentation
 import { useVectorIndexConfig } from '../../presentation-v2/composables/useVectorIndexConfig';
 import { vectorIndexCopy as copy } from '../../presentation-v2/copy/vector-index-copy';
 import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
+import { useRouterStore } from '../../presentation-v2/stores/router-store';
+import { isLocalRecallActive_ACU } from '../../shared/decision-recall-defaults';
+import { settings_ACU } from '../../service/runtime/state-manager';
 import PromptSegmentsSheet from '../parts/PromptSegmentsSheet.vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbInput from '../ui/UbInput.vue';
 import UbPage from '../ui/UbPage.vue';
 import type { UbPromptSegment } from '../ui/UbPromptSegments.vue';
@@ -234,10 +257,27 @@ const ROLE_OPTIONS: UbSelectOption[] = [
 const FLUSH_ERROR_MAX_CHARS = 60;
 
 const dialogStore = useDialogStore();
+const routerStore = useRouterStore();
 const vector = useVectorIndexConfig();
 const vectorApiConfig = useVectorApiConfig();
 const { apiStore, followActiveApiLabel, apiPresetSelectOptions: keywordApiOptions } = useApiPresetSelectOptions();
 const promptSheetOpen = ref(false);
+const rerankOpen = ref(false);
+const archiveOpen = ref(false);
+
+const pausedByLocalRecall = computed(() => isLocalRecallActive_ACU(settings_ACU?.decisionRecallSettings));
+const rerankSummary = computed(() =>
+  vectorApiConfig.form.rerankModel.trim()
+    ? `已配置 ${vectorApiConfig.form.rerankModel.trim()} · 每批 ${vectorApiConfig.form.rerankBatchSize} 条`
+    : '未启用',
+);
+const archiveSummary = computed(() =>
+  `${vector.form.summaryIndexChunkChronicleBySentence ? `按 ${vector.form.summaryChunkSentenceCount} 句切分` : '整行索引'} · 并发 ${vector.form.summaryIndexArchiveEmbeddingConcurrency}`,
+);
+
+function onBeforeJump(id: string): void {
+  if (id === 'vi-archive') archiveOpen.value = true;
+}
 
 const sections = [
   { id: 'vi-status', label: copy.nav.status },
@@ -271,7 +311,11 @@ function onPromptUpdate(index: number, patch: Partial<UbPromptSegment>): void {
 }
 
 function saveVectorApiConfig(): void {
-  if (vectorApiConfig.save()) vector.refresh();
+  if (vectorApiConfig.save()) {
+    vector.refresh();
+  } else if (vectorApiConfig.errors.value.some(err => /重排|Rerank/i.test(err))) {
+    rerankOpen.value = true;
+  }
 }
 
 function onRerankBatchSizeChange(raw: string | number): void {
@@ -362,5 +406,13 @@ useUiCloseGuard(() => {
 
 .ub-vi__pad {
   padding: 0 var(--ub-s4) var(--ub-s3);
+}
+
+.ub-vi__pause {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ub-s2);
 }
 </style>

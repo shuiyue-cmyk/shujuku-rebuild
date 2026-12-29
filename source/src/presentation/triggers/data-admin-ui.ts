@@ -62,19 +62,19 @@ import {
   captureChatActionScope_ACU,
   isChatActionScopeCurrent_ACU
 } from '../../presentation-v2/composables/chat-action-scope';
+import {
+  downloadJsonToHost_ACU,
+  pickFileFromHost_ACU
+} from '../../presentation-v2/bootstrap/host-download';
 /**
  * presentation/triggers/data-admin-ui.ts — 导入/导出/重置 UI
  * 从 features/data/01_data_admin.js 迁移而来
  */
 
   export function importCombinedSettings_ACU() {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.json';
-    input.onchange = e => {
-        const file = (e.target as any).files[0];
-        if (!file) return;
-
+    pickFileFromHost_ACU({
+      accept: '.json',
+      onFile: file => {
         const reader = new FileReader();
         reader.onload = async (readerEvent) => {
             const content = readerEvent.target.result;
@@ -108,8 +108,8 @@ import {
             }
         };
         reader.readAsText(file, 'UTF-8');
-    };
-    input.click();
+      },
+    });
   }
 
   // 召回链路只读新版镜像：旧版指针迁移写出的仍是旧字段，召回照样要求重建。
@@ -150,16 +150,7 @@ import {
         const fileName = `TavernDB_data_${chatName}.json`;
         // [瘦身] Json导出时清洗冗余字段（兼容旧数据输入，但导出不再携带）
         const sanitized = sanitizeChatSheetsObject_ACU(currentJsonTableData_ACU, { ensureMate: true });
-        const jsonString = JSON.stringify(sanitized, null, 2);
-        const blob = new Blob([jsonString], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        downloadJsonToHost_ACU(fileName, sanitized);
         showToastr_ACU('success', '数据库JSON文件已成功导出！');
         return true;
     } catch (error) {
@@ -182,25 +173,18 @@ import {
         const { jsonData, fromPresetName } = resolved;
 
         const sanitized = sanitizeChatSheetsObject_ACU(jsonData, { ensureMate: true });
-        const jsonString = JSON.stringify(sanitized, null, 2);
-        const blob = new Blob([jsonString], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
+        let downloadName: string;
         if (fromPresetName) {
             const safePart = sanitizeFilenameComponent_ACU(fromPresetName) || 'template';
-            a.download = normalizedScope === 'chat'
+            downloadName = normalizedScope === 'chat'
                 ? `TavernDB_template_chat_${safePart}.json`
                 : `TavernDB_template_${safePart}.json`;
         } else {
-            a.download = normalizedScope === 'chat'
+            downloadName = normalizedScope === 'chat'
                 ? 'TavernDB_template_chat_snapshot.json'
                 : 'TavernDB_template.json';
         }
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        downloadJsonToHost_ACU(downloadName, sanitized);
 
         if (normalizedScope === 'chat') {
             showToastr_ACU('success', fromPresetName ? `当前聊天模板快照已成功导出：${fromPresetName}` : '当前聊天模板快照已成功导出！');
@@ -349,13 +333,9 @@ import {
 
   export function importTableTemplate_ACU({ scope = 'global' } = {}) {
     const normalizedScope = normalizeTemplateOperationScope_ACU(scope);
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.json';
-    input.onchange = e => {
-        const file = (e.target as any).files[0];
-        if (!file) return;
-
+    pickFileFromHost_ACU({
+      accept: '.json',
+      onFile: file => {
         const reader = new FileReader();
         reader.onload = async (readerEvent) => {
             try {
@@ -434,8 +414,8 @@ import {
             });
         };
         reader.readAsText(file, 'UTF-8');
-    };
-    input.click();
+      },
+    });
   }
 
   // --- [New Visualizer & Inheritance Module] ---

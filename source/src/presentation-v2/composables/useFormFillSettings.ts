@@ -3,6 +3,7 @@ import { settings_ACU } from "../../service/runtime/state-manager";
 import { saveSettings_ACU } from "../../service/settings/settings-service";
 import { setFeatureApiPreset_ACU } from "../../service/settings/feature-preset-reference-service";
 import { setUpdateNumberFields_ACU, setTableContextRules_ACU, setCharCardPrompt_ACU } from "../../service/settings/settings-write-service";
+import { findPresetByName_ACU, getCurrentChatKey_ACU, resolveDisplayedActiveApiPresetName_ACU } from "../../service/settings/api-preset-service";
 import { getCurrentStorageMode } from "../../service/table/storage-mode";
 import { buildTableFillDefaultPromptSegments_ACU } from "../../service/ai/prompt-builder/table-fill-tools";
 import {
@@ -66,6 +67,34 @@ export type NumberSettingKey =
   | "tableFillMinResponseLength"
   | "tableMaxRetries";
 
+export type FormFillIntervalId = "1" | "3" | "5" | "custom";
+
+export interface FormFillIntervalOption {
+  value: "1" | "3" | "5";
+  label: string;
+}
+
+export const FORM_FILL_INTERVAL_OPTIONS: readonly FormFillIntervalOption[] = [
+  { value: "1", label: "每 1 层：最及时" },
+  { value: "3", label: "每 3 层：均衡" },
+  { value: "5", label: "每 5 层：低频省 API" },
+];
+
+export function contextDepthForInterval_ACU(interval: number): number {
+  return interval <= 3 ? 3 : interval;
+}
+
+export function batchSizeForInterval_ACU(interval: number): number {
+  return interval === 1 ? 3 : interval;
+}
+
+export interface FormFillIntervalSwitchChange {
+  key: NumberSettingKey;
+  label: string;
+  before: number;
+  after: number;
+}
+
 export interface FormFillSettingsState {
   numberFields: ComputedRef<FormFillNumberField[]>;
   tableApiPreset: Ref<string>;
@@ -80,6 +109,18 @@ export interface FormFillSettingsState {
   nativeToolsLockedReason: ComputedRef<string>;
   /** UI 置灰判据：锁定且当前是关闭态（已开启时必须留可关的出口）。 */
   nativeToolsDisabled: ComputedRef<boolean>;
+  /** 当前填表所用预设是否启用了流式输出（流式开启时原生工具提交暂不可用）。 */
+  isEffectiveStreamingEnabled: ComputedRef<boolean>;
+  /** 集中维护的快捷档位判断、自定义判定与摘要，供基础配置 / 填表工作台 / 设置区共用。 */
+  selectedUpdateInterval: ComputedRef<FormFillIntervalId>;
+  isAdvancedCustomized: ComputedRef<boolean>;
+  isTriggerCustomized: ComputedRef<boolean>;
+  isBatchRetryCustomized: ComputedRef<boolean>;
+  cadenceSummary: ComputedRef<string>;
+  triggerSummary: ComputedRef<string>;
+  batchRetrySummary: ComputedRef<string>;
+  describeIntervalSwitchChanges: (interval: number) => FormFillIntervalSwitchChange[];
+  applyUpdateInterval: (interval: number) => void;
   extractRules: Ref<FormFillRulePair[]>;
   excludeRules: Ref<FormFillRulePair[]>;
   promptSegments: Ref<FormFillPromptSegment[]>;
@@ -175,7 +216,7 @@ const NUMBER_FIELD_META: Array<Omit<FormFillNumberField, "value">> = [
   },
 ];
 
-const FALLBACKS: Record<NumberSettingKey, number> = {
+export const FORM_FILL_ADVANCED_DEFAULTS: Readonly<Record<NumberSettingKey, number>> = Object.freeze({
   autoUpdateThreshold: DEFAULT_AUTO_UPDATE_THRESHOLD_ACU,
   autoUpdateFrequency: DEFAULT_AUTO_UPDATE_FREQUENCY_ACU,
   updateBatchSize: 3,
@@ -185,7 +226,29 @@ const FALLBACKS: Record<NumberSettingKey, number> = {
   autoUpdateTokenThreshold: DEFAULT_AUTO_UPDATE_TOKEN_THRESHOLD_ACU,
   tableFillMinResponseLength: DEFAULT_TABLE_FILL_MIN_RESPONSE_LENGTH_ACU,
   tableMaxRetries: 3,
-};
+});
+
+const FALLBACKS: Record<NumberSettingKey, number> = { ...FORM_FILL_ADVANCED_DEFAULTS };
+
+const INTERVAL_LINKED_KEYS = new Set<NumberSettingKey>([
+  "autoUpdateThreshold",
+  "autoUpdateFrequency",
+  "updateBatchSize",
+]);
+
+const TRIGGER_GROUP_KEYS: readonly NumberSettingKey[] = [
+  "autoUpdateThreshold",
+  "autoUpdateFrequency",
+  "skipUpdateFloors",
+  "autoUpdateTokenThreshold",
+];
+
+const BATCH_RETRY_GROUP_KEYS: readonly NumberSettingKey[] = [
+  "updateBatchSize",
+  "maxConcurrentGroups",
+  "tableMaxRetries",
+  "tableFillMinResponseLength",
+];
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value ?? null));
@@ -393,6 +456,106 @@ export function useFormFillSettings(): FormFillSettingsState {
   const nativeToolsDisabled = computed<boolean>(
     () => promptTemplateMode.value !== "default" && nativeToolsEnabled.value !== true,
   );
+  const refreshEpoch = ref(0);
+  const isEffectiveStreamingEnabled = computed<boolean>(() => {
+    void refreshEpoch.value;
+    try {
+      const presets = Array.isArray(settings_ACU.apiPresets) ? settings_ACU.apiPresets : [];
+      const chosenName = tableApiPreset.value || resolveDisplayedActiveApiPresetName_ACU(getCurrentChatKey_ACU());
+      const preset = chosenName ? findPresetByName_ACU(presets as any, chosenName) : null;
+      if (typeof preset?.apiConfig?.streamingEnabled === "boolean") {
+        return preset.apiConfig.streamingEnabled === true;
+      }
+      if (typeof settings_ACU.apiConfig?.streamingEnabled === "boolean") {
+        return settings_ACU.apiConfig.streamingEnabled === true;
+      }
+      return settings_ACU.streamingEnabled === true;
+    } catch {
+      return settings_ACU.streamingEnabled === true;
+    }
+  });
+
+  const selectedUpdateInterval = computed<FormFillIntervalId>(() => {
+    for (const id of ["1", "3", "5"] as const) {
+      const interval = Number(id);
+      if (
+        values.value.autoUpdateThreshold === contextDepthForInterval_ACU(interval)
+        && values.value.autoUpdateFrequency === interval
+        && values.value.updateBatchSize === batchSizeForInterval_ACU(interval)
+      ) {
+        return id;
+      }
+    }
+    return "custom";
+  });
+
+  const isTriggerCustomized = computed<boolean>(() => {
+    if (selectedUpdateInterval.value === "custom") return true;
+    for (const key of TRIGGER_GROUP_KEYS) {
+      if (INTERVAL_LINKED_KEYS.has(key)) continue;
+      if (key === "skipUpdateFloors" && values.value[key] === 1) continue;
+      if (values.value[key] !== FORM_FILL_ADVANCED_DEFAULTS[key]) return true;
+    }
+    return false;
+  });
+
+  const isBatchRetryCustomized = computed<boolean>(() => {
+    if (selectedUpdateInterval.value === "custom") return true;
+    for (const key of BATCH_RETRY_GROUP_KEYS) {
+      if (INTERVAL_LINKED_KEYS.has(key)) continue;
+      if (values.value[key] !== FORM_FILL_ADVANCED_DEFAULTS[key]) return true;
+    }
+    return false;
+  });
+
+  const isAdvancedCustomized = computed<boolean>(
+    () => isTriggerCustomized.value || isBatchRetryCustomized.value,
+  );
+
+  const cadenceSummary = computed<string>(() => {
+    const freq = values.value.autoUpdateFrequency;
+    const skip = values.value.skipUpdateFloors;
+    const skipText = skip > 0 ? `跳过最新 ${skip} 层` : "不跳过最新层";
+    return `每 ${freq} 层 · ${skipText}`;
+  });
+
+  const triggerSummary = computed<string>(() => {
+    const threshold = values.value.autoUpdateThreshold;
+    const skip = values.value.skipUpdateFloors;
+    const minLen = values.value.autoUpdateTokenThreshold;
+    const parts = [`上下文 ${threshold} 层`, skip > 0 ? `跳过最新 ${skip} 层` : "不跳过最新层"];
+    if (minLen !== FORM_FILL_ADVANCED_DEFAULTS.autoUpdateTokenThreshold) {
+      parts.push(`最小正文 ${minLen}`);
+    }
+    return parts.join(" · ");
+  });
+
+  const batchRetrySummary = computed<string>(() => {
+    const concurrent = values.value.maxConcurrentGroups;
+    const retries = values.value.tableMaxRetries;
+    return `并发 ${concurrent} 组 · 最多重试 ${retries} 次`;
+  });
+
+  function describeIntervalSwitchChanges(interval: number): FormFillIntervalSwitchChange[] {
+    if (!Number.isFinite(interval) || interval < 1) return [];
+    const targets: Array<{ key: NumberSettingKey; label: string; after: number }> = [
+      { key: "autoUpdateThreshold", label: "填表上下文层数", after: contextDepthForInterval_ACU(interval) },
+      { key: "autoUpdateFrequency", label: "自动填表频率", after: interval },
+      { key: "updateBatchSize", label: "批处理层数", after: batchSizeForInterval_ACU(interval) },
+    ];
+    return targets
+      .map(item => ({ ...item, before: values.value[item.key] }))
+      .filter(item => item.before !== item.after);
+  }
+
+  function applyUpdateInterval(interval: number): void {
+    if (!Number.isFinite(interval) || interval < 1) return;
+    setNumbers({
+      autoUpdateThreshold: contextDepthForInterval_ACU(interval),
+      autoUpdateFrequency: interval,
+      updateBatchSize: batchSizeForInterval_ACU(interval),
+    });
+  }
 
   function refresh(): void {
     const nextValues = { ...FALLBACKS } as Record<NumberSettingKey, number>;
@@ -421,6 +584,7 @@ export function useFormFillSettings(): FormFillSettingsState {
     if (!promptDirty.value) {
       promptSegments.value = normalizePromptSegments(currentPromptSource());
     }
+    refreshEpoch.value += 1;
   }
 
   function setTableApiPreset(value: string): void {
@@ -699,6 +863,16 @@ export function useFormFillSettings(): FormFillSettingsState {
     promptTemplateMode,
     nativeToolsLockedReason,
     nativeToolsDisabled,
+    isEffectiveStreamingEnabled,
+    selectedUpdateInterval,
+    isAdvancedCustomized,
+    isTriggerCustomized,
+    isBatchRetryCustomized,
+    cadenceSummary,
+    triggerSummary,
+    batchRetrySummary,
+    describeIntervalSwitchChanges,
+    applyUpdateInterval,
     message,
     promptDirty,
     refresh,

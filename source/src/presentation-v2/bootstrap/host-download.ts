@@ -23,3 +23,25 @@ export function downloadTextToHost_ACU(filename: string, text: string, type = 'a
 export function downloadJsonToHost_ACU(filename: string, data: unknown): void {
   downloadTextToHost_ACU(filename, JSON.stringify(data, null, 2));
 }
+
+export interface HostFilePickOptions_ACU {
+  accept?: string;
+  onFile: (file: File) => void | Promise<void>;
+}
+
+/**
+ * 统一的文件选择入口：由宿主适配层创建一次性 file input，
+ * 避免旧入口或业务页自行操作 document.createElement('input')。
+ */
+export function pickFileFromHost_ACU(options: HostFilePickOptions_ACU): void {
+  const doc = getAcuHostDocument();
+  const input = doc.createElement('input');
+  input.type = 'file';
+  if (options.accept) input.accept = options.accept;
+  input.onchange = (event: Event) => {
+    const file = (event.target as HTMLInputElement | null)?.files?.[0];
+    if (!file) return;
+    void options.onFile(file);
+  };
+  input.click();
+}

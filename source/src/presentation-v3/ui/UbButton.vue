@@ -67,9 +67,9 @@ withDefaults(defineProps<{
   background: var(--ub-panel);
   color: var(--ub-text);
   font: inherit;
-  font-size: var(--ub-fs-sm);
+  font-size: var(--ub-fs-md);
   font-weight: 600;
-  line-height: 1;
+  line-height: 1.2;
   white-space: nowrap;
   text-decoration: none;
   cursor: pointer;

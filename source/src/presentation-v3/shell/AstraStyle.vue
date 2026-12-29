@@ -11,7 +11,6 @@ void 0;
   --ub-accent-soft-2: color-mix(in srgb, var(--ub-accent) 17%, transparent);
   --ub-card-shadow: 0 3px 12px rgba(8, 53, 52, 0.045), 0 1px 2px rgba(8, 53, 52, 0.04);
   --ub-scrim: rgba(6, 39, 44, 0.44);
-  --ub-control-h-sm: calc(var(--ub-u) * 31);
   --ub-switch-off: color-mix(in srgb, var(--ub-text-3) 70%, var(--ub-panel));
   font-variant-numeric: tabular-nums;
 }
@@ -134,7 +133,7 @@ void 0;
 }
 
 .ub-app[data-ub-style="astra"] .ub-section__title {
-  font-size: calc(var(--ub-u) * 18);
+  font-size: var(--ub-fs-lg);
 }
 
 .ub-app[data-ub-style="astra"] :is(.ub-section__card:not(.is-bare), .ub-disc, .ub-health, .ub-vcard) {

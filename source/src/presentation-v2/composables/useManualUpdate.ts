@@ -117,6 +117,12 @@ export interface ManualUpdateState {
   restoreManualRefill: () => Promise<void>;
   manualRefillResumeLabel: ComputedRef<string>;
   runManualCatchUp: () => Promise<void>;
+  /** 表格已写入但世界书同步失败时的待重试提示；非空时操作区上方优先提供「仅同步重试」。 */
+  syncPendingDetail: Ref<string | null>;
+  retrySyncOnly: () => Promise<void>;
+  /** 执行中的实时进度说明与停止入口。 */
+  progressStatusText: Ref<string>;
+  stopActiveRun: () => void;
 }
 
 interface ManualExecutionContext_ACU {
@@ -275,7 +281,10 @@ export function useManualUpdate(): ManualUpdateState {
   const manualExtraHint = ref('');
   const manualUpdateBusy = ref(false);
   const catchUpBusy = ref(false);
+  const syncPendingDetail = ref<string | null>(null);
+  const progressStatusText = ref('');
   const refreshTick = ref(0);
+  let lastScopeKey = currentManualExecutionContext_ACU().key;
   let progressToastId: string | null = null;
   let abortRequested = false;
   let catchUpAbortController: AbortController | null = null;
@@ -300,6 +309,7 @@ export function useManualUpdate(): ManualUpdateState {
   }
 
   function notifyProgress(text: string, onAbort: () => void = requestAbort): void {
+    progressStatusText.value = text;
     if (progressToastId && toast.update(progressToastId, 'info', text, progressToastOptions(onAbort))) {
       return;
     }
@@ -307,6 +317,7 @@ export function useManualUpdate(): ManualUpdateState {
   }
 
   function finishToast(kind: MessageKind, text: string): void {
+    progressStatusText.value = '';
     if (progressToastId) {
       if (toast.update(progressToastId, kind, text, { muteable: false })) {
         progressToastId = null;
@@ -315,6 +326,16 @@ export function useManualUpdate(): ManualUpdateState {
       progressToastId = null;
     }
     toast[kind](text, { muteable: false });
+  }
+
+  function stopActiveRun(): void {
+    if (catchUpBusy.value && catchUpAbortController) {
+      requestCatchUpAbort();
+      return;
+    }
+    if (manualUpdateBusy.value) {
+      requestAbort();
+    }
   }
 
   function requestAbort(): void {
@@ -461,6 +482,11 @@ export function useManualUpdate(): ManualUpdateState {
   });
 
   function refresh(): void {
+    const nextScopeKey = currentManualExecutionContext_ACU().key;
+    if (nextScopeKey !== lastScopeKey) {
+      lastScopeKey = nextScopeKey;
+      syncPendingDetail.value = null;
+    }
     selectedManualTableKeys.value = resolveManualSelection(runtimeExecutionSheetKeys());
     manualContextDepth.value = resolveManualContextDepth();
     manualBatchSize.value = resolveManualBatchSize();
@@ -630,6 +656,11 @@ export function useManualUpdate(): ManualUpdateState {
         : '手动填表完成。';
       // 表格已提交、只是世界书刷新失败：仍报完成，告警另起一行说明只需重试世界书同步。
       const postCommitWarningText = formatPostCommitWarnings_ACU(result.postCommitWarnings);
+      if (result.success && postCommitWarningText) {
+        syncPendingDetail.value = postCommitWarningText;
+      } else if (result.success) {
+        syncPendingDetail.value = null;
+      }
       finishToast(
         result.success ? (result.checkpointWarning || result.rolledBackCleanup || postCommitWarningText ? 'warning' : 'success') : (abortRequested || result.error?.includes('终止') ? 'warning' : 'error'),
         result.success
@@ -666,6 +697,7 @@ export function useManualUpdate(): ManualUpdateState {
         showCatchUpSyncPending();
         return;
       }
+      syncPendingDetail.value = null;
       finishToast('success', '世界书同步已完成；没有再次调用 AI。');
     } catch (error: any) {
       showCatchUpSyncPending(error?.message || '世界书同步仍未完成。');
@@ -676,6 +708,8 @@ export function useManualUpdate(): ManualUpdateState {
 
   function showCatchUpSyncPending(detail?: string): void {
     const text = `补填的数据已保存，但世界书还没同步好。${detail ? ` ${detail}` : ''}`;
+    syncPendingDetail.value = text;
+    progressStatusText.value = '';
     const options = {
       durationMs: 0,
       muteable: false,
@@ -824,5 +858,9 @@ export function useManualUpdate(): ManualUpdateState {
     restoreManualRefill,
     manualRefillResumeLabel,
     runManualCatchUp,
+    syncPendingDetail,
+    retrySyncOnly: retryCatchUpSyncOnly,
+    progressStatusText,
+    stopActiveRun,
   };
 }

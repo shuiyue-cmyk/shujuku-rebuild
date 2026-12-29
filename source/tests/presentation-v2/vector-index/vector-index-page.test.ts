@@ -503,6 +503,9 @@ describe('VectorIndexPage', () => {
   it('批处理上限写入交火索引实际读取的三个字段', async () => {
     const { mount, config, saveSettings } = await mountVectorIndexPage();
 
+    document.querySelector<HTMLButtonElement>('#vi-archive > button.ub-disc__head')!.click();
+    await new Promise(r => setTimeout(r, 0));
+
     const row = Array.from(document.querySelectorAll('[data-ub-main] .ub-row'))
       .find(el => /单请求最多行数/.test(el.textContent || ''));
     const input = row?.querySelector('input') as HTMLInputElement | null;

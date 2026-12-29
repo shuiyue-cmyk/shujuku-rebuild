@@ -1,11 +1,6 @@
 <template>
-  <UbSection
-    :id="id"
-    :title="tableCopy.panels.templatePreset.title"
-    description="下拉切换当前聊天使用的表格模板，星标设为全局默认。内置默认预设不能直接修改，请用「从默认新建」。"
-    icon="fa-solid fa-table-cells"
-  >
-    <template #actions>
+  <component :is="embedded ? 'div' : UbSection" v-bind="sectionProps">
+    <template v-if="!embedded" #actions>
       <UbBadge :variant="templates.isChatOverridden.value ? 'accent' : 'neutral'">
         {{ templates.isChatOverridden.value ? '已覆盖全局' : '跟随全局' }}
       </UbBadge>
@@ -119,7 +114,7 @@
       @edit="management.editPreset($event)"
       @delete="management.deletePreset($event)"
     />
-  </UbSection>
+  </component>
 </template>
 
 <script setup lang="ts">
@@ -137,7 +132,19 @@ import UbPresetPicker from '../ui/UbPresetPicker.vue';
 import UbSection from '../ui/UbSection.vue';
 import TablePresetSheet from './TablePresetSheet.vue';
 
-withDefaults(defineProps<{ id?: string }>(), { id: undefined });
+const props = withDefaults(defineProps<{ id?: string; embedded?: boolean }>(), {
+  id: undefined,
+  embedded: false,
+});
+
+const sectionProps = computed(() => (props.embedded
+  ? {}
+  : {
+      id: props.id,
+      title: tableCopy.panels.templatePreset.title,
+      description: '下拉切换当前聊天使用的表格模板，星标设为全局默认。内置默认预设不能直接修改，请用「从默认新建」。',
+      icon: 'fa-solid fa-table-cells',
+    }));
 
 const templates = useTableTemplatePresets();
 const management = useTablePresetManagement();

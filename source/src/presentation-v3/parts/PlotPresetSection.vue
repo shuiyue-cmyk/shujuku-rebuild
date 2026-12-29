@@ -1,6 +1,6 @@
 <template>
-  <UbSection :id="id" :title="plotCopy.panels.preset.title" :description="plotCopy.panels.preset.description" icon="fa-solid fa-route">
-    <template #actions>
+  <component :is="embedded ? 'div' : UbSection" v-bind="sectionProps">
+    <template v-if="!embedded" #actions>
       <UbBadge v-if="!store.hasPresets">使用默认预设</UbBadge>
       <UbBadge :variant="store.isChatOverridden ? 'accent' : 'neutral'">{{ store.isChatOverridden ? '已覆盖全局' : '跟随全局' }}</UbBadge>
     </template>
@@ -24,15 +24,15 @@
           @update:model-value="store.setActivePresetForCurrentChat($event)"
           @set-default="store.setDefaultPreset($event)"
         />
-        <UbIconButton
+        <UbButton
           v-if="showEdit"
+          size="sm"
           icon="fa-solid fa-pen"
-          variant="solid"
           :title="store.activePreset ? '编辑当前预设' : '从默认新建预设'"
           @click="management.openEditCurrent"
-        />
-        <UbFileButton icon-only icon="fa-solid fa-download" title="导入预设 JSON" accept="application/json,.json" @file="onImportFile" />
-        <UbIconButton icon="fa-solid fa-gear" title="管理预设" @click="management.openManage" />
+        >编辑</UbButton>
+        <UbFileButton size="sm" icon="fa-solid fa-download" title="导入预设 JSON" accept="application/json,.json" @file="onImportFile">导入</UbFileButton>
+        <UbButton size="sm" variant="ghost" icon="fa-solid fa-gear" title="管理预设" @click="management.openManage">管理</UbButton>
       </div>
     </div>
     <UbRow v-if="showApiPreset" label="剧情推进 API 预设" hint="默认使用当前 API；选择后只影响剧情推进。" :flagged="plotStale">
@@ -74,7 +74,7 @@
       @update-task-api-override="onTaskApiOverride"
       @update-rate="management.setDraftRate"
     />
-  </UbSection>
+  </component>
 </template>
 
 <script setup lang="ts">
@@ -91,8 +91,8 @@ import { useDialogStore } from '../../presentation-v2/stores/dialog-store';
 import { usePlotPresetStore } from '../../presentation-v2/stores/plot-preset-store';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
 import UbBadge from '../ui/UbBadge.vue';
+import UbButton from '../ui/UbButton.vue';
 import UbFileButton from '../ui/UbFileButton.vue';
-import UbIconButton from '../ui/UbIconButton.vue';
 import UbPresetPicker from '../ui/UbPresetPicker.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
@@ -100,11 +100,21 @@ import UbSelect from '../ui/UbSelect.vue';
 import { readFileText_UB } from '../ui/file-helpers';
 import PlotPresetSheet from './PlotPresetSheet.vue';
 
-withDefaults(defineProps<{ id?: string; showEdit?: boolean; showApiPreset?: boolean }>(), {
+const props = withDefaults(defineProps<{ id?: string; showEdit?: boolean; showApiPreset?: boolean; embedded?: boolean }>(), {
   id: undefined,
   showEdit: true,
   showApiPreset: true,
+  embedded: false,
 });
+
+const sectionProps = computed(() => (props.embedded
+  ? {}
+  : {
+      id: props.id,
+      title: plotCopy.panels.preset.title,
+      description: plotCopy.panels.preset.description,
+      icon: 'fa-solid fa-route',
+    }));
 
 const store = usePlotPresetStore();
 const dialogStore = useDialogStore();
@@ -224,7 +234,12 @@ watchChatChanged_ACU(refreshAll);
 
 .ub-plotp__picker {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--ub-s2);
+}
+
+.ub-plotp__picker > :first-child {
+  flex: 1 1 calc(var(--ub-u) * 200);
 }
 </style>

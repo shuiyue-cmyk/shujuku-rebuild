@@ -1,5 +1,6 @@
 <template>
   <UbPage :sections="sections" wide>
+    <UbCallout v-if="settingsError" kind="error">{{ settingsError }}</UbCallout>
     <UbSection
       id="cont-session"
       title="Agent 会话"
@@ -63,7 +64,6 @@
       <template #actions>
         <span v-if="settingsNotice" class="ub-cont__notice">{{ settingsNotice }}</span>
       </template>
-      <div v-if="settingsError" class="ub-cont__pad"><UbCallout kind="error">{{ settingsError }}</UbCallout></div>
 
       <UbRow label="阶段规模" hint="一个阶段规划多少轮正文；轮数越多，单个大纲覆盖的剧情越长。">
         <UbSelect v-model="settingsDraft.stageSize" :options="STAGE_SIZE_OPTIONS" aria-label="阶段规模" />

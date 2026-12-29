@@ -276,13 +276,13 @@ watch(() => rootShell.scrollResetTick, resetScroll);
 .ub-app {
   --ub-u: calc(1px * var(--acu-ui-scale, 1));
 
-  --ub-fs-2xs: calc(var(--ub-u) * 11);
-  --ub-fs-xs: calc(var(--ub-u) * 12);
-  --ub-fs-sm: calc(var(--ub-u) * 13.5);
-  --ub-fs-md: calc(var(--ub-u) * 14.5);
-  --ub-fs-lg: calc(var(--ub-u) * 16.5);
-  --ub-fs-xl: calc(var(--ub-u) * 20);
-  --ub-fs-2xl: calc(var(--ub-u) * 26);
+  --ub-fs-2xs: calc(var(--ub-u) * 13);
+  --ub-fs-xs: calc(var(--ub-u) * 14);
+  --ub-fs-sm: calc(var(--ub-u) * 15);
+  --ub-fs-md: calc(var(--ub-u) * 16);
+  --ub-fs-lg: calc(var(--ub-u) * 18);
+  --ub-fs-xl: calc(var(--ub-u) * 22);
+  --ub-fs-2xl: calc(var(--ub-u) * 22);
 
   --ub-s1: calc(var(--ub-u) * 4);
   --ub-s2: calc(var(--ub-u) * 8);
@@ -292,9 +292,9 @@ watch(() => rootShell.scrollResetTick, resetScroll);
   --ub-s6: calc(var(--ub-u) * 28);
   --ub-s8: calc(var(--ub-u) * 40);
 
-  --ub-control-h: calc(var(--ub-u) * 36);
-  --ub-control-h-sm: calc(var(--ub-u) * 28);
-  --ub-rail-w: calc(var(--ub-u) * 244);
+  --ub-control-h: calc(var(--ub-u) * 40);
+  --ub-control-h-sm: calc(var(--ub-u) * 34);
+  --ub-rail-w: calc(var(--ub-u) * 252);
   --ub-page-pad: calc(var(--ub-u) * 28);
   --ub-page-max: calc(var(--ub-u) * 800);
   --ub-page-max-wide: calc(var(--ub-u) * 1180);
@@ -360,6 +360,13 @@ watch(() => rootShell.scrollResetTick, resetScroll);
 
 .ub-app :where(h1, h2, h3, h4, p) {
   margin: 0;
+}
+
+@media (pointer: coarse) {
+  .ub-app {
+    --ub-control-h: max(44px, calc(var(--ub-u) * 44));
+    --ub-control-h-sm: max(44px, calc(var(--ub-u) * 44));
+  }
 }
 
 @media (max-width: 760px) {
@@ -445,17 +452,22 @@ watch(() => rootShell.scrollResetTick, resetScroll);
   align-items: center;
   gap: var(--ub-s3);
   width: 100%;
-  min-height: calc(var(--ub-u) * 34);
+  min-height: var(--ub-control-h);
   padding: 0 var(--ub-s3);
   border: 0;
   border-radius: var(--ub-r-control);
   background: transparent;
   color: var(--ub-text-3);
   font: inherit;
-  font-size: var(--ub-fs-xs);
+  font-size: var(--ub-fs-sm);
   font-weight: 600;
   text-align: left;
   cursor: pointer;
+}
+
+.ub-rail__foot-btn:focus-visible {
+  outline: 2px solid var(--ub-accent);
+  outline-offset: 1px;
 }
 
 .ub-rail__foot-btn:hover {

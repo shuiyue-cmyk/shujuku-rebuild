@@ -7,7 +7,8 @@
     :title="title"
     :aria-label="ariaLabel || title"
   >
-    <i :class="icon" aria-hidden="true"></i>
+    <i v-if="icon" :class="icon" aria-hidden="true"></i>
+    <span v-else-if="ariaLabel || title" class="ub-icon-btn__fallback">{{ ariaLabel || title }}</span>
   </button>
 </template>
 
@@ -79,5 +80,12 @@ withDefaults(defineProps<{
 .ub-icon-btn--solid {
   border: 1px solid var(--ub-line);
   background: var(--ub-panel);
+}
+
+.ub-icon-btn__fallback {
+  padding: 0 var(--ub-s1);
+  font-size: var(--ub-fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
 }
 </style>

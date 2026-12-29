@@ -23,9 +23,12 @@ vi.mock('../../../src/data/gateways/worldbook-file-gateway', () => ({
   loadWorldbookFile_ACU: loadBook,
   replaceWorldbookContentsIfUnchanged_ACU: saveBook,
 }));
-vi.mock('../../../src/presentation/bootstrap/api-groups/table-crud-api', () => ({
+vi.mock('../../../src/service/optimization/chronicle-compression-service', () => ({
   listChronicleCompressionItems_ACU: () => chronicle,
   replaceChronicleContentsIfUnchanged_ACU: saveChronicle,
+}));
+vi.mock('../../../src/service/optimization/chronicle-auto-compression-service', () => ({
+  stopChronicleAutoCompression_ACU: vi.fn(),
 }));
 vi.mock('../../../src/presentation-v2/composables/useChatChangedListener', () => ({
   watchChatChanged_ACU: vi.fn(),
@@ -41,9 +44,6 @@ vi.mock('../../../src/service/runtime/state-manager', () => ({
   currentChatFileIdentifier_ACU: 'test-chat',
   getCurrentIsolationKey_ACU: () => '',
   settings_ACU: settings,
-}));
-vi.mock('../../../src/presentation/bootstrap/chronicle-auto-compression', () => ({
-  stopChronicleAutoCompression_ACU: vi.fn(),
 }));
 vi.mock('../../../src/service/settings/settings-write-service', () => ({
   withSettingsWrite_ACU: vi.fn((_fields, mutate) => { mutate(); return { ok: true }; }),
@@ -109,6 +109,8 @@ describe('Token 节省双确认流程', () => {
       select.value = name;
       select.dispatchEvent(new Event('change', { bubbles: true }));
     }
+    document.querySelector<HTMLButtonElement>('#token-savings-settings button.ub-disc__head')!.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
     const concurrency = document.querySelector<HTMLInputElement>('input[aria-label="压缩并发数"]')!;
     concurrency.value = '4';
     concurrency.dispatchEvent(new Event('change', { bubbles: true }));

@@ -1,5 +1,5 @@
 <template>
-  <UbPage lead="独立管理 Agent 的世界书范围、Skill 元数据和接管状态。" :sections="sections">
+  <UbPage lead="独立管理 Agent 的世界书范围、Skill 元数据和接管状态。" :sections="sections" @before-jump="onBeforeJump">
     <UbSection id="agent-control" :title="copy.title" :description="copy.description" icon="fa-solid fa-robot">
       <template #actions>
         <UbBadge :variant="agentControl.isAgentMode.value ? 'accent' : 'neutral'">
@@ -8,6 +8,7 @@
       </template>
       <div class="ub-agent__mode">
         <p class="ub-agent__config">{{ agentControl.configStatusText.value }}</p>
+        <p class="ub-agent__config">与剧情推进的关系：{{ plotRelationSummary }}</p>
         <UbSegmented
           :model-value="agentControl.mode.value"
           :options="modeOptions"
@@ -258,12 +259,14 @@
       </div>
     </UbSection>
 
-    <UbSection
+    <UbDisclosure
       id="agent-editing"
-      title="世界书编辑"
-      description="仅在 Agent 接管关闭时可用。处理下列条目后，重新开启 Agent 接管时可按需放行。"
-      icon="fa-solid fa-pen-ruler"
+      label="世界书编辑"
+      :meta="editingSummary"
+      :expanded="editingOpen"
+      @toggle="editingOpen = !editingOpen"
     >
+      <p class="ub-agent__config">仅在 Agent 接管关闭时可用。处理下列条目后，重新开启 Agent 接管时可按需放行。</p>
       <UbRow label="启用关闭的 Skill 世界书" :hint="`${disabledSkillCount} 个条目可处理`">
         <UbButton size="sm" icon="fa-solid fa-power-off" :disabled="!editingEnabled || disabledSkillCount === 0" @click="onEnableDisabledSkills">执行</UbButton>
       </UbRow>
@@ -273,7 +276,7 @@
       <UbRow label="二合一" :hint="`同时完成上面两项，共 ${combinedCount} 个条目`">
         <UbButton size="sm" variant="soft" icon="fa-solid fa-layer-group" :disabled="!editingEnabled || combinedCount === 0" @click="onCombined">执行</UbButton>
       </UbRow>
-    </UbSection>
+    </UbDisclosure>
 
     <AgentAdvancedSheet
       :open="advancedOpen"
@@ -296,6 +299,8 @@ import { usePlotWorldbookAgentControl } from '../../presentation-v2/composables/
 import { useWorldbookSelector } from '../../presentation-v2/composables/useWorldbookSelector';
 import { plotCopy } from '../../presentation-v2/copy/plot-copy';
 import { useToastStore } from '../../presentation-v2/stores/toast-store';
+import { useRouterStore } from '../../presentation-v2/stores/router-store';
+import { FEATURE_FLAG_PLOT_PAUSED, FEATURE_GATE_PLOT } from '../../presentation-v2/router/page-registry';
 import type { AgentDecisionEngine_ACU, AgentWorldbookControlMode_ACU } from '../../shared/models/agent-worldbook-model';
 import AgentAdvancedSheet from '../parts/AgentAdvancedSheet.vue';
 import DecisionPresetSelector from '../parts/DecisionPresetSelector.vue';
@@ -304,6 +309,7 @@ import WorldbookSourcePicker from '../parts/WorldbookSourcePicker.vue';
 import UbBadge from '../ui/UbBadge.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbPage from '../ui/UbPage.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
@@ -317,6 +323,7 @@ type FavoriteMountAction = 'mount' | 'takeover';
 const copy = plotCopy.agentControl;
 const worldbook = useWorldbookSelector();
 const agentControl = usePlotWorldbookAgentControl();
+const routerStore = useRouterStore();
 const toast = useToastStore();
 const entries = useAgentWorldbookEntries({
   onSkillMetaChanged: agentControl.syncAgentWorldbookTakeoverAfterSkillChange,
@@ -339,8 +346,29 @@ const favoriteMountDisabled = computed(() =>
 const favoriteAddOptions = computed(() => favorites.addableNames.value.map(name => ({ value: name, label: name })));
 
 const advancedOpen = ref(false);
+const editingOpen = ref(false);
 const entryFilter = ref('');
 const entryEmptyText = ref('当前 Agent 世界书范围内无可 Skill 化的条目。');
+
+const plotRelationSummary = computed(() => {
+  if (!agentControl.isAgentMode.value) return '当前未启用 Agent 接管，剧情推进按自身世界书配置读取。';
+  if (routerStore.featureGates[FEATURE_FLAG_PLOT_PAUSED]) {
+    return '剧情推进已因纪要单独召回暂停；Agent 仍可独立放行正文世界书条目。';
+  }
+  if (!routerStore.featureGates[FEATURE_GATE_PLOT]) {
+    return '剧情推进未开启；Agent 仅在正文生成前按需放行世界书条目。';
+  }
+  return '发送前先由 Agent 筛选世界书，再按需放行给剧情推进任务与最终正文。';
+});
+
+const editingSummary = computed(() => {
+  if (agentControl.isAgentMode.value) return '需先关闭 Agent 接管';
+  return combinedCount.value > 0 ? `${combinedCount.value} 个条目可处理` : '暂无可处理条目';
+});
+
+function onBeforeJump(id: string): void {
+  if (id === 'agent-editing') editingOpen.value = true;
+}
 
 const sections = [
   { id: 'agent-control', label: '总控' },

@@ -5,6 +5,9 @@ import {
   buildCombinedSettingsExportPayload_ACU
 } from '../../service/settings/combined-settings-transfer';
 import {
+  downloadJsonToHost_ACU
+} from '../../presentation-v2/bootstrap/host-download';
+import {
   logError_ACU
 } from '../../shared/utils';
 /**
@@ -19,16 +22,7 @@ import {
             showToastr_ACU('warning', '没有可导出的提示词。');
             return false;
         }
-        const jsonString = JSON.stringify(combinedData, null, 2);
-        const blob = new Blob([jsonString], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'TavernDB_Combined_Settings.json';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        downloadJsonToHost_ACU('TavernDB_Combined_Settings.json', combinedData);
         showToastr_ACU('success', '合并配置已成功导出！');
         return true;
     } catch (error) {

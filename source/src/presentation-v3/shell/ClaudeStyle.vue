@@ -116,20 +116,12 @@ void 0;
   --cds-ease-hover: cubic-bezier(0.16, 1, 0.3, 1);
   --cds-font-serif: ui-serif, Georgia, Cambria, "Times New Roman", "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif;
 
-  /* 字阶：说明 11 / 12，正文 13 / 14，小标题 15，标题 20 */
-  --ub-fs-2xs: calc(var(--ub-u) * 11);
-  --ub-fs-xs: calc(var(--ub-u) * 12);
-  --ub-fs-sm: calc(var(--ub-u) * 13);
-  --ub-fs-md: calc(var(--ub-u) * 14);
-  --ub-fs-lg: calc(var(--ub-u) * 15);
-  --ub-fs-xl: calc(var(--ub-u) * 20);
-  --ub-fs-2xl: calc(var(--ub-u) * 20);
-
-  --ub-control-h: calc(var(--ub-u) * 32);
-  --ub-control-h-sm: calc(var(--ub-u) * 28);
+  /* 继承全局可读字阶（最低 13px、正文 16px、分区标题 18px、页面标题 22px） */
+  --ub-control-h: calc(var(--ub-u) * 38);
+  --ub-control-h-sm: calc(var(--ub-u) * 34);
   --ub-rail-w: calc(var(--ub-u) * 288);
   --ub-rail-w-collapsed: calc(var(--ub-u) * 60);
-  --ub-titlebar-h: calc(var(--ub-u) * 45);
+  --ub-titlebar-h: calc(var(--ub-u) * 50);
   --ub-page-max: calc(var(--ub-u) * 768);
   --ub-r-card: 12px;
   --ub-r-panel: 10px;
@@ -138,7 +130,7 @@ void 0;
   /* 分隔线颜色随屏幕密度：1 倍屏 1px 用淡色，高分屏 0.5px 用深一档，看起来同样轻 */
   --ub-divider: var(--cds-alpha-2);
   --ub-divider-soft: var(--cds-alpha-1);
-  --ub-row-h: calc(var(--ub-u) * 28);
+  --ub-row-h: calc(var(--ub-u) * 36);
   --ub-r-control: 8px;
   --ub-r-overlay: 16px;
 
@@ -188,10 +180,12 @@ void 0;
   }
 }
 
-/* 触屏：导航行保留足够的点按高度 */
+/* 触屏：导航行与控件保留至少 44px 点按高度 */
 @media (pointer: coarse) {
   .ub-app[data-ub-style="claude"] {
-    --ub-row-h: calc(var(--ub-u) * 34);
+    --ub-row-h: max(44px, calc(var(--ub-u) * 44));
+    --ub-control-h: max(44px, calc(var(--ub-u) * 44));
+    --ub-control-h-sm: max(44px, calc(var(--ub-u) * 44));
   }
 }
 
@@ -332,7 +326,7 @@ void 0;
   /* 不让收起后仍占宽的透明文字把图标挤窄（会偏离中心） */
   flex: 0 0 auto;
   width: calc(var(--ub-u) * 18);
-  font-size: calc(var(--ub-u) * 13);
+  font-size: var(--ub-fs-sm);
   text-align: center;
 }
 
@@ -450,7 +444,7 @@ void 0;
 .ub-app[data-ub-style="claude"] .ub-nav--rail .ub-nav__icon {
   width: calc(var(--ub-u) * 18);
   color: var(--ub-text-3);
-  font-size: calc(var(--ub-u) * 13);
+  font-size: var(--ub-fs-sm);
   opacity: 1;
 }
 
@@ -504,8 +498,8 @@ void 0;
 .ub-app[data-ub-style="claude"] .ub-top__title {
   gap: var(--ub-s2);
   color: var(--ub-text);
-  font-size: var(--ub-fs-sm);
-  font-weight: 500;
+  font-size: var(--ub-fs-md);
+  font-weight: 600;
   letter-spacing: 0;
   line-height: 1.3;
 }
@@ -712,7 +706,7 @@ void 0;
   border-radius: var(--ub-r-control);
   background: var(--cds-fill-secondary);
   color: var(--ub-text);
-  font-size: var(--ub-fs-sm);
+  font-size: var(--ub-fs-md);
   font-weight: 500;
 }
 
@@ -1323,7 +1317,7 @@ void 0;
 
 .ub-app[data-ub-style="claude"] .ub-feed__time {
   font-family: var(--ub-mono);
-  font-size: calc(var(--ub-u) * 10.5);
+  font-size: var(--ub-fs-2xs);
 }
 
 /* 思考：灰色小字块，不加彩色竖线 */
@@ -1342,7 +1336,7 @@ void 0;
 
 .ub-app[data-ub-style="claude"] .ub-feed__thought p {
   font-family: var(--ub-mono);
-  font-size: calc(var(--ub-u) * 11.5);
+  font-size: var(--ub-fs-xs);
 }
 
 /* 派工 / 写作等步骤：无边框紧凑行（图标、摘要、展开箭头） */

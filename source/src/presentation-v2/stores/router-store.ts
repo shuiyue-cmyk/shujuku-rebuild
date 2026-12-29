@@ -14,21 +14,13 @@ import {
   ACU_V2_PAGE_REGISTRY,
   ACU_V2_SUPPORT_PAGE_ID,
   FEATURE_GATE_CONTENT_REPLACE,
-  FEATURE_GATE_TOKEN_SAVINGS,
-  FEATURE_FLAG_PLOT_PAUSED,
-  FEATURE_GATE_CONTINUATION,
-  FEATURE_GATE_DECISION_RECALL,
-  FEATURE_GATE_PLOT,
-  FEATURE_GATE_VECTOR_INDEX,
+  evaluateFeatureGatesFromSettings_ACU,
 } from '../router/page-registry';
 import type { AcuV2Page, AcuV2PageGroup } from '../router/page-types';
 import { ACU_V2_PAGE_GROUPS } from '../router/page-types';
 import { readSection, writeSection } from './persistence';
-import { settings_ACU } from '../../service/runtime/state-manager';
 import { useUiModeStore } from './ui-mode-store';
-import { setContentReplaceEnabledBySettings, syncContentReplaceAvailability } from './content-replace-gate';
-import { isDecisionRecallStandaloneActive_ACU, normalizeDecisionRecallSettings_ACU } from '../../service/decision-recall/decision-recall-settings';
-import { readTokenSavingsSettings_ACU } from '../../service/optimization/token-savings-settings';
+import { setContentReplaceEnabledBySettings } from './content-replace-gate';
 
 const SECTION_KEY = 'router';
 const LEGACY_PAGE_ID_ALIASES: Record<string, string> = {
@@ -56,16 +48,8 @@ function isKnownPage(id: unknown): id is string {
   return Boolean(normalized && ACU_V2_PAGE_REGISTRY.some(p => p.id === normalized));
 }
 
-function readInitialFeatureGates(): Record<string, boolean> {
-  return {
-    [FEATURE_GATE_CONTENT_REPLACE]: syncContentReplaceAvailability(),
-    [FEATURE_GATE_TOKEN_SAVINGS]: readTokenSavingsSettings_ACU().enabled,
-    [FEATURE_GATE_CONTINUATION]: settings_ACU?.continuationPageEnabled !== false,
-    [FEATURE_GATE_PLOT]: settings_ACU?.plotSettings?.enabled === true,
-    [FEATURE_GATE_VECTOR_INDEX]: settings_ACU?.summaryVectorIndexModeDefault === true,
-    [FEATURE_GATE_DECISION_RECALL]: normalizeDecisionRecallSettings_ACU(settings_ACU?.decisionRecallSettings).enabled,
-    [FEATURE_FLAG_PLOT_PAUSED]: isDecisionRecallStandaloneActive_ACU(settings_ACU?.decisionRecallSettings),
-  };
+function readInitialFeatureGates(previous: Readonly<Record<string, boolean>> = {}): Record<string, boolean> {
+  return evaluateFeatureGatesFromSettings_ACU(previous);
 }
 
 function readInitialActiveId(featureGates: Record<string, boolean>): string {
@@ -159,7 +143,7 @@ export const useRouterStore = defineStore('acu-v2-router', {
      * 非仪表盘途径改了开关后调用，入口隐藏时一并收回当前页。
      */
     syncFeatureGatesFromSettings(): void {
-      this.featureGates = { ...this.featureGates, ...readInitialFeatureGates() };
+      this.featureGates = { ...this.featureGates, ...readInitialFeatureGates(this.featureGates) };
       this.ensureActiveVisible();
     },
     /** 当前页变成不可见时回退到默认页。 */

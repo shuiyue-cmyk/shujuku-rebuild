@@ -35,8 +35,9 @@ withDefaults(defineProps<{
 <style scoped>
 .ub-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--ub-s3) var(--ub-s4);
+  gap: var(--ub-s2) var(--ub-s4);
   min-width: 0;
   padding: var(--ub-s3) var(--ub-s4);
 }
@@ -56,7 +57,7 @@ withDefaults(defineProps<{
 }
 
 .ub-row__text {
-  flex: 1 1 auto;
+  flex: 1 1 calc(var(--ub-u) * 200);
   min-width: 0;
 }
 
@@ -64,14 +65,14 @@ withDefaults(defineProps<{
   color: var(--ub-text);
   font-size: var(--ub-fs-md);
   font-weight: 600;
-  line-height: 1.35;
+  line-height: 1.45;
 }
 
 .ub-row__hint {
   margin-top: var(--ub-s1);
   color: var(--ub-text-3);
   font-size: var(--ub-fs-xs);
-  line-height: 1.55;
+  line-height: 1.5;
 }
 
 .ub-row__control {
@@ -97,7 +98,8 @@ withDefaults(defineProps<{
 
 @media (max-width: 560px) {
   .ub-row:not(.ub-row--stack) .ub-row__control {
-    max-width: 55%;
+    max-width: 100%;
+    flex-wrap: wrap;
   }
 }
 </style>

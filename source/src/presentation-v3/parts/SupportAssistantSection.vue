@@ -431,7 +431,22 @@ async function copyReply(content: string): Promise<void> {
 
 watch(
   () => store.messages.length,
-  () => scrollFeedToBottom(),
+  () => {
+    scrollFeedToBottom();
+    const last = store.messages[store.messages.length - 1];
+    if (last?.role === 'assistant' && last.isError) {
+      apiConfigExpanded.value = true;
+    }
+  },
+);
+
+watch(
+  () => store.testResult,
+  (result) => {
+    if (result && !result.ok) {
+      apiConfigExpanded.value = true;
+    }
+  },
 );
 
 onMounted(() => {

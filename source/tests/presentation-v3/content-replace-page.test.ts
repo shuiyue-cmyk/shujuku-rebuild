@@ -219,6 +219,8 @@ describe('ContentReplacePage', () => {
 
   it('提取规则新增空行先保留可编辑草稿，填完整后再写入设置', async () => {
     const { app, settings, saveSettings } = await mountContentReplacePage();
+    document.querySelector<HTMLButtonElement>('#cr-filter > button.ub-disc__head')!.click();
+    await tick();
     const rules = () => Array.from(document.querySelectorAll<HTMLElement>('#cr-filter .ub-rules'))
       .find(el => el.textContent?.includes('正文标签提取规则'))!;
     btn('添加提取规则', rules())!.click();

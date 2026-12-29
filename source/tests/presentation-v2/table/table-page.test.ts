@@ -260,6 +260,8 @@ describe('TablePage', () => {
 
   it('越权 SQL 降级开关默认开启，切换后立即保存设置', async () => {
     const { mount, settings, saveSettings } = await mountTablePage();
+    document.querySelector<HTMLButtonElement>('#tbl-filter > button.ub-disc__head')!.click();
+    await nextTick();
     const toggle = document.querySelector<HTMLButtonElement>(
       '[data-acu-setting-key="discardUnauthorizedTableEditsEnabled"]',
     );

@@ -1,4 +1,4 @@
-import { stopChronicleAutoCompression_ACU } from '../../presentation/bootstrap/chronicle-auto-compression';
+import { stopChronicleAutoCompression_ACU } from '../../service/optimization/chronicle-auto-compression-service';
 import { readTokenSavingsSettings_ACU, type TokenSavingsSettings_ACU } from '../../service/optimization/token-savings-settings';
 import { settings_ACU } from '../../service/runtime/state-manager';
 import { withSettingsWrite_ACU } from '../../service/settings/settings-write-service';

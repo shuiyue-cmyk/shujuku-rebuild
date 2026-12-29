@@ -9,6 +9,8 @@ export interface AcuV2Page {
   id: string;
   title: string;
   group: AcuV2PageGroup;
+  icon: string;
+  blurb: string;
   featureGate?: string;
   visibleWhen?: () => boolean;
   dimmedByGate?: string;

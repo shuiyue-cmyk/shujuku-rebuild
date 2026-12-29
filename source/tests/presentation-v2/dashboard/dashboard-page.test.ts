@@ -410,10 +410,11 @@ describe("DashboardPage", () => {
     ).toBe(true);
     expect(vectorHealth!.querySelector(".ub-badge--neutral")).not.toBeNull();
 
-    // 常用开关与功能进阶两节常显
+    // 常用开关、已开启与可选功能及管理功能入口常显
     expect(text).toContain("常用开关");
     expect(text).not.toContain("功能开关");
-    expect(text).toContain("功能与进阶");
+    expect(text).toContain("已开启与可选功能");
+    expect(text).toContain("管理功能");
     expect(text).toContain("自动更新");
     expect(text).toContain("静默提示框");
     expect(text).not.toContain("开启流式输出"); // 已移至 API 页
@@ -429,10 +430,12 @@ describe("DashboardPage", () => {
       "toastMuteEnabled",
     ]);
 
-    // 高级字段在「功能与进阶」节，不混进常用开关
+    // 高级字段收在「管理功能」内，不混进常用开关
     expect(
       document.querySelector('#dash-basic-toggles button[data-acu-toggle-key="plotEnabled"]'),
     ).toBeNull();
+    document.querySelector<HTMLButtonElement>("#dash-manage-features > button.ub-disc__head")!.click();
+    await new Promise((r) => setTimeout(r, 0));
     expect(
       document.querySelector('#dash-advanced-toggles button[data-acu-toggle-key="plotEnabled"]'),
     ).not.toBeNull();
@@ -714,10 +717,11 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("功能与进阶节显示高级开关与开发者总开关，不再有存储模式开关（SQLite 固定）", async () => {
+  it("管理功能节显示可选功能开关，开发者选项独立放在末尾，不再有存储模式开关（SQLite 固定）", async () => {
     const { mount } = await mountDashboardPage();
 
-    // 找到 segmented control 的"高级设置"按钮
+    document.querySelector<HTMLButtonElement>("#dash-manage-features > button.ub-disc__head")!.click();
+    await new Promise((r) => setTimeout(r, 0));
 
     const text =
       document.querySelector("[data-ub-main]")?.textContent || "";
@@ -738,16 +742,20 @@ describe("DashboardPage", () => {
       "continuationPageEnabled",
       "contentReplaceEnabled",
       "summaryVectorIndexModeEnabled",
-      "developerOptionsEnabled",
       "tokenSavingsEnabled",
     ]);
+    expect(
+      document.querySelector('#dash-developer button[data-acu-toggle-key="developerOptionsEnabled"]'),
+    ).not.toBeNull();
 
     mount.__resetAcuV2MountForTests();
   });
 
-  it("功能与进阶节承载功能页开关，并控制对应一级页可见性", async () => {
+  it("管理功能节承载功能页开关，并控制对应一级页可见性", async () => {
     const { mount, settings } = await mountDashboardPage();
 
+    document.querySelector<HTMLButtonElement>("#dash-manage-features > button.ub-disc__head")!.click();
+    await new Promise((r) => setTimeout(r, 0));
 
     let text =
       document.querySelector("[data-ub-main]")?.textContent || "";
@@ -785,11 +793,13 @@ describe("DashboardPage", () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it("正文替换开关在功能与进阶节显示，开启后才显示页面并启用功能", async () => {
+  it("正文替换开关在管理功能节显示，开启后才显示页面并启用功能", async () => {
     const settings = createSettings();
     settings.contentOptimizationSettings.enabled = false;
     const { mount } = await mountDashboardPage(settings);
 
+    document.querySelector<HTMLButtonElement>("#dash-manage-features > button.ub-disc__head")!.click();
+    await new Promise((r) => setTimeout(r, 0));
 
     const text =
       document.querySelector("[data-ub-main]")?.textContent || "";
@@ -811,7 +821,6 @@ describe("DashboardPage", () => {
       "continuationPageEnabled",
       "contentReplaceEnabled",
       "summaryVectorIndexModeEnabled",
-      "developerOptionsEnabled",
       "tokenSavingsEnabled",
     ]);
 
@@ -835,6 +844,8 @@ describe("DashboardPage", () => {
 
   it("Token 节省总开关控制侧栏入口，开启时自动压缩保持关闭", async () => {
     const { mount, settings } = await mountDashboardPage();
+    document.querySelector<HTMLButtonElement>("#dash-manage-features > button.ub-disc__head")!.click();
+    await new Promise((r) => setTimeout(r, 0));
     const toggle = document.querySelector<HTMLButtonElement>('button[data-acu-toggle-key="tokenSavingsEnabled"]')!;
     const rail = () => document.querySelector(".ub-rail")?.textContent;
     expect(toggle.getAttribute("aria-checked")).toBe("false");

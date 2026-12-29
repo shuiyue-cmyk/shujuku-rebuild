@@ -1,5 +1,5 @@
 <template>
-  <UbPage :sections="sections">
+  <UbPage :sections="sections" @before-jump="onBeforeJump">
     <UbCallout v-if="paused" kind="warning">
       {{ decisionRecallStore.engineLabel }}正在「单独召回」，剧情推进已暂停。
       到纪要召回页把用法换成「替换剧情推进的任务」，或在仪表盘关掉纪要召回，即可恢复。
@@ -31,11 +31,12 @@
       </UbCallout>
     </UbSection>
 
-    <UbSection
+    <UbDisclosure
       id="plot-experience"
-      title="发送体验"
-      description="控制剧情推进等待期间聊天区的占位反馈，纯展示开关，不改任何发送逻辑。"
-      icon="fa-solid fa-hourglass-half"
+      label="发送体验"
+      :meta="plotPresetStore.pendingDisguiseEnabled ? '伪装发送楼层：开启' : '伪装发送楼层：关闭'"
+      :expanded="experienceOpen"
+      @toggle="experienceOpen = !experienceOpen"
     >
       <UbRow
         label="伪装发送楼层"
@@ -47,7 +48,7 @@
           @update:model-value="plotPresetStore.setPendingDisguiseEnabled($event)"
         />
       </UbRow>
-    </UbSection>
+    </UbDisclosure>
 
     <div class="ub-plot__body" :class="{ 'is-paused': paused }" :inert="paused || undefined">
       <UbSection
@@ -103,6 +104,7 @@ import WorldbookEntries from '../parts/WorldbookEntries.vue';
 import WorldbookSourcePicker from '../parts/WorldbookSourcePicker.vue';
 import UbButton from '../ui/UbButton.vue';
 import UbCallout from '../ui/UbCallout.vue';
+import UbDisclosure from '../ui/UbDisclosure.vue';
 import UbPage from '../ui/UbPage.vue';
 import UbRow from '../ui/UbRow.vue';
 import UbSection from '../ui/UbSection.vue';
@@ -123,6 +125,11 @@ const plotWorldbook = usePlotWorldbookConfig();
 const wbEntries = usePlotWorldbookEntries();
 const entryFilter = ref('');
 const entryEmptyText = ref(plotCopy.worldbook.emptyDefault);
+const experienceOpen = ref(false);
+
+function onBeforeJump(id: string): void {
+  if (id === 'plot-experience') experienceOpen.value = true;
+}
 
 const sections = computed(() => [
   { id: 'plot-preset', label: '预设' },
