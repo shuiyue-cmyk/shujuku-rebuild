@@ -1,10 +1,10 @@
 <template>
   <UbPage :lead="local ? '在设备上检索纪要，无需向量库和模型接口。' : '用决策模型给纪要打分，按表号顺序带进本轮输入。'" :sections="sections">
     <UbSection id="dr-mode" title="用法" icon="fa-solid fa-toggle-on">
-      <UbRow label="召回引擎" :hint="local ? '本地召回生效时暂停交火自动检索和索引更新。两个引擎共用召回条数和前文楼数。' : '通过下方服务商打分。已有接口配置在切换后保留。'">
+      <UbRow label="召回引擎" :notice="local ? '本地召回期间暂停交火自动检索和索引更新。' : ''">
         <UbSegmented :options="engineOptions" :model-value="store.settings.engine" aria-label="召回引擎" @update:model-value="setEngine" />
       </UbRow>
-      <UbRow label="用法" :hint="modeHint">
+      <UbRow label="用法" :hint="modeHint" :notice="store.settings.mode === 'standalone' ? modeHint : undefined">
         <UbSegmented :options="modeOptions" :model-value="store.settings.mode" aria-label="决策召回用法" @update:model-value="setMode" />
       </UbRow>
       <UbRow v-if="local && store.settings.mode === 'plot_task'" label="由本地召回执行 recall 任务">
@@ -47,11 +47,11 @@
           :min="0" :max="maxContextFloors" :step="1" aria-label="参考最近 AI 回复" @change="setNumber('contextAiFloors', $event)" />
       </UbRow>
     </UbSection>
-    <UbSection v-else id="dr-rule" title="召回规则" :description="ruleDescription" icon="fa-solid fa-list-ol">
+    <UbSection v-else id="dr-rule" title="召回规则" :notice="ruleDescription" icon="fa-solid fa-list-ol">
       <UbRow label="打分时看什么" hint="只看概要更省、更快；加上纪要正文判断更准，但每组输入多好几倍。">
         <UbSegmented :options="scoringOptions" :model-value="store.settings.scoringContent" aria-label="打分时看什么" @update:model-value="store.patch({ scoringContent: $event })" />
       </UbRow>
-      <UbRow label="失败重试次数" :hint="`一组打分失败后再试几次（0–${maxRetries}）；Key 无效、没余额、超时这类重试也没用的错误不重试。整次召回最多 ${totalSeconds} 秒，仍失败或到时没打完的组跳过，从其余纪要里选，不会停掉发送。`">
+      <UbRow label="失败重试次数" :notice="`整次召回最多 ${totalSeconds} 秒，超时跳过未完成的组。`">
         <UbInput
           :key="`retry-${inputKey}`"
           :model-value="store.settings.maxRetries"
@@ -141,7 +141,7 @@
       v-if="!local"
       id="dr-worldbook"
       title="附加世界书条目"
-      description="打分时附加给决策模型参考的世界书条目，选法同填表的「附加世界书条目」，与填表各存各的、按角色卡保存。默认「正文接收」：正文能收到的世界书里，蓝灯条目都带上，绿灯条目按前文与本轮输入的关键词触发，另外勾选的条目一定带上。这些条目会随每个打分请求一起发送，条目多时输入会明显变长（测试召回的结果里会写出附带了多少字）；不想带世界书时选「手动选择」且一本都不选。"
+      notice="所选条目随每组请求发送，会增加输入用量。"
       icon="fa-solid fa-book"
       padded
     >
@@ -168,7 +168,7 @@
       </div>
     </UbSection>
 
-    <UbSection id="dr-test" title="测试召回" :description="local ? '查看匹配词和选中的纪要。只在本地计算，不写进聊天。' : `用下面这句输入${store.settings.contextAiFloors > 0 ? `、当前聊天最近 ${store.settings.contextAiFloors} 楼 AI 回复` : ''}和所选的世界书条目跑一次完整打分，只显示结果，不写进聊天。会按所选服务商实际计费。`" icon="fa-solid fa-flask-vial" padded>
+    <UbSection id="dr-test" title="测试召回" :notice="local ? '仅在本地测试，不写入聊天。' : `将发送测试输入${store.settings.contextAiFloors > 0 ? `、最近 ${store.settings.contextAiFloors} 楼 AI 回复` : ''}及所选世界书条目，按服务商实际计费。`" icon="fa-solid fa-flask-vial" padded>
       <UbTextarea
         :model-value="store.testInput"
         :rows="3"
@@ -267,8 +267,8 @@ const codesPlaceholder = DECISION_RECALL_CODES_PLACEHOLDER_ACU;
 const contextLabel = computed(() => (store.settings.contextAiFloors > 0
   ? `最近 ${store.settings.contextAiFloors} 楼 AI 回复和用户最新输入`
   : '用户最新输入（不带 AI 回复）'));
-const ruleDescription = computed(() => `每组 ${store.settings.batchSize} 条纪要发一次请求、每组判定 ${store.settings.judgeRuns} 次取平均、最多同时 ${store.settings.concurrency} 个请求；`
-  + `参考${contextLabel.value}，另附下面选的世界书条目；按与接下来剧情发展的相关性分五档打分。交火开着时只从交火筛过的纪要里选。`);
+const ruleDescription = computed(() =>
+  `每组 ${store.settings.batchSize} 条，判定 ${store.settings.judgeRuns} 次，并发 ${store.settings.concurrency}。参考${contextLabel.value}。`);
 
 const modeOptions = [
   { value: 'standalone', label: '单独召回' },

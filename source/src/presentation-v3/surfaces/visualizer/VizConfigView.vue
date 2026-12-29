@@ -18,7 +18,7 @@
       </UbRow>
     </UbSection>
 
-    <UbSection title="列定义" description="新增列时，已有数据行会自动补一个空值；删除列会连同所有行里的值一起删掉。">
+    <UbSection title="列定义" notice="删除列会同时删除这一列的所有数据。">
       <template #actions>
         <UbButton size="sm" variant="soft" icon="fa-solid fa-plus" @click="emit('request-add-column')">新增列</UbButton>
       </template>
@@ -36,7 +36,7 @@
       <p v-else class="ub-vconf__empty">这张表还没有可编辑的列。</p>
     </UbSection>
 
-    <UbSection title="自动更新参数" description="只影响这张表。填 -1 表示跟随全局设置；想让这张表不再自动更新，把更新频率设为 0。">
+    <UbSection title="自动更新参数" notice="-1 跟随全局设置，更新频率为 0 时停用自动更新。">
       <UbRow v-for="item in updateFields" :key="item.key" :label="item.label" :hint="item.hint">
         <span class="ub-vconf__num">
           <UbInput
@@ -79,7 +79,7 @@
       </UbRow>
     </UbSection>
 
-    <UbSection v-if="config.isSQLite.value" title="建表语句（DDL）" description="表头和 CREATE TABLE 不一致时，SQL 可能报错或写错列。">
+    <UbSection v-if="config.isSQLite.value" title="建表语句（DDL）" notice="表头和 CREATE TABLE 不一致时，SQL 可能报错或写错列。">
       <UbRow stack>
         <UbTextarea
           :model-value="sourceData.ddl"
@@ -256,7 +256,7 @@
       title="编码自动编号"
       description="维护总结表、总体大纲里 AM0001 这类编码。打开后会自动重排；关闭后需要你自己保证唯一和顺序。"
     >
-      <UbRow label="保存和 AI 更新时自动重排编码" :hint="specialIndexLabel">
+      <UbRow label="保存和 AI 更新时自动重排编码" :notice="specialIndexLabel">
         <UbSwitch
           :model-value="config.specialIndex.value.locked"
           aria-label="保存和 AI 更新时自动重排编码"

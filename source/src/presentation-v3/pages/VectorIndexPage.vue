@@ -22,7 +22,6 @@
         </UbButton>
         <UbButton :disabled="vector.maintenanceBusy.value || vector.buildBusy.value" icon="fa-solid fa-broom" @click="vector.clearIndexCache">清空临时缓存</UbButton>
         <UbButton variant="danger" :disabled="vector.maintenanceBusy.value || vector.buildBusy.value" icon="fa-solid fa-trash-can" @click="onDeleteCurrentIndex">删除当前索引</UbButton>
-        <p class="ub-vi__note">检测到旧向量方案时会提示「向量方案已优化，需要重建」。链冲突与 checkpoint 指纹不匹配会自动修复，不弹确认。</p>
       </div>
     </UbSection>
 
@@ -75,7 +74,7 @@
     </UbSection>
 
     <UbSection id="vi-keyword" :title="copy.panels.keyword.title" :description="copy.panels.keyword.description" icon="fa-solid fa-key">
-      <UbRow label="AI 补充关键词" hint="开启时每次发送前多调用一次 AI 生成检索关键词；关闭后只用用户输入做召回，省一次往返。">
+      <UbRow label="AI 补充关键词" notice="开启后每次发送会额外调用一次 AI。">
         <UbSwitch
           :model-value="vector.form.keywordGenerationEnabled"
           aria-label="发送前用 AI 补充检索关键词"
@@ -112,7 +111,7 @@
     </UbSection>
 
     <UbSection id="vi-recall" :title="copy.panels.recall.title" :description="copy.panels.recall.description" icon="fa-solid fa-magnet">
-      <UbRow label="混合召回" hint="开启后 BM25 稀疏召回与向量结果融合；关闭则只用向量召回。">
+      <UbRow label="混合召回" notice="开启时结合关键词，关闭则只用向量召回。">
         <UbSwitch
           :model-value="vector.form.hybridRetrievalEnabled"
           aria-label="启用 BM25 混合召回"
@@ -130,9 +129,8 @@
       </UbRow>
       <UbRow
         label="候选上限"
-        :hint="vector.form.hybridRetrievalEnabled
-          ? '向量与 BM25 各自保留的候选分片数，融合后的候选池上限；Rerank 会按每批条数自动分批。不能小于 TopK。'
-          : '向量召回保留的候选分片数；混合召回已关闭。不能小于 TopK。'"
+        hint="向量与 BM25 各自保留的候选分片数，不能小于 TopK。"
+        :notice="vector.form.hybridRetrievalEnabled ? '' : '混合召回已关闭，仅限制向量候选。'"
       >
         <UbInput :model-value="vector.form.recallCandidateLimit" type="number" :min="1" :step="1" aria-label="候选上限" @change="vector.setNumberField('recallCandidateLimit', $event)" />
       </UbRow>
@@ -153,7 +151,7 @@
     </UbSection>
 
     <UbSection id="vi-archive" :title="copy.panels.archive.title" :description="copy.panels.archive.description" icon="fa-solid fa-boxes-stacked">
-      <UbRow label="按句切分纪要正文" hint="默认关闭：每行一个向量。开启后按句数切分，召回更细但分片成倍增加；改动后需重建索引。">
+      <UbRow label="按句切分纪要正文" notice="修改后需重建索引。">
         <UbSwitch
           :model-value="vector.form.summaryIndexChunkChronicleBySentence"
           aria-label="切分纪要正文为多个分片"
@@ -325,12 +323,6 @@ useUiCloseGuard(() => {
   gap: var(--ub-s2);
   padding: var(--ub-s4);
   border-top: 1px solid var(--ub-line-soft);
-}
-
-.ub-vi__note {
-  flex-basis: 100%;
-  color: var(--ub-text-3);
-  font-size: var(--ub-fs-xs);
 }
 
 .ub-vi__group {

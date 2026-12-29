@@ -124,8 +124,9 @@
  * 桌面：左侧导航栏；手机（≤760px）：顶栏＋全屏页面目录。
  * 根节点的 data-ub-style 控制界面风格，样式见 shell/ 下的各风格文件。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, provide, ref, toRef, watch } from 'vue';
 import { acuRequestAnimationFrame } from '../presentation-v2/bootstrap/host-env';
+import { showHelpKey } from './composables/display-help';
 import { useAppearanceStore } from '../presentation-v2/stores/appearance-store';
 import { useEffectiveTheme } from '../presentation-v2/composables/useEffectiveTheme';
 import { useChatChangedListener, watchChatChanged_ACU } from '../presentation-v2/composables/useChatChangedListener';
@@ -162,6 +163,7 @@ const rootShell = useRootShellStore();
 const router = useRouterStore();
 const uiMode = useUiModeStore();
 const appearanceStore = useAppearanceStore();
+provide(showHelpKey, toRef(appearanceStore, 'showHelp'));
 const effectiveTheme = useEffectiveTheme();
 const toastStore = useToastStore();
 const visualizer = useVisualizerStore();

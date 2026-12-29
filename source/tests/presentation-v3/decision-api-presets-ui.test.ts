@@ -1,7 +1,7 @@
 /**
  * tests/presentation-v3/decision-api-presets-ui.test.ts
  * 统一决策模型 API 预设 UI 交互：
- * - API 页勾选「决策模型」切换表单、隐藏普通项与导航项、保留名称、不串密钥
+ * - API 页开启「决策模型」切换表单、隐藏普通项与导航项、保留名称、不串密钥
  * - 仅有决策预设时仍可打开列表、编辑、删除
  * - 保存决策预设不改变当前聊天普通预设与星标
  * - 编辑已有预设切换类型进入「另存为新预设」且不复制密钥
@@ -38,7 +38,7 @@ describe('统一决策模型 API 预设 UI', () => {
     mount.__resetAcuV2MountForTests();
   });
 
-  it('新建预设勾选「决策模型」保留名称、隐藏普通表单项、不带入密钥、保存不改变聊天绑定', async () => {
+  it('新建预设开启「决策模型」保留名称、隐藏普通表单项、不带入密钥、保存不改变聊天绑定', async () => {
     const settings = makeSettings({
       apiPresets: [
         {
@@ -63,10 +63,8 @@ describe('统一决策模型 API 预设 UI', () => {
     setInput('input[aria-label="API 密钥"]', 'ordinary-draft-key');
     await flush();
 
-    // 勾选决策模型
-    const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"][aria-label="决策模型"]')!;
-    checkbox.checked = true;
-    checkbox.dispatchEvent(new Event('change'));
+    // 开启决策模型
+    document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="决策模型"]')!.click();
     await flush();
 
     // 保留名称、隐藏普通生成参数、不带入旧密钥
@@ -76,16 +74,12 @@ describe('统一决策模型 API 预设 UI', () => {
     expect(document.querySelector('#api-extra-prompts')).toBeNull();
 
     // 切回普通草稿保留各自内容
-    const checkboxBack = document.querySelector<HTMLInputElement>('input[type="checkbox"][aria-label="决策模型"]')!;
-    checkboxBack.checked = false;
-    checkboxBack.dispatchEvent(new Event('change'));
+    document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="决策模型"]')!.click();
     await flush();
     expect(document.querySelector<HTMLInputElement>('input[aria-label="API 密钥"]')!.value).toBe('ordinary-draft-key');
 
     // 再切回决策草稿，填写免密本地服务并保存
-    const checkboxAgain = document.querySelector<HTMLInputElement>('input[type="checkbox"][aria-label="决策模型"]')!;
-    checkboxAgain.checked = true;
-    checkboxAgain.dispatchEvent(new Event('change'));
+    document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="决策模型"]')!.click();
     await flush();
     setInput('input[aria-label="决策接口地址"]', 'http://127.0.0.1:8080/v1/systemone');
     setInput('input[aria-label="模型名"]', 'local-decision');
@@ -126,10 +120,8 @@ describe('统一决策模型 API 预设 UI', () => {
     expect(trigger.disabled).toBe(false);
     expect(document.querySelector<HTMLInputElement>('input[aria-label="预设名称"]')!.value).toBe('唯一决策');
 
-    // 取消勾选「决策模型」→ 进入另存为新普通预设，不复制密钥
-    const checkbox = document.querySelector<HTMLInputElement>('input[type="checkbox"][aria-label="决策模型"]')!;
-    checkbox.checked = false;
-    checkbox.dispatchEvent(new Event('change'));
+    // 关闭「决策模型」→ 进入另存为新普通预设，不复制密钥
+    document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="决策模型"]')!.click();
     await flush();
     expect(document.body.textContent).toContain('另存为新普通预设');
     expect(document.querySelector<HTMLInputElement>('input[aria-label="API 密钥"]')!.value).toBe('');

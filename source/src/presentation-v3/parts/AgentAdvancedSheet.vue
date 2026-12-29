@@ -7,7 +7,7 @@
     :before-close="confirmClose"
     @close="emit('close')"
   >
-    <UbCallout kind="info">{{ copy.advanced.description }}</UbCallout>
+    <UbCallout kind="info">提高并发、重试次数或上下文上限会增加请求量或用量。</UbCallout>
 
     <UbSection :title="copy.executionMode.label" :description="copy.executionMode.hint" padded>
       <UbSegmented

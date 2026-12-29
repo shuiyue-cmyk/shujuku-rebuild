@@ -28,7 +28,7 @@
       </UbRow>
       <UbRow
         label="自动压缩纪要表"
-        hint="填表保存后，自动压缩本次新写入或改写的纪要。通过复核后会直接替换原文。切换聊天会取消尚未写入的压缩，保留原纪要。"
+        notice="新写入或修改的纪要通过核验后，会直接替换原文。"
       >
         <UbSwitch
           :model-value="preferences.autoChronicle"

@@ -1,14 +1,12 @@
 <template>
   <section :id="id" class="ub-section" :data-ub-section="id">
     <header v-if="title || $slots.actions" class="ub-section__head">
-      <div class="ub-section__titles">
-        <h2 v-if="title" class="ub-section__title">
-          <i v-if="icon" :class="[icon, 'ub-section__icon']" aria-hidden="true"></i>
-          {{ title }}
-        </h2>
-        <p v-if="description" class="ub-section__desc">{{ description }}</p>
-      </div>
+      <h2 v-if="title" class="ub-section__title">
+        <i v-if="icon" :class="[icon, 'ub-section__icon']" aria-hidden="true"></i>
+        {{ title }}
+      </h2>
       <div v-if="$slots.actions" class="ub-section__actions"><slot name="actions" /></div>
+      <p v-if="notice || (description && showHelp)" class="ub-section__desc">{{ notice || description }}</p>
     </header>
     <div v-if="$slots.lead" class="ub-section__lead"><slot name="lead" /></div>
     <div class="ub-section__card" :class="{ 'is-padded': padded, 'is-bare': bare }">
@@ -18,6 +16,11 @@
 </template>
 
 <script setup lang="ts">
+import { inject } from 'vue';
+import { showHelpKey } from '../composables/display-help';
+
+const showHelp = inject(showHelpKey, null);
+
 /**
  * 页面分节：标题在卡片外，卡片里放设置行（UbRow）或自由内容（padded）。
  * bare 时不画卡片底色，用于本身就是卡片列表的内容。
@@ -26,6 +29,7 @@ withDefaults(defineProps<{
   id?: string;
   title?: string;
   description?: string;
+  notice?: string;
   icon?: string;
   padded?: boolean;
   bare?: boolean;
@@ -42,19 +46,17 @@ withDefaults(defineProps<{
 <style scoped>
 .ub-section {
   min-width: 0;
-  scroll-margin-top: var(--ub-s5);
+  container: ub-section / inline-size;
+  scroll-margin-top: calc(var(--ub-control-h) + var(--ub-s5));
 }
 
 .ub-section__head {
   display: flex;
-  align-items: flex-end;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: var(--ub-s3);
+  gap: var(--ub-s1) var(--ub-s3);
   margin: 0 var(--ub-s1) var(--ub-s2);
-}
-
-.ub-section__titles {
-  min-width: 0;
 }
 
 .ub-section__title {
@@ -75,17 +77,20 @@ withDefaults(defineProps<{
 }
 
 .ub-section__desc {
-  margin: var(--ub-s1) 0 0;
-  color: var(--ub-text-3);
-  font-size: var(--ub-fs-xs);
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--ub-text-2);
+  font-size: var(--ub-fs-sm);
+  overflow-wrap: anywhere;
   line-height: 1.6;
 }
 
 .ub-section__actions {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
-  gap: var(--ub-s1);
-  flex: 0 0 auto;
+  gap: var(--ub-s2);
 }
 
 .ub-section__lead {

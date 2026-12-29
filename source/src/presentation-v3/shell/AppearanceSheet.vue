@@ -22,7 +22,14 @@
           @update:model-value="appearanceStore.setLiquidGlass"
         />
       </UbRow>
-      <UbRow class="ub-appearance-choice" label="界面缩放" :hint="`当前 ${appearanceStore.uiScaleLabel}`">
+      <UbRow label="显示操作说明">
+        <UbSwitch
+          :model-value="appearanceStore.showHelp"
+          aria-label="显示操作说明"
+          @update:model-value="appearanceStore.setShowHelp"
+        />
+      </UbRow>
+      <UbRow class="ub-appearance-choice" label="界面缩放">
         <UbSegmented
           :options="scaleOptions"
           :model-value="appearanceStore.uiScale"

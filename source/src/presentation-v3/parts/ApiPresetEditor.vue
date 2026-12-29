@@ -10,415 +10,375 @@
     <UbSection
       :id="`${idPrefix}-preset`"
       title="当前 API 预设"
-      description="数据库各功能默认用这里选中的普通预设。星标 = 新聊天默认使用的普通预设。决策预设仅供世界书 Agent、纪要召回和替换前判定选用。"
+      description="星标预设用于新聊天。决策预设仅供世界书 Agent、纪要召回和替换前判定使用。"
       icon="fa-solid fa-plug"
+      bare
     >
-      <div class="ub-api__picker">
-        <UbPresetPicker
-          title="选择 API 预设"
-          :items="combinedPresetItems"
-          :model-value="pickerModelValue"
-          :default-name="store.defaultApiPresetName ? normalItemValue(store.defaultApiPresetName) : ''"
-          :disabled="!store.hasAnyPresets"
-          :placeholder="pickerPlaceholder"
-          @update:model-value="onPickPresetItem"
-          @set-default="onSetDefaultItem"
-        />
-        <UbIconButton icon="fa-solid fa-plus" variant="solid" title="新建预设" @click="startCreateDraft" />
+      <template #actions>
+        <UbButton icon="fa-solid fa-plus" variant="soft" size="sm" title="新建预设" @click="startCreateDraft">新建</UbButton>
         <UbIconButton
           icon="fa-solid fa-trash-can"
+          size="sm"
           variant="danger"
           :title="isDecisionFormActive ? '删除当前决策预设' : '删除当前预设'"
           :disabled="!canDeleteCurrent"
           @click="onDeleteCurrent"
         />
-      </div>
+      </template>
+      <UbPresetPicker
+        title="选择 API 预设"
+        :items="combinedPresetItems"
+        :model-value="pickerModelValue"
+        :default-name="store.defaultApiPresetName ? normalItemValue(store.defaultApiPresetName) : ''"
+        :disabled="!store.hasAnyPresets"
+        :placeholder="pickerPlaceholder"
+        @update:model-value="onPickPresetItem"
+        @set-default="onSetDefaultItem"
+      />
       <div v-if="formMode === 'empty'" class="ub-api__empty">
-        <UbCallout kind="warning">暂无可用 API 预设，请新建并设为当前或全局默认。</UbCallout>
+        <UbCallout kind="warning">暂无可用 API 预设，请先新建。</UbCallout>
       </div>
       <div v-else-if="formMode === 'create' && !isDecisionFormActive" class="ub-api__empty">
-        <UbCallout kind="info">正在新建预设：填好下面的连接信息后保存，会自动切换为当前聊天使用。</UbCallout>
+        <UbCallout kind="info">保存后，当前聊天将使用新预设。</UbCallout>
       </div>
       <div v-else-if="isDecisionFormActive" class="ub-api__empty ub-api__stack-sm">
         <p class="ub-api__active-hint">
           当前聊天仍使用：<strong>{{ store.activePresetName || '未绑定普通预设' }}</strong>
         </p>
         <UbCallout v-if="saveAsNewMode" kind="info">
-          已切换类型，本次将<strong>另存为新决策预设</strong>，原普通预设及其引用保持不变；密钥不会自动复制。
+          <strong>另存为新决策预设</strong>。保留原预设及绑定，不复制密钥。
         </UbCallout>
         <UbCallout v-else-if="activeDecisionUsages.length" kind="info">
           正在使用此预设：{{ activeDecisionUsages.map(u => `${u.label}${u.enabled ? '' : '（当前已关闭）'}`).join('、') }}
         </UbCallout>
         <UbCallout v-else-if="formMode === 'edit'" kind="info">
-          此决策预设尚未被功能绑定。可在「世界书 Agent」「纪要召回」或「正文替换 → 替换前判定」中选择使用。
+          此决策预设尚未绑定功能。
         </UbCallout>
       </div>
       <div v-else-if="saveAsNewMode && !isDecisionFormActive" class="ub-api__empty">
         <UbCallout kind="info">
-          已切换类型，本次将<strong>另存为新普通预设</strong>，原决策预设及其引用保持不变；密钥不会自动复制。
+          <strong>另存为新普通预设</strong>。保留原预设及绑定，不复制密钥。
         </UbCallout>
       </div>
     </UbSection>
 
-    <!-- 决策模型预设表单 -->
-    <form v-if="formMode !== 'empty' && isDecisionFormActive" class="ub-api__form" novalidate @submit.prevent="saveActiveDraft">
-      <UbSection :id="`${idPrefix}-connection`" title="决策连接" icon="fa-solid fa-scale-balanced">
-        <UbRow label="预设名称" stack>
-          <UbInput v-model="decisionDraft.name" autocomplete="off" aria-label="预设名称" />
-        </UbRow>
-        <UbRow
-          label="决策模型"
-          hint="勾选后保存为独立的决策模型预设，供世界书 Agent、纪要召回与替换前判定共用，不会改变当前聊天模型。"
-        >
-          <label class="ub-api__checkbox">
-            <input
-              type="checkbox"
-              :checked="activeKind === 'decision'"
-              aria-label="决策模型"
-              @change="onToggleDecisionKind(($event.target as HTMLInputElement).checked)"
-            />
-            <span>决策模型</span>
-          </label>
-        </UbRow>
-        <UbRow label="服务商" :hint="decisionProviderHint">
-          <UbSelect
-            :options="decisionProviderOptions"
-            :model-value="decisionDraft.provider"
-            aria-label="决策服务商"
-            @update:model-value="onDecisionProviderChange($event)"
-          />
-        </UbRow>
-        <UbRow
-          v-if="decisionDraft.provider === 'custom'"
-          label="决策接口地址"
-          hint="填写完整的 HTTP 或 HTTPS 决策接口地址（例如 https://example.com/v1/systemone），不会追加聊天路径。"
-          stack
-        >
-          <UbInput
-            v-model="decisionDraft.customUrl"
-            placeholder="https://example.com/v1/systemone"
-            autocomplete="off"
-            aria-label="决策接口地址"
-          />
-        </UbRow>
-        <UbRow
-          v-else
-          label="决策接口地址"
-          hint="固定使用项目内置的决策接口地址。"
-          stack
-        >
-          <UbInput
-            :model-value="fixedDecisionUrl"
-            disabled
-            aria-label="决策接口地址"
-          />
-        </UbRow>
-        <UbRow
-          label="API 密钥"
-          :hint="decisionDraft.provider === 'custom' ? '本地或无需鉴权的自定义服务可以留空（不发送认证头）。' : '只保存在当前隔离档案的决策预设中。'"
-          stack
-        >
-          <UbInput v-model="decisionDraft.apiKey" type="password" autocomplete="off" aria-label="API 密钥" />
-        </UbRow>
-        <UbRow label="模型名" stack>
-          <div class="ub-api__model">
-            <UbInput
-              v-model="decisionDraft.model"
-              :placeholder="decisionModelPlaceholder"
-              autocomplete="off"
-              aria-label="模型名"
-            />
-            <UbButton
-              v-if="decisionDraft.provider === 'openrouter'"
-              :busy="store.decisionModelLoadStatus === 'loading'"
-              icon="fa-solid fa-cloud-arrow-down"
-              @click="loadDecisionModels"
-            >加载模型</UbButton>
-          </div>
-          <UbSelect
-            v-if="decisionModelSelectOptions.length"
-            :options="decisionModelSelectOptions"
-            :model-value="decisionDraft.model"
-            placeholder="从常用决策模型中选择"
-            aria-label="决策模型列表"
-            @update:model-value="decisionDraft.model = $event"
-          />
-          <p v-if="store.decisionModelLoadStatus === 'error'" class="ub-api__error">{{ store.decisionModelLoadError }}</p>
-        </UbRow>
-        <UbRow label="测试连接">
-          <template #hint>
-            发送一道固定、不含任何用户数据的选择题，验证接口返回题号与合法答案。可能产生少量计费；测试不会保存或绑定预设。
-            <span v-if="decisionTestResult" class="ub-api__test-result" :class="decisionTestResult.ok ? 'is-ok' : 'is-error'" role="status">
-              <template v-if="decisionTestResult.ok">
-                连接成功（{{ formatElapsed(decisionTestResult.elapsedMs) }}）<template v-if="decisionTestResult.choice">：返回「{{ decisionTestResult.choice }}」</template><template v-if="decisionTestResult.model"> · {{ decisionTestResult.model }}</template>
-              </template>
-              <template v-else>
-                连接失败<template v-if="decisionTestResult.elapsedMs">（{{ formatElapsed(decisionTestResult.elapsedMs) }}）</template>：{{ decisionTestResult.error }}
-              </template>
-            </span>
-          </template>
-          <UbButton :busy="decisionTesting" icon="fa-solid fa-plug-circle-check" @click="testDecisionConnectionForActive">测试连接</UbButton>
-        </UbRow>
-      </UbSection>
-
-      <div class="ub-api__savebar" :class="{ 'is-dirty': draftDirty || !!draftError }">
-        <p class="ub-api__savebar-text" :class="{ 'is-error': !!draftError }">
-          <template v-if="draftError">{{ draftError }}</template>
-          <template v-else-if="saveAsNewMode">将另存为新决策预设</template>
-          <template v-else-if="draftDirty">有未保存的修改</template>
-          <template v-else>已是最新</template>
-        </p>
-        <UbButton variant="ghost" :disabled="!draftDirty && !saveAsNewMode" @click="discardActiveDraft">放弃修改</UbButton>
-        <UbButton variant="primary" native-type="submit" icon="fa-solid fa-floppy-disk" :disabled="!draftDirty && !saveAsNewMode">
-          {{ saveAsNewMode ? '另存为新决策预设' : '保存决策预设' }}
-        </UbButton>
-      </div>
-    </form>
-
-    <!-- 普通预设表单（原有能力保持不变） -->
-    <form v-else-if="formMode !== 'empty'" class="ub-api__form" novalidate @submit.prevent="saveActiveDraft">
-      <UbSection :id="`${idPrefix}-connection`" title="连接" icon="fa-solid fa-link">
-        <UbRow label="预设名称" stack>
-          <UbInput v-model="draft.name" autocomplete="off" aria-label="预设名称" />
-        </UbRow>
-        <UbRow
-          label="决策模型"
-          hint="勾选后保存为独立的决策模型预设，供世界书 Agent、纪要召回与替换前判定共用。普通预设保持原有聊天功能。"
-        >
-          <label class="ub-api__checkbox">
-            <input
-              type="checkbox"
-              :checked="activeKind === 'decision'"
-              aria-label="决策模型"
-              @change="onToggleDecisionKind(($event.target as HTMLInputElement).checked)"
-            />
-            <span>决策模型</span>
-          </label>
-        </UbRow>
-        <UbRow
-          v-if="savedEndpoints.length"
-          label="已保存的端点"
-          hint="复用已保存预设里用过的端点，只填端点；接口协议、API 密钥和模型名按所用模型自己选填。用新地址时选「手填」。"
-          stack
-        >
-          <UbSelect
-            :options="savedEndpointOptions"
-            :model-value="matchedSavedEndpointId"
-            aria-label="已保存的端点"
-            @update:model-value="applySavedEndpoint($event)"
-          />
-        </UbRow>
-        <UbRow
-          label="发送方式"
-          hint="经酒馆转接发送：由酒馆后端代发，兼容性最好，一般选这个。数据库直接发送：数据库在浏览器里直接请求端点，不经酒馆改写，消息按原顺序和角色发出；要求服务商允许网页直接访问（跨域），否则会报连不上。直接发送时「提示词后处理」「保留多个 system 消息」不生效，客户端伪装里浏览器不允许改的请求头（如 User-Agent）也不会带上。"
-          stack
-        >
-          <UbSelect
-            :options="sendChannelOptions"
-            :model-value="draft.sendChannel"
-            aria-label="发送方式"
-            @update:model-value="draft.sendChannel = $event === 'direct' ? 'direct' : 'tavern'"
-          />
-        </UbRow>
-        <UbRow
-          label="接口协议"
-          hint="决定请求变形与上游端点：OpenAI→/chat/completions；OpenAI Responses→/responses；Claude Messages→/messages；Gemini Interactions→/interactions（自动补 /v1beta）。默认兼容 OpenAI。纯原生端点下「加载模型」可能失败，可手填模型名。"
-          stack
-        >
-          <UbSelect
-            :options="customApiFormatOptions"
-            :model-value="draft.customApiFormat"
-            aria-label="接口协议"
-            @update:model-value="draft.customApiFormat = $event"
-          />
-        </UbRow>
-        <UbRow label="端点（基础 URL）" stack>
-          <UbInput v-model="draft.url" placeholder="https://example.com/v1" aria-label="端点" />
-        </UbRow>
-        <UbRow label="API 密钥" stack>
-          <UbInput v-model="draft.apiKey" type="password" autocomplete="off" aria-label="API 密钥" />
-        </UbRow>
-        <OpencodeGoUsage v-if="canQueryGoUsage" :url="draft.url" :api-key="draft.apiKey" />
-        <UbRow label="模型名" stack>
-          <div class="ub-api__model">
-            <UbInput v-model="draft.model" aria-label="模型名" />
-            <UbButton :busy="store.modelLoadStatus === 'loading'" icon="fa-solid fa-cloud-arrow-down" @click="loadModelsForActive">加载模型</UbButton>
-          </div>
-          <UbSelect
-            v-if="store.modelOptions.length"
-            :options="modelSelectOptions"
-            :model-value="draft.model"
-            placeholder="从已加载的模型中选择"
-            aria-label="模型列表"
-            @update:model-value="draft.model = $event"
-          />
-          <p v-if="store.modelLoadStatus === 'error'" class="ub-api__error">{{ store.modelLoadError }}</p>
-        </UbRow>
-        <UbRow label="测试连接">
-          <template #hint>
-            用上面填写的内容（不用先保存）发一条很短的测试消息，看能不能收到模型回复。会按所选的发送方式、接口协议和请求改写发出，消耗少量额度。
-            <span v-if="connectionResult" class="ub-api__test-result" :class="connectionResult.ok ? 'is-ok' : 'is-error'" role="status">
-              <template v-if="connectionResult.ok">
-                连接成功（{{ formatElapsed(connectionResult.elapsedMs) }}）<template v-if="connectionResult.reply">：{{ truncateReply(connectionResult.reply) }}</template>
-                <span v-if="connectionResult.note" class="ub-api__test-note">{{ connectionResult.note }}</span>
-              </template>
-              <template v-else>连接失败<template v-if="connectionResult.elapsedMs">（{{ formatElapsed(connectionResult.elapsedMs) }}）</template>：{{ connectionResult.error }}</template>
-            </span>
-          </template>
-          <UbButton :busy="connectionTesting" icon="fa-solid fa-plug-circle-check" @click="testConnectionForActive">测试连接</UbButton>
-        </UbRow>
-      </UbSection>
-
-      <UbSection :id="`${idPrefix}-generation`" title="生成参数" icon="fa-solid fa-gauge-high">
-        <UbRow label="最大回复长度">
-          <UbInput v-model="draft.max_tokens" type="number" :min="1" :step="1" aria-label="最大回复长度" />
-        </UbRow>
-        <UbRow
-          label="上下文上限"
-          hint="适用于填表、剧情推进任务和正文优化。输入估算超过此 token 数时，会按优先级随机削减世界书条目。留空即关闭，裁剪后仍超限会提示并继续发送。"
-        >
-          <UbInput v-model="draft.contextLimitTokens" type="number" :min="1" :step="1" placeholder="不限制" aria-label="上下文上限" />
-        </UbRow>
-        <UbRow label="温度">
-          <UbInput v-model="draft.temperature" type="number" :min="0" :max="2" :step="0.05" aria-label="温度" />
-        </UbRow>
-        <UbRow
-          label="思考强度"
-          hint="reasoning_effort，每个预设独立。小模型调高有助于输出正确；选 Auto 时不传该参数，由服务端决定。"
-        >
-          <UbSelect
-            :options="reasoningEffortOptions"
-            :model-value="draft.reasoningEffort || ''"
-            aria-label="思考强度"
-            @update:model-value="draft.reasoningEffort = $event"
-          />
-        </UbRow>
-      </UbSection>
-
-      <UbSection :id="`${idPrefix}-behavior`" title="请求行为" description="以下选项都只作用于这个预设。" icon="fa-solid fa-sliders">
-        <UbRow label="流式输出" hint="AI 响应以流式方式输出（用于对话类调用）。未拨动过时跟随全局流式开关。">
-          <UbSwitch
-            :model-value="draft.streamingEnabled === true"
-            aria-label="流式输出"
-            @update:model-value="draft.streamingEnabled = $event"
-          />
-        </UbRow>
-        <UbRow label="非预填充支持" hint="把 assistant 消息改写为 user，并在首行加「助手：」前缀。用于不支持 assistant 预填充的模型/接口。">
-          <UbSwitch v-model="draft.nonPrefillSupport" aria-label="非预填充支持" />
-        </UbRow>
-        <UbRow label="公益站兼容" hint="限速：每分钟最多 3 次请求（各预设独立计数），超出自动排队。用于有频率限制的公益站/共享接口。">
-          <UbSwitch v-model="draft.publicServiceMode" aria-label="公益站兼容" />
-        </UbRow>
-        <UbRow label="并发限制" hint="该预设同时进行的最大请求数，超出时自动排队等待。留空表示不限制。">
-          <UbInput v-model="draft.maxConcurrency" type="number" :min="1" :step="1" placeholder="不限制" aria-label="并发限制" />
-        </UbRow>
-        <UbRow label="需要时格式化输出" hint="需要返回 JSON 的调用（正文替换 / Skill 化 / 决策 / 改表助手 / 续写 Agent）会附加 response_format json_object。后端不支持时请勿开启，或在「排除主体参数」填 response_format。">
-          <UbSwitch v-model="draft.jsonFormatOutput" aria-label="需要时格式化输出" />
-        </UbRow>
-        <UbRow label="保留多个 system 消息" hint="默认开启。提示词后处理为严格/半严格时，中部 system 仍保留角色；关闭后按后处理模式改写。仅经酒馆转接发送时生效。">
-          <UbSwitch v-model="draft.preserveMultipleSystem" :disabled="draft.sendChannel === 'direct'" aria-label="保留多个 system 消息" />
-        </UbRow>
-      </UbSection>
-
-      <UbSection :id="`${idPrefix}-advanced`" title="请求改写" description="一般不需要改，遇到特定后端兼容问题时再调整。" icon="fa-solid fa-code">
-        <UbRow label="附加主体参数" hint="填写 YAML 对象，合并进最终请求体（custom_include_body）。" stack>
-          <UbTextarea v-model="draft.bodyParams" :rows="3" mono aria-label="附加主体参数" placeholder="response_format:&#10;  type: json_object&#10;top_k: 50" />
-        </UbRow>
-        <UbRow label="排除主体参数" hint="从最终请求体删除这些字段（custom_exclude_body）。" stack>
-          <UbTextarea v-model="draft.excludeBodyParams" :rows="2" mono aria-label="排除主体参数" placeholder="top_p, reasoning_effort" />
-        </UbRow>
-        <UbRow
-          label="提示词后处理"
-          hint="默认严格（与旧版一致）；未选择＝原样透传，可保留中部 system 段角色。分组只决定消息改写策略，不剥离 tools 字段。仅经酒馆转接发送时生效。"
-          stack
-        >
-          <UbSelect
-            :options="promptPostProcessingOptions"
-            :model-value="draft.promptPostProcessing"
-            :disabled="draft.sendChannel === 'direct'"
-            placeholder="未选择"
-            aria-label="提示词后处理"
-            @update:model-value="setPromptPostProcessing"
-          />
-        </UbRow>
-        <UbRow label="客户端伪装" stack>
-          <template #hint>
-            选择客户端身份后，其特征请求头会合并进下方附加请求标头（受管身份键统一替换，其余行保留），用于部分屏蔽第三方客户端的供应商。
-            <strong class="ub-api__danger-hint">不清楚用途请不要选择；启用后的风险自行评估，后果自担。</strong>
-          </template>
-          <UbSelect
-            :options="clientPresetOptions"
-            :model-value="matchedClientPresetId"
-            :disabled="draft.publicServiceMode"
-            :placeholder="draft.publicServiceMode ? '已开启公益站兼容，不可使用客户端伪装' : '请选择'"
-            aria-label="客户端伪装"
-            @update:model-value="applyClientPreset($event)"
-          />
-        </UbRow>
-        <UbRow label="附加请求标头" hint="每行一个 Header: Value，追加到请求头。" stack>
-          <UbTextarea v-model="draft.requestHeaders" :rows="2" mono aria-label="附加请求标头" placeholder="X-Custom-Header: value" />
-        </UbRow>
-        <UbRow
-          label="独特会话请求头"
-          hint="开启后自动附加按角色卡与功能（含剧情阶段/任务、填表分组）区分的稳定 UUID 请求头，用于辅助网关/中转做提示词缓存隔离；若「附加请求标头」已手写同名头则优先用你手写的。"
-        >
-          <UbSwitch
-            :model-value="draft.uniqueSessionHeaderEnabled"
-            aria-label="独特会话请求头"
-            @update:model-value="toggleUniqueSessionHeader($event)"
-          />
-        </UbRow>
-        <UbRow
-          v-if="draft.uniqueSessionHeaderEnabled"
-          label="会话请求头名称"
-          hint="默认 x-unbirthdb-session，可直接改中间的 unbirthdb 或整个标头名；留空时使用默认名。"
-          stack
-        >
-          <UbInput
-            v-model="draft.uniqueSessionHeaderName"
-            autocomplete="off"
-            :placeholder="DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU"
-            aria-label="会话请求头名称"
-          />
-        </UbRow>
-      </UbSection>
-
+    <form v-if="formMode !== 'empty'" class="ub-api__form" novalidate @submit.prevent="saveActiveDraft">
       <UbSection
-        :id="`${idPrefix}-extra-prompts`"
-        title="附加提示词"
-        description="按需给这个预设的指定功能附加固定提示词，随当前预设一起保存。默认不附加，每条提示词可单独多选要附加到的部分。"
-        icon="fa-solid fa-file-lines"
+        :id="`${idPrefix}-connection`"
+        class="ub-api__connection"
+        :title="isDecisionFormActive ? '决策连接' : '连接'"
+        :icon="isDecisionFormActive ? 'fa-solid fa-scale-balanced' : 'fa-solid fa-link'"
       >
-        <UbRow
-          v-for="kind in extraPromptKinds"
-          :key="kind.key"
-          :label="kind.label"
-          :hint="kind.hint"
-        >
-          <UbMultiSelect
-            :options="extraPromptTargetOptions"
-            :model-value="selectedTargetsForKind(kind.key)"
-            :title="`${kind.label} · 附加到`"
-            :hint="kind.targetsHint"
-            :aria-label="kind.label"
-            empty-label="不附加"
-            all-label="全部功能"
-            @update:model-value="setSelectedTargetsForKind(kind.key, $event)"
-          />
+        <UbRow label="预设名称" stack>
+          <UbInput v-if="isDecisionFormActive" v-model="decisionDraft.name" autocomplete="off" aria-label="预设名称" />
+          <UbInput v-else v-model="draft.name" autocomplete="off" aria-label="预设名称" />
         </UbRow>
+        <UbRow label="决策模型" hint="单独保存为决策预设，不改变聊天模型。">
+          <UbSwitch :model-value="isDecisionFormActive" aria-label="决策模型" @update:model-value="onToggleDecisionKind" />
+        </UbRow>
+        <template v-if="isDecisionFormActive">
+          <UbRow label="服务商" :hint="decisionProviderHint">
+            <UbSelect
+              :options="decisionProviderOptions"
+              :model-value="decisionDraft.provider"
+              aria-label="决策服务商"
+              @update:model-value="onDecisionProviderChange($event)"
+            />
+          </UbRow>
+          <UbRow
+            v-if="decisionDraft.provider === 'custom'"
+            label="决策接口地址"
+            hint="填写完整的 HTTP 或 HTTPS 决策接口地址（例如 https://example.com/v1/systemone），不会追加聊天路径。"
+            stack
+          >
+            <UbInput
+              v-model="decisionDraft.customUrl"
+              placeholder="https://example.com/v1/systemone"
+              autocomplete="off"
+              aria-label="决策接口地址"
+            />
+          </UbRow>
+          <UbRow
+            v-else
+            label="决策接口地址"
+            hint="固定使用项目内置的决策接口地址。"
+            stack
+          >
+            <UbInput
+              :model-value="fixedDecisionUrl"
+              disabled
+              aria-label="决策接口地址"
+            />
+          </UbRow>
+          <UbRow
+            label="API 密钥"
+            :hint="decisionDraft.provider === 'custom' ? '本地或无需鉴权的自定义服务可以留空（不发送认证头）。' : '只保存在当前隔离档案的决策预设中。'"
+            stack
+          >
+            <UbInput v-model="decisionDraft.apiKey" :placeholder="decisionDraft.provider === 'custom' ? '无需认证时留空' : ''" type="password" autocomplete="off" aria-label="API 密钥" />
+          </UbRow>
+          <UbRow label="模型名" stack>
+            <div class="ub-api__model">
+              <UbInput
+                v-model="decisionDraft.model"
+                :placeholder="decisionModelPlaceholder"
+                autocomplete="off"
+                aria-label="模型名"
+              />
+              <UbButton
+                v-if="decisionDraft.provider === 'openrouter'"
+                :busy="store.decisionModelLoadStatus === 'loading'"
+                icon="fa-solid fa-cloud-arrow-down"
+                @click="loadDecisionModels"
+              >加载模型</UbButton>
+            </div>
+            <UbSelect
+              v-if="decisionModelSelectOptions.length"
+              :options="decisionModelSelectOptions"
+              :model-value="decisionDraft.model"
+              placeholder="从常用决策模型中选择"
+              aria-label="决策模型列表"
+              @update:model-value="decisionDraft.model = $event"
+            />
+            <p v-if="store.decisionModelLoadStatus === 'error'" class="ub-api__error">{{ store.decisionModelLoadError }}</p>
+          </UbRow>
+          <UbRow class="ub-api__test">
+            <template #hint>
+              仅发送测试题，可能计费。
+              <span v-if="decisionTestResult" class="ub-api__test-result" :class="decisionTestResult.ok ? 'is-ok' : 'is-error'" role="status">
+                <template v-if="decisionTestResult.ok">
+                  连接成功（{{ formatElapsed(decisionTestResult.elapsedMs) }}）<template v-if="decisionTestResult.choice">：返回「{{ decisionTestResult.choice }}」</template><template v-if="decisionTestResult.model"> · {{ decisionTestResult.model }}</template>
+                </template>
+                <template v-else>
+                  连接失败<template v-if="decisionTestResult.elapsedMs">（{{ formatElapsed(decisionTestResult.elapsedMs) }}）</template>：{{ decisionTestResult.error }}
+                </template>
+              </span>
+            </template>
+            <UbButton :busy="decisionTesting" icon="fa-solid fa-plug-circle-check" @click="testDecisionConnectionForActive">测试连接</UbButton>
+          </UbRow>
+        </template>
+        <template v-else>
+          <UbRow
+            v-if="savedEndpoints.length"
+            label="已保存的端点"
+            hint="仅填入端点，密钥和模型名保持不变。"
+            stack
+          >
+            <UbSelect
+              :options="savedEndpointOptions"
+              :model-value="matchedSavedEndpointId"
+              aria-label="已保存的端点"
+              @update:model-value="applySavedEndpoint($event)"
+            />
+          </UbRow>
+          <UbRow
+            label="发送方式"
+            hint="建议用酒馆转接。直连按原顺序发送，部分请求头受浏览器限制。"
+            :notice="draft.sendChannel === 'direct' ? '直连需服务商允许跨域，提示词后处理和保留多个 system 消息均无效。' : ''"
+            stack
+          >
+            <UbSelect
+              :options="sendChannelOptions"
+              :model-value="draft.sendChannel"
+              aria-label="发送方式"
+              @update:model-value="draft.sendChannel = $event === 'direct' ? 'direct' : 'tavern'"
+            />
+          </UbRow>
+          <UbRow
+            label="接口协议"
+            hint="按服务商选择协议。加载模型失败时可手填模型名。"
+            stack
+          >
+            <UbSelect
+              :options="customApiFormatOptions"
+              :model-value="draft.customApiFormat"
+              aria-label="接口协议"
+              @update:model-value="draft.customApiFormat = $event"
+            />
+          </UbRow>
+          <UbRow label="端点（基础 URL）" stack>
+            <UbInput v-model="draft.url" placeholder="https://example.com/v1" aria-label="端点" />
+          </UbRow>
+          <UbRow label="API 密钥" stack>
+            <UbInput v-model="draft.apiKey" type="password" autocomplete="off" aria-label="API 密钥" />
+          </UbRow>
+          <OpencodeGoUsage v-if="canQueryGoUsage" :url="draft.url" :api-key="draft.apiKey" />
+          <UbRow label="模型名" stack>
+            <div class="ub-api__model">
+              <UbInput v-model="draft.model" placeholder="手填或加载模型" aria-label="模型名" />
+              <UbButton :busy="store.modelLoadStatus === 'loading'" icon="fa-solid fa-cloud-arrow-down" @click="loadModelsForActive">加载模型</UbButton>
+            </div>
+            <UbSelect
+              v-if="store.modelOptions.length"
+              :options="modelSelectOptions"
+              :model-value="draft.model"
+              placeholder="从已加载的模型中选择"
+              aria-label="模型列表"
+              @update:model-value="draft.model = $event"
+            />
+            <p v-if="store.modelLoadStatus === 'error'" class="ub-api__error">{{ store.modelLoadError }}</p>
+          </UbRow>
+          <UbRow class="ub-api__test">
+            <template #hint>
+              测试可能计费。
+              <span v-if="connectionResult" class="ub-api__test-result" :class="connectionResult.ok ? 'is-ok' : 'is-error'" role="status">
+                <template v-if="connectionResult.ok">
+                  连接成功（{{ formatElapsed(connectionResult.elapsedMs) }}）<template v-if="connectionResult.reply">：{{ truncateReply(connectionResult.reply) }}</template>
+                  <span v-if="connectionResult.note" class="ub-api__test-note">{{ connectionResult.note }}</span>
+                </template>
+                <template v-else>连接失败<template v-if="connectionResult.elapsedMs">（{{ formatElapsed(connectionResult.elapsedMs) }}）</template>：{{ connectionResult.error }}</template>
+              </span>
+            </template>
+            <UbButton :busy="connectionTesting" icon="fa-solid fa-plug-circle-check" @click="testConnectionForActive">测试连接</UbButton>
+          </UbRow>
+        </template>
       </UbSection>
 
-      <div class="ub-api__savebar" :class="{ 'is-dirty': draftDirty || !!draftError }">
-        <p class="ub-api__savebar-text" :class="{ 'is-error': !!draftError }">
-          <template v-if="draftError">{{ draftError }}</template>
-          <template v-else-if="saveAsNewMode">将另存为新普通预设</template>
-          <template v-else-if="draftDirty">有未保存的修改</template>
-          <template v-else>已是最新</template>
-        </p>
-        <UbButton variant="ghost" :disabled="!draftDirty && !saveAsNewMode" @click="discardActiveDraft">放弃修改</UbButton>
-        <UbButton variant="primary" native-type="submit" icon="fa-solid fa-floppy-disk" :disabled="!draftDirty && !saveAsNewMode">
-          {{ saveAsNewMode ? '另存为新预设' : (formMode === 'create' ? '保存并选中预设' : '保存当前预设') }}
-        </UbButton>
+      <template v-if="!isDecisionFormActive">
+        <UbSection :id="`${idPrefix}-generation`" title="生成参数" icon="fa-solid fa-gauge-high">
+          <UbRow label="最大回复长度">
+            <UbInput v-model="draft.max_tokens" type="number" :min="1" :step="1" aria-label="最大回复长度" />
+          </UbRow>
+          <UbRow
+            label="上下文上限"
+            hint="适用于填表、剧情推进任务和正文优化。输入估算超过此 token 数时，会按优先级随机削减世界书条目。留空即关闭，裁剪后仍超限会提示并继续发送。"
+          >
+            <UbInput v-model="draft.contextLimitTokens" type="number" :min="1" :step="1" placeholder="不限制" aria-label="上下文上限" />
+          </UbRow>
+          <UbRow label="温度">
+            <UbInput v-model="draft.temperature" type="number" :min="0" :max="2" :step="0.05" aria-label="温度" />
+          </UbRow>
+          <UbRow
+            label="思考强度"
+            hint="reasoning_effort，每个预设独立。小模型调高有助于输出正确；选 Auto 时不传该参数，由服务端决定。"
+          >
+            <UbSelect
+              :options="reasoningEffortOptions"
+              :model-value="draft.reasoningEffort || ''"
+              aria-label="思考强度"
+              @update:model-value="draft.reasoningEffort = $event"
+            />
+          </UbRow>
+        </UbSection>
+
+        <UbSection :id="`${idPrefix}-behavior`" title="请求行为" description="以下选项都只作用于这个预设。" icon="fa-solid fa-sliders">
+          <UbRow label="流式输出" hint="AI 响应以流式方式输出（用于对话类调用）。未拨动过时跟随全局流式开关。">
+            <UbSwitch
+              :model-value="draft.streamingEnabled === true"
+              aria-label="流式输出"
+              @update:model-value="draft.streamingEnabled = $event"
+            />
+          </UbRow>
+          <UbRow label="非预填充支持" hint="把 assistant 消息改写为 user，并在首行加「助手：」前缀。用于不支持 assistant 预填充的模型/接口。">
+            <UbSwitch v-model="draft.nonPrefillSupport" aria-label="非预填充支持" />
+          </UbRow>
+          <UbRow label="公益站兼容" hint="每分钟最多 3 次，超出后排队。" :notice="draft.publicServiceMode ? '每分钟最多 3 次，客户端伪装已停用。' : ''">
+            <UbSwitch v-model="draft.publicServiceMode" aria-label="公益站兼容" />
+          </UbRow>
+          <UbRow label="并发限制" hint="该预设同时进行的最大请求数，超出时自动排队等待。留空表示不限制。">
+            <UbInput v-model="draft.maxConcurrency" type="number" :min="1" :step="1" placeholder="不限制" aria-label="并发限制" />
+          </UbRow>
+          <UbRow label="需要时格式化输出" hint="需要返回 JSON 的调用（正文替换 / Skill 化 / 决策 / 改表助手 / 续写 Agent）会附加 response_format json_object。后端不支持时请勿开启，或在「排除主体参数」填 response_format。">
+            <UbSwitch v-model="draft.jsonFormatOutput" aria-label="需要时格式化输出" />
+          </UbRow>
+          <UbRow label="保留多个 system 消息" hint="默认开启。提示词后处理为严格/半严格时，中部 system 仍保留角色；关闭后按后处理模式改写。仅经酒馆转接发送时生效。">
+            <UbSwitch v-model="draft.preserveMultipleSystem" :disabled="draft.sendChannel === 'direct'" aria-label="保留多个 system 消息" />
+          </UbRow>
+        </UbSection>
+
+        <UbSection :id="`${idPrefix}-advanced`" title="请求改写" description="一般不需要改，遇到特定后端兼容问题时再调整。" icon="fa-solid fa-code">
+          <UbRow label="附加主体参数" hint="填写 YAML 对象，合并进最终请求体（custom_include_body）。" stack>
+            <UbTextarea v-model="draft.bodyParams" :rows="3" mono aria-label="附加主体参数" placeholder="response_format:&#10;  type: json_object&#10;top_k: 50" />
+          </UbRow>
+          <UbRow label="排除主体参数" hint="从最终请求体删除这些字段（custom_exclude_body）。" stack>
+            <UbTextarea v-model="draft.excludeBodyParams" :rows="2" mono aria-label="排除主体参数" placeholder="top_p, reasoning_effort" />
+          </UbRow>
+          <UbRow
+            label="提示词后处理"
+            hint="默认严格（与旧版一致）；未选择＝原样透传，可保留中部 system 段角色。分组只决定消息改写策略，不剥离 tools 字段。仅经酒馆转接发送时生效。"
+            stack
+          >
+            <UbSelect
+              :options="promptPostProcessingOptions"
+              :model-value="draft.promptPostProcessing"
+              :disabled="draft.sendChannel === 'direct'"
+              placeholder="未选择"
+              aria-label="提示词后处理"
+              @update:model-value="setPromptPostProcessing"
+            />
+          </UbRow>
+          <UbRow label="客户端伪装" stack>
+            <template #hint>
+              将改写请求标头。
+              <strong class="ub-api__danger-hint">不确定风险时请勿启用。</strong>
+            </template>
+            <UbSelect
+              :options="clientPresetOptions"
+              :model-value="matchedClientPresetId"
+              :disabled="draft.publicServiceMode"
+              :placeholder="draft.publicServiceMode ? '已开启公益站兼容，不可使用客户端伪装' : '请选择'"
+              aria-label="客户端伪装"
+              @update:model-value="applyClientPreset($event)"
+            />
+          </UbRow>
+          <UbRow label="附加请求标头" hint="每行一个 Header: Value，追加到请求头。" stack>
+            <UbTextarea v-model="draft.requestHeaders" :rows="2" mono aria-label="附加请求标头" placeholder="X-Custom-Header: value" />
+          </UbRow>
+          <UbRow
+            label="独特会话请求头"
+            hint="开启后自动附加按角色卡与功能（含剧情阶段/任务、填表分组）区分的稳定 UUID 请求头，用于辅助网关/中转做提示词缓存隔离；若「附加请求标头」已手写同名头则优先用你手写的。"
+          >
+            <UbSwitch
+              :model-value="draft.uniqueSessionHeaderEnabled"
+              aria-label="独特会话请求头"
+              @update:model-value="toggleUniqueSessionHeader($event)"
+            />
+          </UbRow>
+          <UbRow
+            v-if="draft.uniqueSessionHeaderEnabled"
+            label="会话请求头名称"
+            hint="默认 x-unbirthdb-session，可直接改中间的 unbirthdb 或整个标头名；留空时使用默认名。"
+            stack
+          >
+            <UbInput
+              v-model="draft.uniqueSessionHeaderName"
+              autocomplete="off"
+              :placeholder="DEFAULT_UNIQUE_SESSION_HEADER_NAME_ACU"
+              aria-label="会话请求头名称"
+            />
+          </UbRow>
+        </UbSection>
+
+        <UbSection
+          :id="`${idPrefix}-extra-prompts`"
+          title="附加提示词"
+          description="按需给这个预设的指定功能附加固定提示词，随当前预设一起保存。默认不附加，每条提示词可单独多选要附加到的部分。"
+          icon="fa-solid fa-file-lines"
+        >
+          <UbRow
+            v-for="kind in extraPromptKinds"
+            :key="kind.key"
+            :label="kind.label"
+            :hint="kind.hint"
+          >
+            <UbMultiSelect
+              :options="extraPromptTargetOptions"
+              :model-value="selectedTargetsForKind(kind.key)"
+              :title="`${kind.label} · 附加到`"
+              :hint="kind.targetsHint"
+              :aria-label="kind.label"
+              empty-label="不附加"
+              all-label="全部功能"
+              @update:model-value="setSelectedTargetsForKind(kind.key, $event)"
+            />
+          </UbRow>
+        </UbSection>
+      </template>
+
+      <div v-if="draftDirty || saveAsNewMode || draftError" class="ub-api__savebar">
+        <p v-if="draftError" class="ub-api__error" role="alert">{{ draftError }}</p>
+        <UbButton variant="ghost" @click="discardActiveDraft">放弃修改</UbButton>
+        <UbButton variant="primary" native-type="submit" icon="fa-solid fa-floppy-disk">{{ saveLabel }}</UbButton>
       </div>
     </form>
 
@@ -702,6 +662,12 @@ const decisionDirty = computed(() => {
 });
 
 const draftDirty = computed(() => (isDecisionFormActive.value ? decisionDirty.value : normalDirty.value));
+
+const saveLabel = computed(() => {
+  if (isDecisionFormActive.value) return saveAsNewMode.value ? '另存为新决策预设' : '保存决策预设';
+  if (saveAsNewMode.value) return '另存为新预设';
+  return formMode.value === 'create' ? '保存并选中预设' : '保存当前预设';
+});
 
 const activeDecisionUsages = computed<DecisionPresetUsage_ACU[]>(() => {
   if (!isDecisionFormActive.value || formMode.value !== 'edit' || saveAsNewMode.value || !decisionDraft.id) return [];
@@ -1280,15 +1246,8 @@ watch(
   min-width: 0;
 }
 
-.ub-api__picker {
-  display: flex;
-  align-items: center;
-  gap: var(--ub-s2);
-  padding: var(--ub-s3) var(--ub-s4);
-}
-
 .ub-api__empty {
-  padding: 0 var(--ub-s4) var(--ub-s3);
+  margin-top: var(--ub-s2);
 }
 
 .ub-api__stack-sm {
@@ -1300,21 +1259,27 @@ watch(
 .ub-api__active-hint {
   margin: 0;
   color: var(--ub-text-3);
-  font-size: var(--ub-fs-xs);
+  font-size: var(--ub-fs-sm);
 }
 
 .ub-api__active-hint strong {
   color: var(--ub-text);
 }
 
-.ub-api__checkbox {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--ub-s2);
-  color: var(--ub-text);
-  font-size: var(--ub-fs-sm);
-  font-weight: 600;
-  cursor: pointer;
+.ub-api {
+  container-type: inline-size;
+}
+
+@container (min-width: 34em) {
+  .ub-api__connection :deep(.ub-row--stack:not(:has(.ub-row__hint))) {
+    display: grid;
+    grid-template-columns: 9em minmax(0, 1fr);
+    align-items: center;
+  }
+}
+
+.ub-api__test :deep(.ub-row__hint) {
+  margin: 0;
 }
 
 .ub-api__model {
@@ -1328,14 +1293,17 @@ watch(
 }
 
 .ub-api__error {
+  margin: 0;
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
   color: var(--ub-danger);
-  font-size: var(--ub-fs-xs);
+  font-size: var(--ub-fs-sm);
 }
 
 .ub-api__test-result {
   display: block;
   margin-top: var(--ub-s2);
-  font-size: var(--ub-fs-xs);
+  font-size: var(--ub-fs-sm);
   font-weight: 500;
   overflow-wrap: anywhere;
 }
@@ -1364,9 +1332,12 @@ watch(
   font-size: var(--ub-fs-sm);
 }
 
-.ub-api__delete-actions {
+.ub-api__delete-actions,
+.ub-api__savebar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  align-items: center;
   gap: var(--ub-s2);
 }
 
@@ -1374,46 +1345,28 @@ watch(
   position: sticky;
   bottom: var(--ub-s3);
   z-index: 4;
-  display: flex;
-  align-items: center;
-  gap: var(--ub-s2);
-  padding: var(--ub-s2) var(--ub-s2) var(--ub-s2) var(--ub-s4);
+  align-self: flex-end;
+  max-width: 100%;
+  padding: var(--ub-s2);
   border: 1px solid var(--ub-line-soft);
-  border-radius: 999px;
+  border-radius: var(--ub-r-card);
   background: var(--ub-toast-bg);
   box-shadow: var(--ub-overlay-shadow);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
 }
 
-.ub-api__savebar:not(.is-dirty) {
-  box-shadow: none;
-}
-
-.ub-api__savebar-text {
-  flex: 1 1 auto;
-  min-width: 0;
-  color: var(--ub-text-3);
-  font-size: var(--ub-fs-xs);
-  font-weight: 600;
-}
-
-.ub-api__savebar.is-dirty .ub-api__savebar-text {
-  color: var(--ub-warn);
-}
-
-.ub-api__savebar-text.is-error {
-  color: var(--ub-danger) !important;
-}
-
-@media (max-width: 560px) {
+@container (max-width: 26em) {
   .ub-api__savebar {
-    flex-wrap: wrap;
-    border-radius: var(--ub-r-card);
+    width: 100%;
   }
 
-  .ub-api__savebar-text {
-    flex-basis: 100%;
+  .ub-api__savebar :deep(.ub-btn) {
+    flex-grow: 1;
+  }
+
+  .ub-api__savebar :deep(.ub-btn__icon) {
+    display: none;
   }
 }
 </style>

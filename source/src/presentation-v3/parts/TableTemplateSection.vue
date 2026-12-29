@@ -100,7 +100,7 @@
         :disabled="busy"
         @click="management.openVisualizer"
       >
-        打开可视化表格编辑器
+        打开表格编辑器
       </UbButton>
     </div>
 
@@ -192,9 +192,23 @@ watch(useTemplateRuntimeChangeTick(), refreshAll);
 }
 
 .ub-tpl__tools {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--ub-s1);
-  margin: 0 calc(var(--ub-s2) * -1);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7em), 1fr));
+  gap: var(--ub-s2);
+}
+
+@container ub-section (max-width: 32em) {
+  .ub-tpl__tools {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ub-tpl__tools :deep(.ub-btn) {
+    width: 100%;
+    padding-inline: var(--ub-s1);
+  }
+
+  .ub-tpl__tools > :last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
 }
 </style>

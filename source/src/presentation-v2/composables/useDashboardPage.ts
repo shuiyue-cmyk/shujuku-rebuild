@@ -102,6 +102,7 @@ export interface DashboardToggleItem {
   key: string;
   label: string;
   description: string;
+  notice?: string;
   value: boolean;
   disabled?: boolean;
 }
@@ -952,9 +953,10 @@ export function useDashboardPage(): DashboardPageState {
         {
           key: "summaryVectorIndexModeEnabled",
           label: dashboardCopy.toggles.vector.label,
-          description: isLocalRecallActive_ACU(settings_ACU.decisionRecallSettings)
-            ? "本地召回生效期间暂停交火自动检索和索引更新，原设置保留。"
-            : dashboardCopy.toggles.vector.description,
+          description: dashboardCopy.toggles.vector.description,
+          notice: isLocalRecallActive_ACU(settings_ACU.decisionRecallSettings)
+            ? "本地召回期间暂停交火自动检索和索引更新，原设置保留。"
+            : undefined,
           value: settings_ACU.summaryVectorIndexModeDefault === true,
         },
         {

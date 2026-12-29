@@ -53,7 +53,6 @@
         <!-- API 配置区（基础模式默认折叠，高手模式可按需展开/收起；未就绪时自动展开） -->
         <UbDisclosure
           label="客服 API 配置"
-          :meta="apiDisclosureMeta"
           :expanded="apiConfigExpanded"
           :body-id="`${id || 'support'}-api-panel`"
           @toggle="apiConfigExpanded = !apiConfigExpanded"
@@ -69,7 +68,7 @@
             </UbRow>
 
             <template v-if="store.settings.apiSource === 'preset'">
-              <UbRow label="使用的 API 预设" hint="选「当前」会随通用 API 预设自动切换；选具体预设则固定给客服使用。">
+              <UbRow stack label="使用的 API 预设" hint="选「当前」会随通用 API 预设自动切换；选具体预设则固定给客服使用。">
                 <div class="ub-support__inline">
                   <UbSelect
                     :model-value="store.settings.apiPresetName"
@@ -109,7 +108,7 @@
                   @update:model-value="store.updateCustomApiConfig({ apiKey: String($event) })"
                 />
               </UbRow>
-              <UbRow label="接口协议与发送方式" hint="绝大多数情况保持「兼容 OpenAI」与「经酒馆转接发送」即可。">
+              <UbRow stack label="接口协议与发送方式" hint="绝大多数情况保持「兼容 OpenAI」与「经酒馆转接发送」即可。">
                 <div class="ub-support__inline">
                   <UbSelect
                     :model-value="store.settings.customApiConfig.customApiFormat"
@@ -180,7 +179,7 @@
         <div class="ub-support__diag-box">
           <UbRow
             label="附带脱敏诊断与最近报错"
-            hint="勾选后提问会附带当前开关状态、版本环境与脱敏报错摘要（不含 API Key 与聊天正文），便于直接定位故障。"
+            notice="含开关和版本信息，不含密钥和聊天正文。"
           >
             <UbSwitch
               :model-value="store.settings.includeDiagnostics"
@@ -207,24 +206,20 @@
         <!-- 快捷提问 -->
         <div class="ub-support__chips" role="list" aria-label="常见问题快捷提问">
           <button
-            v-for="prompt in QUICK_PROMPTS"
-            :key="prompt"
+            v-for="(prompt, label) in QUICK_PROMPTS"
+            :key="label"
+            :title="prompt"
             type="button"
             class="ub-support__chip"
             :disabled="store.sending"
             @click="askQuickPrompt(prompt)"
           >
-            {{ prompt }}
+            {{ label }}
           </button>
         </div>
 
         <!-- 对话记录 -->
-        <div ref="feedEl" class="ub-support__feed" :class="{ 'is-empty': !store.messages.length }">
-          <div v-if="!store.messages.length" class="ub-support__empty">
-            <i class="fa-solid fa-comments ub-support__empty-icon" aria-hidden="true"></i>
-            <p>把你遇到的报错、设置疑问或想实现的效果直接发在这里，我会结合产品说明为你排查。</p>
-          </div>
-
+        <div ref="feedEl" v-show="store.messages.length || store.sending" class="ub-support__feed">
           <article
             v-for="msg in store.messages"
             :key="msg.id"
@@ -269,14 +264,14 @@
           <UbTextarea
             :model-value="store.draft"
             :rows="compact ? 3 : 4"
-            placeholder="描述你遇到的问题或直接粘贴报错信息，例如：为什么发完消息没有自动填表？"
+            placeholder="描述问题或粘贴报错信息…"
             aria-label="向 AI 客服提问"
             @update:model-value="store.draft = $event"
             @keydown="onComposerKeydown"
           />
           <div class="ub-support__composer-bar">
             <span class="ub-support__hint">
-              {{ store.sending ? '请求进行中，可随时点停止' : 'Ctrl / ⌘ + Enter 发送 · 仅提供排障指引，不会修改你的数据' }}
+              {{ store.sending ? '请求进行中，可随时点停止' : 'Ctrl / ⌘ + Enter 发送' }}
             </span>
             <UbButton
               v-if="store.sending"
@@ -340,13 +335,13 @@ const SEND_CHANNEL_OPTIONS: UbSelectOption[] = [
   { value: 'direct', label: '数据库直接发送' },
 ];
 
-const QUICK_PROMPTS: readonly string[] = [
-  '刚装好 UnbirthDB，最快怎么配好开始用？',
-  '发完消息没有自动填表，应该按什么顺序排查？',
-  'API 测试连接报错 401 / 403 / 404 / 429 怎么处理？',
-  '剧情推进变灰暂停了，或者和纪要召回冲突怎么办？',
-  '填表成功但世界书没同步，或者想补填漏掉的楼层怎么做？',
-];
+const QUICK_PROMPTS = {
+  '快速入门': '刚装好 UnbirthDB，最快怎么配好开始用？',
+  '没有自动填表': '发完消息没有自动填表，应该按什么顺序排查？',
+  'API 报错': 'API 测试连接报错 401 / 403 / 404 / 429 怎么处理？',
+  '剧情推进暂停': '剧情推进变灰暂停了，或者和纪要召回冲突怎么办？',
+  '世界书未同步': '填表成功但世界书没同步，或者想补填漏掉的楼层怎么做？',
+};
 
 const store = useSupportAssistantStore();
 const uiMode = useUiModeStore();
@@ -365,13 +360,6 @@ const formatOptions = computed<UbSelectOption[]>(() =>
 const fetchedModelOptions = computed<UbSelectOption[]>(() =>
   store.fetchedModels.map(model => ({ value: model, label: model })),
 );
-
-const apiDisclosureMeta = computed(() => {
-  if (store.apiTargetSummary.ready) {
-    return `${store.apiTargetSummary.label}（${store.apiTargetSummary.model}）`;
-  }
-  return '点击配置接口';
-});
 
 function scrollFeedToBottom(): void {
   void nextTick(() => {
@@ -481,9 +469,17 @@ onMounted(() => {
 
 .ub-support__inline {
   display: flex;
+  justify-content: flex-end;
+  width: 100%;
+  min-width: 0;
   align-items: center;
   gap: var(--ub-s2);
   flex-wrap: wrap;
+}
+
+.ub-support__inline > :deep(.ub-select) {
+  flex: 1 1 11em;
+  min-width: 0;
 }
 
 .ub-support__model-row {
@@ -537,8 +533,8 @@ onMounted(() => {
   border-radius: 999px;
   background: var(--ub-sunken);
   color: var(--ub-text-2);
-  font-size: var(--ub-fs-xs);
-  padding: 0.35em 0.85em;
+  font-size: var(--ub-fs-sm);
+  padding: 0.45em 0.85em;
   cursor: pointer;
   transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
   text-align: left;
@@ -570,27 +566,6 @@ onMounted(() => {
 
 .ub-support--compact .ub-support__feed {
   max-height: 360px;
-}
-
-.ub-support__feed.is-empty {
-  justify-content: center;
-  align-items: center;
-}
-
-.ub-support__empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--ub-s2);
-  max-width: 36ch;
-  text-align: center;
-  color: var(--ub-text-3);
-  font-size: var(--ub-fs-sm);
-}
-
-.ub-support__empty-icon {
-  font-size: 1.6rem;
-  opacity: 0.65;
 }
 
 .ub-support__msg {
@@ -709,6 +684,16 @@ onMounted(() => {
   justify-content: space-between;
   gap: var(--ub-s2);
   flex-wrap: wrap;
+}
+
+@media (pointer: coarse) {
+  .ub-support__composer-bar {
+    justify-content: flex-end;
+  }
+
+  .ub-support__hint {
+    display: none;
+  }
 }
 
 .ub-support__hint {

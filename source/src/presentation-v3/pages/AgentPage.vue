@@ -73,7 +73,7 @@
         </UbButton>
       </div>
       <div class="ub-agent__preview">
-        <p class="ub-agent__config">{{ copy.preview.description }} {{ copy.preview.feeNotice }}</p>
+        <p class="ub-agent__config">测试选择可能计费，不会修改聊天或世界书。</p>
         <div class="ub-agent__preview-actions">
           <UbButton size="sm" icon="fa-solid fa-calculator" :disabled="previewBusy || !agentControl.isReady.value" @click="agentControl.refreshPreviewEstimate?.()">
             {{ copy.preview.estimateButton }}
@@ -188,7 +188,7 @@
     <UbSection
       id="agent-favorites"
       title="常用世界书"
-      description="把常用的 Skill 世界书放进来，换新角色卡时勾选几本，一键复制成「原书名-角色卡名」并挂成这张卡的附加世界书。副本与原书互不影响。"
+      notice="挂载会创建「原书名-角色卡名」副本，不修改原书。"
       icon="fa-solid fa-star"
       padded
     >
@@ -264,13 +264,13 @@
       description="仅在 Agent 接管关闭时可用。处理下列条目后，重新开启 Agent 接管时可按需放行。"
       icon="fa-solid fa-pen-ruler"
     >
-      <UbRow label="启用关闭的 Skill 世界书" :hint="`${disabledSkillCount} 个条目可处理`">
+      <UbRow label="启用关闭的 Skill 世界书" :notice="`${disabledSkillCount} 个条目可处理`">
         <UbButton size="sm" icon="fa-solid fa-power-off" :disabled="!editingEnabled || disabledSkillCount === 0" @click="onEnableDisabledSkills">执行</UbButton>
       </UbRow>
-      <UbRow label="蓝灯 Skill 转绿灯" :hint="`${blueSkillCount} 个条目可处理`">
+      <UbRow label="蓝灯 Skill 转绿灯" :notice="`${blueSkillCount} 个条目可处理`">
         <UbButton size="sm" icon="fa-solid fa-wand-magic-sparkles" :disabled="!editingEnabled || blueSkillCount === 0" @click="onConvertBlueToGreen">执行</UbButton>
       </UbRow>
-      <UbRow label="二合一" :hint="`同时完成上面两项，共 ${combinedCount} 个条目`">
+      <UbRow label="二合一" :notice="`${combinedCount} 个条目可处理`">
         <UbButton size="sm" variant="soft" icon="fa-solid fa-layer-group" :disabled="!editingEnabled || combinedCount === 0" @click="onCombined">执行</UbButton>
       </UbRow>
     </UbSection>
@@ -590,17 +590,33 @@ watchChatChanged_ACU(() => {
 }
 
 .ub-agent__config {
-  color: var(--ub-text-3);
-  font-size: var(--ub-fs-xs);
+  color: var(--ub-text-2);
+  font-size: var(--ub-fs-sm);
 }
 
 .ub-agent__actions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9em), 1fr));
   gap: var(--ub-s2);
   padding: var(--ub-s3) var(--ub-s4);
   border-top: 1px solid var(--ub-line-soft);
   background: var(--ub-sunken);
+}
+
+@container ub-section (min-width: 16em) and (max-width: 40em) {
+  .ub-agent__actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ub-agent__actions > :deep(.ub-btn.ub-btn--sm) {
+    padding-inline: var(--ub-s1);
+  }
+}
+
+@container ub-section (min-width: 16em) and (max-width: 20em) {
+  .ub-agent__actions :deep(.ub-btn__icon:not(.fa-spin)) {
+    display: none;
+  }
 }
 
 .ub-agent__picker {

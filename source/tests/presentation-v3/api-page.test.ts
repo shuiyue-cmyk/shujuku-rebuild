@@ -4,7 +4,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { byText, flush, mountV3 } from './v3-harness';
+import { byText, flush, mountV3, STORAGE_KEY } from './v3-harness';
 
 function createSettings(): any {
   return {
@@ -51,6 +51,39 @@ afterEach(() => {
 });
 
 describe('API 页', () => {
+  it('默认精简说明，保留计费提醒，显示说明时保留草稿并记住偏好', async () => {
+    const { page, input } = await mountApiPage();
+    const connection = page().querySelector('#api-connection')!;
+    expect(page().querySelector('.ub-page__lead')).toBeNull();
+    expect(connection.querySelector('[data-ub-row="发送方式"] .ub-row__hint')).toBeNull();
+    expect(connection.querySelector('[data-ub-row="决策模型"]')!.textContent?.trim()).toBe('决策模型');
+    expect(connection.textContent).toContain('计费');
+    expect(page().querySelector('.ub-api__savebar')).toBeNull();
+    typeValue(input('预设名称'), '草稿');
+    document.querySelector<HTMLButtonElement>('.ub-rail button[title="外观与界面"]')!.click();
+    await flush();
+    const toggle = document.querySelector<HTMLButtonElement>('[role="switch"][aria-label="显示操作说明"]')!;
+    toggle.click();
+    await flush();
+    expect(connection.querySelector('[data-ub-row="发送方式"] .ub-row__hint')).not.toBeNull();
+    expect(input('预设名称').value).toBe('草稿');
+    expect(page().querySelector('.ub-api__savebar')).not.toBeNull();
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).appearance.showHelp).toBe(true);
+    toggle.click();
+    await flush();
+    expect(connection.querySelector('[data-ub-row="发送方式"] .ub-row__hint')).toBeNull();
+    expect(connection.textContent).toContain('计费');
+    const channel = connection.querySelector<HTMLSelectElement>('select[aria-label="发送方式"]')!;
+    channel.value = 'direct';
+    channel.dispatchEvent(new Event('change', { bubbles: true }));
+    await flush();
+    expect(connection.textContent).toContain('直连需服务商允许跨域');
+    byText<HTMLButtonElement>('button', '放弃修改', page())!.click();
+    await flush();
+    expect(input('预设名称').value).toBe('beta');
+    expect(page().querySelector('.ub-api__savebar')).toBeNull();
+  });
+
   it('把其他服务的草稿端点改成 OpenCode Go 不会用旧密钥查用量', async () => {
     const fetchUsage = vi.fn(async () => {
       const meter = { percent: 5, limited: false, resetsAt: Date.now() };

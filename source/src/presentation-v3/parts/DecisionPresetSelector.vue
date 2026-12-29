@@ -1,6 +1,6 @@
 <template>
   <div class="ub-dp-select">
-    <UbRow :label="label" :hint="effectiveHint">
+    <UbRow :label="label" :hint="hint" stack>
       <div class="ub-dp-select__controls">
         <UbSelect
           :options="options"
@@ -8,7 +8,7 @@
           :aria-label="label"
           @update:model-value="emit('update:modelValue', $event)"
         />
-        <UbButton size="sm" icon="fa-solid fa-gear" @click="goManagePresets">
+        <UbButton variant="soft" icon="fa-solid fa-gear" @click="goManagePresets">
           {{ hasPresets ? '管理预设' : '去 API 页新建' }}
         </UbButton>
       </div>
@@ -81,15 +81,9 @@ const resolved = computed(() => {
   return resolveDecisionPresetForFeature_ACU(props.feature, props.modelValue);
 });
 
-const effectiveHint = computed(() =>
-  hasPresets.value
-    ? props.hint
-    : '还没有保存的决策模型预设。请前往 API 页新建预设并勾选「决策模型」。',
-);
-
 const warningText = computed(() => {
   const base = !hasPresets.value && resolved.value.status === 'unselected'
-    ? '还没有可用的决策模型预设，请先去 API 页新建并勾选「决策模型」。'
+    ? '还没有可用的决策模型预设，请先去 API 页新建并开启「决策模型」。'
     : resolved.value.message;
   return props.unavailableSuffix ? `${base}${props.unavailableSuffix}` : base;
 });
@@ -114,6 +108,8 @@ async function goManagePresets(): Promise<void> {
 
 .ub-dp-select__controls {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: var(--ub-s2);
   width: 100%;
@@ -121,7 +117,7 @@ async function goManagePresets(): Promise<void> {
 }
 
 .ub-dp-select__controls > :first-child {
-  flex: 1 1 auto;
+  flex: 1 1 10em;
   min-width: 0;
 }
 
@@ -129,7 +125,7 @@ async function goManagePresets(): Promise<void> {
   margin: 0;
   padding: 0 var(--ub-s4) var(--ub-s2);
   color: var(--ub-text-3);
-  font-size: var(--ub-fs-xs);
+  font-size: var(--ub-fs-sm);
   overflow-wrap: anywhere;
 }
 

@@ -39,6 +39,7 @@
         :key="item.key"
         :label="item.label"
         :hint="item.description"
+        :notice="item.notice"
       >
         <UbSwitch
           :model-value="item.value"
@@ -61,6 +62,7 @@
         :key="item.key"
         :label="item.label"
         :hint="item.description"
+        :notice="item.notice"
       >
         <UbSwitch
           :model-value="item.value"

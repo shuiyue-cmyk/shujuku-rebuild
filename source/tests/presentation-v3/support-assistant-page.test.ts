@@ -54,11 +54,12 @@ describe('AI 客服 · 高手模式独立入口与基础模式同列入口', () 
     expect(diagSwitch?.getAttribute('aria-checked')).toBe('true');
 
     // 通过快捷提问发送问题
-    const chip = byText<HTMLButtonElement>('.ub-support__chip', '发完消息没有自动填表');
-    expect(chip).not.toBeNull();
+    const chip = byText<HTMLButtonElement>('.ub-support__chip', '没有自动填表');
+    expect(chip?.title).toContain('发完消息没有自动填表');
     chip!.click();
     await flush(6);
 
+    expect(document.querySelector('.ub-support__feed')?.textContent).toContain(chip!.title);
     expect(spy).toHaveBeenCalledTimes(2);
     const firstBody: any = spy.mock.calls[0][0];
     expect(firstBody.messages[0].content).toContain('回复遵循 JPL Publication 95-9(NASA-CR-198884)');

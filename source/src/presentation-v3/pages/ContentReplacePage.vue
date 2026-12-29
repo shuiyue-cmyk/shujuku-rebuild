@@ -27,10 +27,10 @@
     </UbSection>
 
     <UbSection id="cr-mode" :title="copy.panels.mode.title" :description="copy.panels.mode.description" icon="fa-solid fa-shuffle">
-      <UbRow v-for="item in modeToggles" :key="item.key" :label="item.label" :hint="item.hint">
+      <UbRow v-for="item in modeToggles" :key="item.key" :label="item.label" :hint="item.hint" :notice="item.notice">
         <UbSwitch :model-value="store[item.key]" :aria-label="item.label" @update:model-value="store.setBoolean(item.key, $event)" />
       </UbRow>
-      <UbRow label="从原文重来" :hint="reoptimizeHint">
+      <UbRow label="从原文重来" :notice="reoptimizeHint">
         <UbButton
           size="sm"
           icon="fa-solid fa-rotate-right"
@@ -54,7 +54,7 @@
     </UbSection>
 
     <UbSection id="cr-decision" :title="copy.panels.decision.title" :description="copy.panels.decision.description" icon="fa-solid fa-scale-balanced">
-      <UbRow label="启用替换前判定" hint="只影响自动替换；手动「重新优化」和测试不经过判定。实际润色仍使用上方普通 API 预设。">
+      <UbRow label="启用替换前判定" notice="仅影响自动替换。判定失败或超时会照常替换。">
         <UbSwitch :model-value="store.decisionGate.enabled" aria-label="启用替换前判定" @update:model-value="setDecisionEnabled" />
       </UbRow>
       <DecisionPresetSelector
@@ -256,8 +256,8 @@ const sections = [
   { id: 'cr-test', label: copy.nav.test },
 ];
 
-const modeToggles: Array<{ key: ModeKey; label: string; hint?: string }> = [
-  { key: 'seamlessMode', label: '无感替换模式', hint: '尽量把优化结果直接写回聊天；关闭则需要手动确认。' },
+const modeToggles: Array<{ key: ModeKey; label: string; hint?: string; notice?: string }> = [
+  { key: 'seamlessMode', label: '无感替换模式', notice: '开启后尽量直接写回聊天，关闭后需手动确认。' },
   { key: 'autoApply', label: '自动应用替换结果' },
   { key: 'showDiff', label: '显示优化对比', hint: '无感模式下完成提示里可点「查看对比」，否则直接弹出对比；开启静默提示框时也会显示。' },
   { key: 'parallelMode', label: '填表与正文替换并行执行' },
@@ -294,7 +294,7 @@ const promptSegmentsForView = computed<UbPromptSegment[]>(() =>
 );
 
 const reoptimizeHint = computed(() => (store.lastOptimizedMessageIndex >= 0
-  ? `${store.lastOptimizedLabel}：丢掉已替换的结果，用替换前的原文重新优化（相当于重 roll）。`
+  ? `${store.lastOptimizedLabel}，将用原文重新优化。`
   : store.lastOptimizedLabel));
 
 function setDecisionPresetId(value: string): void {

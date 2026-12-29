@@ -23,12 +23,13 @@
         @update:model-value="applyUpdateEvery"
       />
     </UbRow>
-    <UbRow :label="skipLatestLayerLabel" :hint="skipLatestLayerHint">
+    <UbRow :label="skipLatestLayerLabel" :hint="skipLatestLayerHint" :notice="isCustomSkip ? skipLatestLayerHint : undefined">
       <UbSwitch :model-value="skipLatestLayer" aria-label="最新层不填表" @update:model-value="setSkipLatestLayer" />
     </UbRow>
     <UbRow
       label="原生工具提交"
-      :hint="settings.nativeToolsLockedReason.value || '模型可分批提交，收到回执后只补遗漏，调用结束工具后统一保存。整批无需修改时可直接结束。仅非流式请求生效。'"
+      :notice="settings.nativeToolsLockedReason.value"
+      hint="模型可分批提交，结束时统一保存。仅非流式请求生效。"
     >
       <UbSwitch
         :model-value="settings.nativeToolsEnabled.value"

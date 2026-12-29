@@ -1,7 +1,7 @@
 <template>
   <div ref="feedElement" class="ub-feed">
     <p v-if="!entries.length" class="ub-feed__empty">
-      还没有运行记录。发送一条指令后，主 Agent 的思考、派工、大纲操作与交付过程会实时显示在这里。
+      暂无运行记录。
     </p>
     <button v-if="hiddenCount > 0" type="button" class="ub-feed__fold" @click="expandOlder">
       已折叠 {{ hiddenCount }} 条更早消息 · 点击展开更早的 {{ nextExpandCount }} 条
@@ -132,6 +132,10 @@ watch(() => props.entries.length, async (length, previous) => {
   padding: var(--ub-s4);
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.ub-feed:has(> .ub-feed__empty) {
+  min-height: calc(var(--ub-u) * 88);
 }
 
 .ub-feed__empty {

@@ -40,7 +40,7 @@
       </div>
     </UbSection>
 
-    <UbSection id="cont-materials" title="已有资料" description="阶段大纲与本地资料都能直接编辑保存；一键清空只丢任务、会话记录与本地资料，不动小说正文。" icon="fa-solid fa-folder-open">
+    <UbSection id="cont-materials" title="已有资料" notice="清空会删除任务、会话记录和本地资料，保留小说正文。" icon="fa-solid fa-folder-open">
       <ContinuationMaterials
         ref="materialsPanel"
         :task="runtime.task.value"
@@ -57,7 +57,7 @@
       v-if="settingsDraft"
       id="cont-settings"
       title="续写设置"
-      description="修改后自动保存；任务运行中也能改，改动在本轮空档落盘、下一轮生效。默认值已能满足大多数场景。"
+      notice="自动保存，运行中修改将在下一轮生效。"
       icon="fa-solid fa-sliders"
     >
       <template #actions>
@@ -97,7 +97,7 @@
       <UbRow label="大纲产出后先预览再执行">
         <UbSwitch v-model="settingsDraft.outlinePreview" aria-label="大纲产出后先预览再执行" />
       </UbRow>
-      <UbRow label="启用发送前世界书终审" hint="开启后额外调用 final-reviewer，优先依据本轮命中的世界书条目，使用独立读取预算。">
+      <UbRow label="启用发送前世界书终审" notice="开启后会额外调用一次终审模型。">
         <UbSwitch v-model="settingsDraft.finalReview.enabled" aria-label="启用发送前世界书终审" />
       </UbRow>
       <UbRow label="自动修复违规模块" hint="达到次数上限后交主会话处理。">
@@ -131,7 +131,7 @@
           <UbRow label="正文重试次数" hint="宿主生成失败、被中止、缺少循环标签或短于最低 token 数时最多重试几次。">
             <UbInput v-model="settingsDraft.generationRetryLimit" type="number" :min="0" aria-label="正文重试次数" />
           </UbRow>
-          <UbRow label="正文最低 token 数" hint="低于该值视为截断或出错并自动重试，0 为不检查。">
+          <UbRow label="正文最低 token 数" notice="低于此值会重试，0 为不检查。">
             <UbInput v-model="settingsDraft.minGenerationTokens" type="number" :min="0" aria-label="正文最低 token 数" />
           </UbRow>
           <UbRow label="内部 AI 重试次数" hint="Agent 自身调用 API 失败时的重试次数。">

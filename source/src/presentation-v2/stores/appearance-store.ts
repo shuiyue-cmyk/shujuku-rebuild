@@ -55,6 +55,7 @@ interface PersistedAppearance {
   uiScale?: unknown;
   uiStyle?: unknown;
   liquidGlass?: unknown;
+  showHelp?: unknown;
   railCollapsed?: unknown;
   claudeColorMode?: unknown;
   claudeStyleSuggested?: unknown;
@@ -64,6 +65,7 @@ interface AppearanceState {
   uiScale: AcuUiScale;
   uiStyle: AcuUiStyle;
   liquidGlass: boolean;
+  showHelp: boolean;
   railCollapsed: boolean;
   claudeColorMode: AcuClaudeColorMode;
   /** 默认风格下选 Claude 主题时是否已提示过「有 Claude 整体风格」（只提示一次，不论是否切换） */
@@ -104,6 +106,7 @@ function readInitialAppearanceState(): AppearanceState {
     uiScale: normalizeUiScale(persisted?.uiScale),
     uiStyle: normalizeUiStyle(persisted?.uiStyle),
     liquidGlass: persisted?.liquidGlass === true,
+    showHelp: persisted?.showHelp === true,
     railCollapsed: persisted?.railCollapsed === true,
     claudeColorMode: normalizeClaudeColorMode(persisted?.claudeColorMode),
     claudeStyleSuggested: persisted?.claudeStyleSuggested === true,
@@ -116,6 +119,7 @@ function buildPersistedAppearance(state: AppearanceState): PersistedAppearance {
     uiScale: state.uiScale,
     uiStyle: state.uiStyle,
     liquidGlass: state.liquidGlass,
+    showHelp: state.showHelp,
     railCollapsed: state.railCollapsed,
     claudeColorMode: state.claudeColorMode,
     claudeStyleSuggested: state.claudeStyleSuggested,
@@ -156,6 +160,10 @@ export const useAppearanceStore = defineStore('acu-v2-appearance', {
       if (!isUiStyle(value)) return;
       if (this.uiStyle === value) return;
       this.uiStyle = value;
+      this.persist();
+    },
+    setShowHelp(enabled: boolean): void {
+      this.showHelp = enabled;
       this.persist();
     },
     setLiquidGlass(enabled: boolean): void {

@@ -2,13 +2,13 @@
   <UbPage :sections="sections">
     <UbCallout v-if="flow.message.value" :kind="flow.message.value.kind">{{ flow.message.value.text }}</UbCallout>
 
-    <UbSection id="dm-checkpoint" title="备份与恢复" description="Checkpoint 用于完整备份 / 恢复当前聊天当前标识的表格、模板与指导表。表格数据按 AI 楼层共享：同一楼层的所有 swipe 分支共用同一份表格历史。" icon="fa-solid fa-shield-halved">
+    <UbSection id="dm-checkpoint" title="备份与恢复" notice="同一楼层的所有回复分支共用表格历史。" icon="fa-solid fa-shield-halved">
       <UbRow label="导出 Checkpoint" hint="导出当前隔离标识的表格、聊天模板和指导表。">
         <UbButton size="sm" icon="fa-solid fa-upload" :disabled="busy" @click="flow.exportTableCheckpoint">导出</UbButton>
       </UbRow>
       <UbRow label="导入 Checkpoint">
         <template #hint>
-          导入会清空当前聊天全部 AI 楼层、所有隔离标识的本地表格数据，只在当前隔离键的最新 AI 楼层重建；当前聊天表格模板切换为文件模板。<strong class="ub-dm__strong">全局模板和聊天正文不变。</strong>
+          <strong class="ub-dm__strong">清空当前聊天所有隔离档案的表格历史</strong>，仅在当前档案的最新 AI 楼层恢复，并替换聊天模板。
         </template>
         <UbFileButton size="sm" variant="danger" icon="fa-solid fa-download" accept=".json,application/json" :disabled="busy" @file="onImportTableCheckpoint">导入</UbFileButton>
       </UbRow>
@@ -92,8 +92,8 @@
 
     <DormantDataSection id="dm-dormant" />
 
-    <UbSection id="dm-cleanup" :title="copy.panels.cleanup.title" :description="copy.panels.cleanup.description" icon="fa-solid fa-broom">
-      <UbRow label="保留数据层数" hint="自动更新结束后，超出保留范围的旧楼层插件数据会被清理；不影响聊天正文。">
+    <UbSection id="dm-cleanup" :title="copy.panels.cleanup.title" notice="删除仅影响当前聊天的本地数据，不会删除聊天正文。" icon="fa-solid fa-broom">
+      <UbRow label="保留数据层数" notice="自动更新后清理超出范围的旧数据。">
         <UbInput
           type="number"
           :min="0"
@@ -108,13 +108,13 @@
         手动删除 · 当前聊天 {{ flow.aiMessageCount.value }} 个 AI 楼层 · 将处理：{{ flow.rangeLabel.value }}
       </div>
       <UbRow label="起始楼层" hint="从第 N 个 AI 回复楼层开始，留空为第 1 层。">
-        <UbInput :model-value="flow.deleteRange.startFloor" type="number" :min="1" :step="1" aria-label="起始楼层" @update:model-value="flow.deleteRange.startFloor = $event" />
+        <UbInput :model-value="flow.deleteRange.startFloor" type="number" :min="1" :step="1" placeholder="从第 1 层" aria-label="起始楼层" @update:model-value="flow.deleteRange.startFloor = $event" />
       </UbRow>
       <UbRow label="终止楼层" hint="留空为最新楼层。">
         <UbInput :model-value="flow.deleteRange.endFloor" type="number" :min="1" :step="1" placeholder="到最后" aria-label="终止楼层" @update:model-value="flow.deleteRange.endFloor = $event" />
       </UbRow>
       <UbRow v-if="flow.deletableSheetOptions.value.length > 0" label="限定表格（可选）" stack>
-        <template #hint>勾选后只删除所选表格在楼层范围内的数据（含 checkpoint 中这些表的部分），其它表格、模板与指导表不受影响；不勾选则按整楼层删除。</template>
+        <template #hint>勾选后只删所选表格的数据，含备份中的对应部分。未勾选时按整楼层删除。</template>
         <div class="ub-dm__sheets" role="group" aria-label="限定表格">
           <UbCheck
             v-for="option in flow.deletableSheetOptions.value"

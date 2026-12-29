@@ -208,7 +208,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   width: 100%;
-  min-width: calc(var(--ub-u) * 140);
+  min-width: min(100%, calc(var(--ub-u) * 140));
   max-width: 100%;
   height: var(--ub-control-h);
   padding: 0 calc(var(--ub-s3) * 2 + 10px) 0 var(--ub-s3);

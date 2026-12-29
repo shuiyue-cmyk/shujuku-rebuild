@@ -4,8 +4,8 @@
       <span class="ub-cchat__state" :class="`is-${statusTone}`">
         <span class="ub-cchat__dot" aria-hidden="true"></span>{{ statusText }}
       </span>
-      <span>{{ stageText }}</span>
-      <span>已完成 {{ completedTurns }} / {{ totalTurns }} 轮</span>
+      <span v-if="task">{{ stageText }}</span>
+      <span v-if="task">已完成 {{ completedTurns }} / {{ totalTurns }} 轮</span>
       <span v-if="revisionText">大纲 {{ revisionText }}</span>
       <span><i class="fa-regular fa-clock" aria-hidden="true"></i> 倒计时 {{ deadlineText }}</span>
     </div>
@@ -72,7 +72,7 @@ const statusTone = computed(() => {
 });
 
 const placeholder = computed(() => {
-  if (!props.task) return '描述你想要的续写方向，发送后主 Agent 会创建任务并开始规划...';
+  if (!props.task) return '输入续写方向，发送后开始规划…';
   if (props.awaitingHost) return '酒馆正在生成正文。点「停止」可打断；要接着做就打字再发送。';
   if (props.task.status === 'running' || props.running) return '主 Agent 正在工作。点「停止」可打断；要接着做就打字再发送。';
   return '继续和主 Agent 对话，写好后再发送...';

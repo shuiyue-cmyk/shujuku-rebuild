@@ -61,8 +61,19 @@ describe('appearance-store', () => {
     expect(store.uiScale).toBe('110');
     expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!)).toEqual({
       theme: { activeId: 'default-light' },
-      appearance: { uiScale: '110', uiStyle: 'default', liquidGlass: false, railCollapsed: false, claudeColorMode: 'system', claudeStyleSuggested: false },
+      appearance: { uiScale: '110', uiStyle: 'default', liquidGlass: false, showHelp: false, railCollapsed: false, claudeColorMode: 'system', claudeStyleSuggested: false },
     });
+  });
+
+  it('操作说明默认收起，重新打开后沿用本机偏好', async () => {
+    const { pinia, appearanceStore } = await freshImport();
+    const first = appearanceStore.useAppearanceStore(pinia.createPinia());
+    expect(first.showHelp).toBe(false);
+    first.setShowHelp(true);
+    const second = appearanceStore.useAppearanceStore(pinia.createPinia());
+    expect(second.showHelp).toBe(true);
+    second.setShowHelp(false);
+    expect(appearanceStore.useAppearanceStore(pinia.createPinia()).showHelp).toBe(false);
   });
 
   it('setUiScale 拒绝非法值', async () => {
@@ -99,7 +110,7 @@ describe('appearance-store', () => {
     store.setUiStyle('claude');
     expect(store.isClaudeStyle).toBe(true);
     expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).appearance).toEqual({
-      uiScale: '100', uiStyle: 'claude', liquidGlass: false, railCollapsed: false, claudeColorMode: 'system', claudeStyleSuggested: false,
+      uiScale: '100', uiStyle: 'claude', liquidGlass: false, showHelp: false, railCollapsed: false, claudeColorMode: 'system', claudeStyleSuggested: false,
     });
   });
 

@@ -59,8 +59,7 @@ function select(value: string): void {
   padding: 3px;
   border-radius: calc(var(--ub-r-control) + 3px);
   background: var(--ub-sunken);
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
 }
 
 .ub-seg--block {
@@ -68,11 +67,8 @@ function select(value: string): void {
   width: 100%;
 }
 
-.ub-seg--block .ub-seg__item {
-  flex: 1 1 0;
-}
-
 .ub-seg__item {
+  flex: 1 1 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -109,5 +105,11 @@ function select(value: string): void {
 .ub-seg__item:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+@container ub-section (max-width: 30em) {
+  .ub-seg .ub-seg__item {
+    padding-inline: var(--ub-s2);
+  }
 }
 </style>

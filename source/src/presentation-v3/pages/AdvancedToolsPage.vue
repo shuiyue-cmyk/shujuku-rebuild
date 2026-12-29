@@ -1,6 +1,6 @@
 <template>
   <UbPage :sections="sections" wide>
-    <UbSection id="at-sql" :title="copy.panels.sql.title" :description="copy.panels.sql.description" icon="fa-solid fa-terminal">
+    <UbSection id="at-sql" :title="copy.panels.sql.title" notice="语句直接作用于当前聊天的数据库。" icon="fa-solid fa-terminal">
       <template #actions>
         <UbBadge :variant="sqlFlow.isSqliteAvailable.value ? 'success' : 'warning'">
           {{ sqlFlow.isSqliteAvailable.value ? 'SQLite 模式' : 'SQL 不可用' }}

@@ -84,13 +84,15 @@ const emit = defineEmits<{ (e: 'toggle'): void }>();
 .ub-disc__label {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .ub-disc__meta {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow-wrap: anywhere;
+  text-align: right;
   color: var(--ub-text-3);
   font-size: var(--ub-fs-xs);
   font-weight: 500;

@@ -21,7 +21,7 @@
         </div>
       </div>
       <div class="ub-ff-notes">
-        <UbCallout kind="info">按当前手动填表设置，预计处理范围：{{ manualUpdate.manualRefillRangeLabel.value }}。</UbCallout>
+        <UbCallout kind="info">预计处理范围：{{ manualUpdate.manualRefillRangeLabel.value }}。</UbCallout>
         <UbCallout v-if="!dashboard.hasTables.value" kind="info">当前尚未加载数据库表格。</UbCallout>
       </div>
       <div class="ub-ff-table" role="table" aria-label="各表更新状态">
@@ -234,12 +234,10 @@ watch(useTemplateRuntimeChangeTick(), () => void refreshAll());
 }
 
 .ub-ff-fact strong {
-  overflow: hidden;
+  overflow-wrap: anywhere;
   color: var(--ub-text);
   font-size: var(--ub-fs-md);
   font-variant-numeric: tabular-nums;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ub-ff-notes {
@@ -351,6 +349,12 @@ watch(useTemplateRuntimeChangeTick(), () => void refreshAll());
 
   .ub-ff-run__buttons > * {
     flex: 1 1 100%;
+  }
+}
+
+@container ub-section (max-width: 17em) {
+  .ub-ff-run__buttons > :deep(.ub-btn) {
+    padding-inline: var(--ub-s1);
   }
 }
 </style>

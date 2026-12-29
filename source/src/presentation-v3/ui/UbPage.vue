@@ -1,7 +1,7 @@
 <template>
   <div ref="root" class="ub-page" :class="{ 'ub-page--wide': wide }">
     <slot name="lead">
-      <p v-if="lead" class="ub-page__lead">{{ lead }}</p>
+      <p v-if="lead && showHelp" class="ub-page__lead">{{ lead }}</p>
     </slot>
     <nav v-if="sections && sections.length > 1" class="ub-page__jump" aria-label="页内跳转">
       <button
@@ -32,7 +32,8 @@ export interface UbPageSection {
  * 页面骨架：一句话导语＋页内跳转胶囊＋单列内容。
  * 单列阅读比左右分栏更好扫，手机与桌面同一套顺序，不会出现"左列看完找右列"。
  */
-import { ref } from 'vue';
+import { inject, ref } from 'vue';
+import { showHelpKey } from '../composables/display-help';
 
 withDefaults(defineProps<{
   lead?: string;
@@ -44,6 +45,7 @@ withDefaults(defineProps<{
   wide: false,
 });
 
+const showHelp = inject(showHelpKey, null);
 const root = ref<HTMLElement | null>(null);
 
 function jumpTo(id: string): void {

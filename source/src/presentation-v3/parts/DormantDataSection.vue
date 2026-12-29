@@ -46,7 +46,7 @@
         v-for="entry in dormant.dormantColumns.value"
         :key="`${entry.sheetKey}:${entry.hiddenName}`"
         :label="entry.header"
-        :hint="`所属表：${entry.sheetName}`"
+        :notice="`所属表：${entry.sheetName}`"
       >
         <UbButton
           size="sm"
